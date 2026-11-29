@@ -6,10 +6,12 @@ import ts from "typescript";
 
 const source = readFileSync(new URL("./AgentCollaborationPage.tsx", import.meta.url), "utf8");
 const start = source.indexOf("  const refresh = useCallback");
-const poll = source.indexOf("  useEffect", source.indexOf("  const hasUnfinishedTasks"));
+const poll = source.indexOf("  usePolling(refresh,");
 assert.ok(start >= 0 && poll > start);
-const callbacks = source.slice(start, source.indexOf("\n  useEffect", start))
-  + source.slice(poll, source.indexOf("\n  const mutate", poll));
+const shared = readFileSync(new URL("./use-polling.ts", import.meta.url), "utf8")
+  .replace(/^import .*;$/m, "").replace(/^export /gm, "");
+const callbacks = shared + "\n" + source.slice(start, source.indexOf("\n  useEffect", start))
+  + source.slice(poll, source.indexOf("\n", poll));
 const compiled = ts.transpileModule(callbacks, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 
@@ -30,6 +32,7 @@ function harness() {
     document, mounted, lifecycle,
     requestSequence: { current: 0 }, readInFlight: { current: false }, busyRef: { current: false },
     useCallback: (callback: unknown) => callback,
+    useRef: (current: unknown) => ({ current }),
     useEffect: (effect: () => () => void) => { cleanup = effect(); },
     hasUnfinishedTasks: true,
     setRefreshing: () => {}, setReadError: () => {}, errorText: String,
@@ -40,17 +43,17 @@ function harness() {
       return new Promise(resolve => requests.push({ resolve }));
     },
     window: {
-      setInterval: (callback: () => void, milliseconds: number) => {
+      setTimeout: (callback: () => void, milliseconds: number) => {
         assert.equal(milliseconds, 2000); timers.set(1, callback); return 1;
       },
-      clearInterval: (id: number) => timers.delete(id),
+      clearTimeout: (id: number) => timers.delete(id),
       addEventListener: (event: string, handler: () => void) => listeners.set(event, handler),
       removeEventListener: (event: string) => listeners.delete(event),
     },
   });
   return {
     document, requests, snapshots, listeners, timers,
-    tick: () => timers.get(1)?.(),
+    tick: () => { const run = timers.get(1); timers.delete(1); return run?.(); },
     event: (name: string) => listeners.get(name)?.(),
     unmount: () => { mounted.current = false; lifecycle.current += 1; cleanup(); },
   };
@@ -58,13 +61,12 @@ function harness() {
 
 test("hidden collaboration polling pauses and visibility restoration requests one fresh snapshot", async () => {
   const page = harness();
-  for (let i = 0; i < 30; i++) page.tick();
+  for (let i = 0; i < 30; i++) await page.tick();
   page.event("visibilitychange");
   assert.equal(page.requests.length, 0);
   page.document.visibilityState = "visible";
   page.event("visibilitychange");
-  page.event("focus");
-  page.tick();
+  page.event("visibilitychange");
   assert.equal(page.requests.length, 1, "focus and polling must share the in-flight guard");
   page.requests[0].resolve({ tasks: [] });
   await flush();

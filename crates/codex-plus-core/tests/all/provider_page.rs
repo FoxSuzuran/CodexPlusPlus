@@ -327,7 +327,7 @@ fn new_plain_key_is_kept_and_unknown_masked_key_is_dropped() {
 #[test]
 fn gateway_entry_is_kept_from_storage() {
     let gateway = RelayProfile {
-        name: "Codex++ 网关".to_string(),
+        name: "Codex++ 本地服务".to_string(),
         ..pure_profile(CODEX_GATEWAY_RELAY_ID, "http://127.0.0.1:57321/gw/codex/v1", &[("gw", "sk-gateway-local-9999")])
     };
     let fixture = Fixture::new(vec![gateway.clone()]);
@@ -345,6 +345,70 @@ fn gateway_entry_is_kept_from_storage() {
     let profiles: Vec<Value> = profiles_of(&list).into_iter().filter(|profile| profile["id"] != CODEX_GATEWAY_RELAY_ID).collect();
     fixture.commit(json!({ "revision": list["revision"], "relayProfiles": profiles })).unwrap();
     assert_eq!(key_values(&fixture.stored(CODEX_GATEWAY_RELAY_ID)), key_values(&gateway));
+}
+
+/// 页面编辑聚合供应商：成员 / 策略只在 aggregateRelayProfiles 里，供应商条目本身不变。
+fn fixture_with_aggregate(active_aggregate: bool) -> (Fixture, Value) {
+    use codex_plus_core::settings::{AggregateRelayMember, AggregateRelayProfile, AggregateRelayStrategy, RelaySessionProvider};
+
+    let fixture = Fixture::new(vec![RelayProfile {
+        id: "agg".into(),
+        name: "聚合".into(),
+        relay_mode: RelayMode::Aggregate,
+        ..RelayProfile::default()
+    }]);
+    let mut settings = fixture.store.load().unwrap();
+    settings.aggregate_relay_profiles = vec![AggregateRelayProfile {
+        id: "agg".into(),
+        name: "聚合".into(),
+        session_provider: RelaySessionProvider::Custom,
+        model_aggregation_enabled: false,
+        strategy: AggregateRelayStrategy::Failover,
+        members: vec![AggregateRelayMember { relay_id: "a".into(), weight: 1 }],
+        routes: Vec::new(),
+        default_relay_id: String::new(),
+        sync_default_member_login: false,
+        auto_review_relay_id: String::new(),
+    }];
+    if active_aggregate {
+        settings.active_relay_id = "agg".into();
+        settings.active_aggregate_relay_id = "agg".into();
+    }
+    fixture.store.save(&settings).unwrap();
+    let list = fixture.list();
+    let mut aggregates = list["settings"]["aggregateRelayProfiles"].clone();
+    aggregates[0]["strategy"] = json!("weightedRoundRobin");
+    aggregates[0]["members"] = json!([{ "relayId": "a", "weight": 3 }, { "relayId": "b", "weight": 1 }]);
+    let request = json!({
+        "revision": list["revision"],
+        "relayProfiles": profiles_of(&list),
+        "aggregateRelayProfiles": aggregates,
+        "activeAggregateRelayId": list["settings"]["activeAggregateRelayId"],
+    });
+    (fixture, request)
+}
+
+#[test]
+fn editing_inactive_aggregate_only_saves_members_and_strategy() {
+    use codex_plus_core::settings::AggregateRelayStrategy;
+
+    let (fixture, request) = fixture_with_aggregate(false);
+    let outcome = fixture.commit(request).unwrap();
+    assert!(!outcome.switched);
+    assert_eq!(fixture.switches.load(Ordering::SeqCst), 0);
+    let saved = fixture.store.load().unwrap();
+    let aggregate = &saved.aggregate_relay_profiles[0];
+    assert_eq!(aggregate.strategy, AggregateRelayStrategy::WeightedRoundRobin);
+    let members: Vec<(String, u32)> = aggregate.members.iter().map(|member| (member.relay_id.clone(), member.weight)).collect();
+    assert_eq!(members, vec![("a".to_string(), 3), ("b".to_string(), 1)]);
+}
+
+#[test]
+fn editing_active_aggregate_members_reapplies_it() {
+    let (fixture, request) = fixture_with_aggregate(true);
+    // 切换本身成不成功取决于测试环境里的聚合代理，这里只关心「改了当前聚合」会走切换流程。
+    let _ = fixture.commit(request);
+    assert_eq!(fixture.switches.load(Ordering::SeqCst), 1, "改了当前聚合的成员要像管理器一样重新应用");
 }
 
 #[test]
@@ -367,6 +431,24 @@ fn gateway_commands_are_whitelisted_and_codex_only() {
         assert!(gateway_command_allowed(command, &json!({ "agent": "claude" })).is_err(), "{command}");
         assert!(gateway_command_allowed(command, &json!({})).is_err(), "{command}");
     }
+    // 聚合时每家的开关只能改 Codex 自己用哪些供应商。
+    assert!(gateway_command_allowed("set_gateway_pool_member", &json!({ "agents": ["codex"], "id": "p", "used": true })).is_ok());
+    for agents in [json!(["claude"]), json!(["codex", "claude"]), json!([]), Value::Null] {
+        assert!(gateway_command_allowed("set_gateway_pool_member", &json!({ "agents": agents, "id": "p", "used": true })).is_err());
+    }
+    // Codex 登录身份和管理器同一个命令。
+    assert!(gateway_command_allowed("get_native_auth_state", &json!({})).is_ok());
+    // 多个账号：设置随便改，登录只能加进已有的一家。
+    for command in ["set_gateway_provider_rotation", "set_gateway_credential_settings", "remove_gateway_provider_account", "cancel_gateway_login"] {
+        assert!(gateway_command_allowed(command, &json!({ "id": "p" })).is_ok(), "{command}");
+    }
+    for command in ["login_gateway_chatgpt", "login_gateway_chatgpt_api", "login_gateway_grok"] {
+        assert!(gateway_command_allowed(command, &json!({ "providerId": "login-chatgpt" })).is_ok(), "{command}");
+        assert!(gateway_command_allowed(command, &json!({})).is_err(), "{command}");
+        assert!(gateway_command_allowed(command, &json!({ "providerId": " " })).is_err(), "{command}");
+    }
+    assert!(gateway_command_allowed("finish_gateway_copilot_login", &json!({ "providerId": "p" })).is_err());
+    assert!(gateway_command_allowed("set_codex_login_identity", &json!({ "kind": "local" })).is_ok());
     // 拒绝发生在找宿主之前：未注册宿主时白名单外命令也报「不支持」，不会碰管理器。
     let error = route_gateway(&json!({ "command": "save_gateway_group", "args": {} })).unwrap_err();
     assert!(error.to_string().contains("不支持"), "{error}");

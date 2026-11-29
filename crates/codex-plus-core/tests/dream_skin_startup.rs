@@ -64,3 +64,8 @@ for (const ready of [false, true]) {
         );
     }
 }
+
+#[ctor::ctor]
+fn enter_test_sandbox() {
+    codex_plus_core::test_sandbox::enter();
+}

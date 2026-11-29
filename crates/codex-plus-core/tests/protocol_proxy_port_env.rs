@@ -102,6 +102,7 @@ fn proxy_status_bridge_uses_the_effective_helper_port() {
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
                     stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
                     let mut request = [0; 2048];
                     let length = stream.read(&mut request).unwrap();
@@ -129,4 +130,11 @@ fn proxy_status_bridge_uses_the_effective_helper_port() {
     assert!(server.join().unwrap(), "bridge did not contact the relocated helper");
     assert_eq!(result["status"], "ok");
     assert_eq!(result["requests"][0]["id"], "relocated-helper");
+}
+
+
+/// 测试不许碰用户的真实目录：main 之前进家目录沙箱（见 `codex_plus_core::test_sandbox`）。
+#[ctor::ctor]
+fn enter_test_sandbox() {
+    codex_plus_core::test_sandbox::enter();
 }

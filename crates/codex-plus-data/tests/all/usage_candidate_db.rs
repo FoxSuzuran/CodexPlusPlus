@@ -153,10 +153,7 @@ fn both_usage_routes_find_unindexed_local_rollouts() {
         let path = moved;
 
         session.host_id = Some("remote".into());
-        assert_eq!(
-            adapter.codex_thread_usage_live(&session)["status"],
-            "failed"
-        );
+        assert_eq!(adapter.codex_thread_usage_live(&session)["status"], "failed");
         session.host_id = None;
         fs::write(
             path,

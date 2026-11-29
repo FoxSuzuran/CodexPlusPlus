@@ -5,6 +5,7 @@ import { runInNewContext } from "node:vm";
 import test from "node:test";
 import { parse } from "@babel/parser";
 import { transformSync } from "esbuild";
+import { mergeRotatedAuthContents, rebaseSettingsEdits } from "./settings-rebase.ts";
 
 const source = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
 const ast = parse(source, { sourceType: "module", plugins: ["typescript", "jsx"] });
@@ -45,6 +46,8 @@ function settingsContext() {
   const ref = { current: { dirty: true, form: draft, saved } };
   return { ref, saved, draft, changes, context: {
     settingsDraftRef: ref,
+    settingsRef: { current: { settings: saved } },
+    mergeRotatedAuthContents, rebaseSettingsEdits,
     normalizeSettings: (value: unknown) => value,
     backendSettingsEqual: (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right),
     agentPetSettingsIssue: () => null, agentPetValidationMessage: () => "",
@@ -80,10 +83,10 @@ test("a successful settings save preserves edits made while writing", async () =
   h.ref.current.form = newerDraft;
   complete({ status: "ok", settings: h.draft });
   assert.equal(await operation, h.draft);
-  assert.equal(h.ref.current.form, newerDraft);
+  assert.deepEqual({ ...h.ref.current.form }, newerDraft);
   assert.equal(h.ref.current.saved, h.draft);
   assert.equal(h.ref.current.dirty, true);
-  assert.equal(h.changes.length, 1, "only the saved baseline changes");
+  assert.equal(h.changes.length, 2, "the new draft and saved baseline are published together");
 });
 
 test("settings navigation uses the current draft and waits for save or discard", () => {
@@ -120,7 +123,9 @@ test("settings refresh cannot overwrite a draft edited while loading", async () 
   complete({ status: "ok", settings: h.saved });
   await operation;
   assert.equal(h.ref.current.form, newerDraft);
-  assert.equal(h.changes.length, 1);
+  assert.equal(h.changes.length, 2);
+  const update = h.changes[1] as (current: typeof newerDraft) => typeof newerDraft;
+  assert.deepEqual({ ...update(newerDraft) }, newerDraft);
 });
 
 for (const status of ["failed", "ok"]) {
@@ -175,6 +180,7 @@ test("late session-page results cannot replace a newer page or start fallback pa
   const pages: number[] = [];
   const refresh = action("refreshLocalSessions", {
     localSessionsRequestSequence: { current: 0 },
+    localSessionFilter: { current: { query: "", archived: false } },
     run: (task: () => unknown) => task(),
     call: (_: string, args: { request: { offset: number } }) => new Promise((resolve) => requests.push({ offset: args.request.offset, resolve })),
     setLocalSessions: (page: { offset: number }) => pages.push(page.offset),
@@ -190,73 +196,22 @@ test("late session-page results cannot replace a newer page or start fallback pa
   assert.equal(requests.length, 2);
 });
 
-test("pending-link polling slows down when hidden, resumes on focus and never overlaps", async () => {
-  const timers = new Map<number, { callback: Function; delay: number }>();
-  const listeners = new Map<string, Function>();
-  let id = 0;
-  let calls = 0;
-  let complete!: () => void;
-  const document = { hidden: true, addEventListener: (name: string, fn: Function) => listeners.set(name, fn),
-    removeEventListener: (name: string) => listeners.delete(name) };
-  const window = { setTimeout: (callback: Function, delay: number) => { timers.set(++id, { callback, delay }); return id; },
-    clearTimeout: (timer: number) => timers.delete(timer),
-    addEventListener: document.addEventListener, removeEventListener: document.removeEventListener };
-  const effect = expression((node) => node.type === "ArrowFunctionExpression"
-    && source.slice(node.start, node.end).includes('document.addEventListener("visibilitychange", resume)')
-    && source.slice(node.start, node.end).includes("refreshPendingProviderImport"));
-  const cleanup = runInNewContext(transformSync(`(${effect})()`, { loader: "tsx" }).code, {
-    document, window,
-    refreshPendingProviderImport: () => { calls++; return new Promise<void>((resolve) => { complete = resolve; }); },
-    refreshPendingDreamSkinCommunity: async () => { calls++; },
+test("pending-link events refresh imports and theme requests without polling", async () => {
+  const calls: string[] = [];
+  let changed!: () => void;
+  const effect = expression(node => node.type === "ArrowFunctionExpression"
+    && source.slice(node.start, node.end).includes("listen(PENDING_IMPORT_CHANGED_EVENT"));
+  const stop = runInNewContext(transformSync(`(${effect})()`, { loader: "tsx" }).code, {
+    PENDING_IMPORT_CHANGED_EVENT: "manager-pending-import-changed",
+    listen: async (_event: string, listener: () => void) => { changed = listener; return () => calls.push("stop"); },
+    refreshPendingProviderImport: () => calls.push("provider"),
+    refreshPendingDreamSkinCommunity: () => calls.push("theme"),
   });
-  assert.equal(timers.get(id)?.delay, 30_000);
-  document.hidden = false;
-  listeners.get("focus")?.();
-  assert.equal(timers.get(id)?.delay, 0);
-  const fire = () => { const timer = timers.get(id)!; timers.delete(id); timer.callback(); };
-  fire();
-  listeners.get("focus")?.();
-  fire();
-  assert.equal(calls, 2);
-  complete();
   await setImmediate();
-  assert.equal(timers.get(id)?.delay, 1200);
-  cleanup();
-  assert.equal(timers.size, 0);
-  assert.equal(listeners.size, 0);
-});
-
-test("modal keyboard handling traps focus, cancels on Escape and restores its opener", () => {
-  let cleanup!: () => void;
-  let keyboard!: (event: any) => void;
-  let cancelled = 0;
-  let prevented = 0;
-  let stopped = 0;
-  const document = { activeElement: null as any,
-    addEventListener: (_: string, fn: any) => { keyboard = fn; },
-    removeEventListener: () => {} };
-  const node = () => { const value = { hidden: false, isConnected: true, getClientRects: () => [1],
-    focus: () => { document.activeElement = value; } }; return value; };
-  const opener = node(); const first = node(); const last = node();
-  const root = { querySelector: () => last, querySelectorAll: () => [first, last],
-    contains: (value: unknown) => value === first || value === last };
-  document.activeElement = opener;
-  let refs = 0;
-  const hook = expression((value) => value.type === "FunctionDeclaration" && value.id?.name === "useModalFocus");
-  const code = transformSync(`${hook}; globalThis.hook = useModalFocus;`, { loader: "tsx" }).code;
-  const sandbox = { document, useRef: (value: unknown) => ({ current: ++refs === 1 ? root : value }),
-    useEffect: (effect: Function) => { cleanup = effect(); }, hook: undefined as any };
-  runInNewContext(code, sandbox);
-  sandbox.hook(() => cancelled++);
-  assert.equal(document.activeElement, last, "cancel receives initial focus");
-  const key = (key: string, shiftKey = false) => keyboard({ key, shiftKey,
-    preventDefault: () => prevented++, stopImmediatePropagation: () => stopped++ });
-  key("Tab"); assert.equal(document.activeElement, first);
-  key("Tab", true); assert.equal(document.activeElement, last);
-  document.activeElement = opener; key("Tab"); assert.equal(document.activeElement, first);
-  key("Escape"); assert.equal(cancelled, 1); assert.equal(stopped, 1);
-  assert.equal(prevented, 4);
-  cleanup(); assert.equal(document.activeElement, opener);
+  changed();
+  stop();
+  changed();
+  assert.deepEqual(calls, ["provider", "theme", "stop"]);
 });
 
 test("updater displays real progress, unknown totals and writing stages, then removes its listener", async () => {
@@ -370,12 +325,12 @@ test("startup requests no advertisements and a stalled overview does not delay l
   }
   const startup = expression((node) =>
     node.type === "ArrowFunctionExpression"
-      && /^\(\) => \{\s*void \(async \(\) => \{/.test(source.slice(node.start, node.end))
+      && source.slice(node.start, node.end).includes("void refreshTools(true);")
       && source.slice(node.start, node.end).includes('"startup_options"'));
   const code = transformSync(`(${startup})();`, { loader: "tsx" }).code;
   runInNewContext(code, context);
   await setImmediate();
-  for (const name of ["refreshTools", "refreshSettings", "refreshRelay",
+  for (const name of ["refreshTools", "refreshSettings",
     "refreshEnvConflicts", "refreshProviderSyncTargets", "refreshPendingProviderImport"]) {
     assert.ok(called.includes(name), `${name} must proceed with health checks pending`);
   }

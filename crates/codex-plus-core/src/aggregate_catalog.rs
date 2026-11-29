@@ -1,5 +1,5 @@
 //! 按模型聚合：发布带供应商身份的模型目录，并精确解析到成员与真实模型。
-//! 模型聚合和供应商池策略互斥；未带绑定身份的请求不能进入轮转池。
+//! 模型聚合和共享供应商策略互斥；未带绑定身份的请求不能进入轮转池。
 //!
 //! 聚合解析规则：
 //! - `cpx-<成员>/<模型>` 按成员前缀精确归因；解析不出来（成员被移除、模型被移出列表、
@@ -905,6 +905,8 @@ pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Val
     }
     let catalog_json =
         crate::relay_config::apply_model_metadata_overrides(&catalog_json, &metadata)?;
+    let catalog_json =
+        crate::gateway::opencode::apply_hy4_catalog_json_metadata(profile, &catalog_json)?;
     // 聚合代理按成员原生协议转发，成员上游不认 tool_search 时同样要在目录里关掉；
     // 放在元数据覆盖之后，已保存的整份元数据不能把它重新打开。
     let catalog_json = if crate::relay_config::upstream_rejects_tool_search(profile) {

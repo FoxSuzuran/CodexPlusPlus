@@ -45,6 +45,7 @@ test("site data generation produces only releases and performs no network reques
     readFileSync: () => readFileSync(path.join(__dirname, "../CHANGELOG.md"), "utf8"),
     writeFileSync: (file, content) => output.set(path.basename(file), JSON.parse(content)),
     fileURLToPath, dirname: path.dirname, join: path.join,
+    process: { env: {} },
     fetch: () => assert.fail("site generation must not request advertisements"),
     console: { log() {} },
   });

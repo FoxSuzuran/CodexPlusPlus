@@ -826,6 +826,12 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
                     .unwrap_or_else(|| json!(""));
                 model["base_instructions"] = mirrored;
             }
+            if !model.get("supports_reasoning_summaries").is_some_and(Value::is_boolean) {
+                let supported = bundled_template_entry(&entry.slug)
+                    .and_then(|template| template.get("supports_reasoning_summaries").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                model["supports_reasoning_summaries"] = json!(supported);
+            }
             model["availability_nux"] = Value::Null;
             model["upgrade"] = Value::Null;
             model
@@ -870,6 +876,7 @@ fn catalog_adds_max_to_the_default_model_template() {
     };
     let catalog = crate::aggregate_catalog::build_member_catalog(&profile).unwrap();
     let models = catalog["models"].as_array().unwrap();
+    assert!(models.iter().all(|model| model["supports_reasoning_summaries"].is_boolean()));
     for model in &models[..2] {
         let levels: Vec<_> = model["supported_reasoning_levels"]
             .as_array()

@@ -620,7 +620,7 @@
     if (document.querySelector('[data-codex-archive-page-row="true"], [data-codex-archive-delete-all]')) return true;
     const archiveNav = document.querySelector(selectors.archiveNav);
     if (archiveNav?.className?.includes?.("bg-token-list-hover-background")) return true;
-    return !!Array.from(document.querySelectorAll("h1, h2, h3")).find((element) => (element.textContent || "").trim() === "已归档对话");
+    return !!Array.from(document.querySelectorAll("h1, h2, h3")).find((element) => /^(?:已归档对话|Archived threads?)$/i.test((element.textContent || "").trim()));
   }
 
   function archiveRowFromUnarchiveButton(button) {
@@ -632,7 +632,7 @@
 
   function archivedPageRows() {
     if (!archivePageHintVisible()) return [];
-    const rows = Array.from(document.querySelectorAll("button")).filter((button) => (button.textContent || "").trim() === "取消归档").map(archiveRowFromUnarchiveButton).filter(Boolean);
+    const rows = Array.from(document.querySelectorAll("button")).filter((button) => /^(?:取消归档|Unarchive)$/i.test((button.textContent || "").trim())).map(archiveRowFromUnarchiveButton).filter(Boolean);
     rows.forEach((row) => {
       row.dataset.codexArchivePageRow = "true";
       row.setAttribute("data-codex-archive-page-row", "true");
@@ -642,7 +642,7 @@
 
   function archivedSessionRows() {
     if (!archivePageHintVisible()) return [];
-    return sessionRows().filter((row) => row.querySelector('button[aria-label="取消归档对话"]') || row.outerHTML.includes("取消归档") || row.outerHTML.includes("unarchive"));
+    return sessionRows().filter((row) => row.querySelector('button[aria-label="取消归档对话"], button[aria-label="Unarchive thread" i], button[aria-label="Unarchive" i]') || /取消归档|unarchive/i.test(row.outerHTML));
   }
 
   function archivedRows() {
@@ -842,7 +842,7 @@
       for (let depth = 0; fiber && depth < 16; depth += 1, fiber = fiber.return) {
         let hook = fiber.memoizedState;
         for (let index = 0; hook && index < 64; index += 1, hook = hook.next) {
-          const scope = hook.memoizedState?.current;
+          const scope = Array.isArray(hook.memoizedState) ? hook.memoizedState[0] : hook.memoizedState?.current;
           if (!scope || typeof scope.get !== "function" || !values.includes(scope.scope)) continue;
           for (const getter of getters) {
             try {
@@ -981,6 +981,7 @@
       badge?.remove();
       badge = document.createElement("span");
       badge.className = threadIdBadgeClass;
+      badge.setAttribute("data-codex-plus-ext", "builtin-thread-id-badge");
       // 只插自己的节点，不碰官方节点。
       parent.insertBefore(badge, titleNode);
     }
@@ -1127,7 +1128,6 @@
           top: finiteScrollNumber(value.top),
           scrollHeight: finiteNonNegativeNumber(value.scrollHeight),
           clientHeight: finiteNonNegativeNumber(value.clientHeight),
-          ...(typeof value.atBottom === "boolean" ? { atBottom: value.atBottom } : {}),
           at: finiteNonNegativeNumber(value.at),
         };
         if (typeof value.atBottom === "boolean") entries[safeKey].atBottom = value.atBottom;
@@ -1766,8 +1766,10 @@
 
   function installThreadScrollUserIntentCapture() {
     if (window.__codexThreadScrollUserIntentInstalled === codexThreadScrollUserIntentVersion) return;
+    const keyTarget = typeof window?.addEventListener === "function" && typeof window?.removeEventListener === "function" ? window : document;
     document.removeEventListener("wheel", window.__codexThreadScrollWheelIntentHandler, true);
     document.removeEventListener("touchmove", window.__codexThreadScrollTouchIntentHandler, true);
+    if (typeof window?.removeEventListener === "function") window.removeEventListener("keydown", window.__codexThreadScrollKeyIntentHandler, true);
     document.removeEventListener("keydown", window.__codexThreadScrollKeyIntentHandler, true);
     document.removeEventListener("pointerdown", window.__codexThreadScrollPointerIntentHandler, true);
     window.__codexThreadScrollWheelIntentHandler = (event) => window.__codexThreadScrollHandlers?.markUserIntent?.(event);
@@ -1776,14 +1778,16 @@
     window.__codexThreadScrollPointerIntentHandler = (event) => window.__codexThreadScrollHandlers?.markPointerIntent?.(event);
     document.addEventListener("wheel", window.__codexThreadScrollWheelIntentHandler, { capture: true, passive: true });
     document.addEventListener("touchmove", window.__codexThreadScrollTouchIntentHandler, { capture: true, passive: true });
-    document.addEventListener("keydown", window.__codexThreadScrollKeyIntentHandler, true);
+    keyTarget.addEventListener("keydown", window.__codexThreadScrollKeyIntentHandler, true);
     document.addEventListener("pointerdown", window.__codexThreadScrollPointerIntentHandler, true);
     window.__codexThreadScrollUserIntentInstalled = codexThreadScrollUserIntentVersion;
   }
 
   function installThreadScrollNavigationCapture() {
+    const keyTarget = typeof window?.addEventListener === "function" && typeof window?.removeEventListener === "function" ? window : document;
     document.removeEventListener("pointerdown", window.__codexThreadScrollNavigationHandler, true);
     document.removeEventListener("click", window.__codexThreadScrollClickNavigationHandler, true);
+    if (typeof window?.removeEventListener === "function") window.removeEventListener("keydown", window.__codexThreadScrollKeyboardHandler, true);
     document.removeEventListener("keydown", window.__codexThreadScrollKeyboardHandler, true);
     const navigationHandler = (event) => {
       if (!threadScrollRestoreEnabled()) return;
@@ -1810,7 +1814,7 @@
     window.__codexThreadScrollKeyboardHandler = keyboardHandler;
     document.addEventListener("pointerdown", navigationHandler, true);
     document.addEventListener("click", clickHandler, true);
-    document.addEventListener("keydown", keyboardHandler, true);
+    keyTarget.addEventListener("keydown", keyboardHandler, true);
   }
 
   function scheduleThreadScrollSync(forceRestore = false) {

@@ -1,7 +1,7 @@
 //! 网关的路由：Agent 绑定 → 模型名 → 候选上游（供应商 × Key）列表。
 //!
 //! 只看网关自己的共享供应商和模型组（`gateway.json`），与直连模式的供应商无关。模型名有三种写法：
-//! - 裸模型名：池里所有提供它的供应商按池顺序依次尝试；
+//! - 裸模型名：由自动组路由，默认按池顺序依次尝试提供该模型的供应商；
 //! - `<供应商 id>/<模型>`：只发给这个供应商；
 //! - `group/<组 id>`：按模型组的成员与模式展开，成员也可以是另一个组，或带 `*` 的通配符。
 //!
@@ -70,6 +70,8 @@ pub struct RoutePlan {
     /// 候选为空时，冷却中的 Key（按恢复先后排）：最早的那个很快恢复时，候选循环等一等再试它，
     /// 不马上回本地 429（#2802）。有可用候选时为空。
     pub waiting: Vec<WaitingCandidate>,
+    /// 本次路由沿用的网关 Key 策略：认证失败（401/403）时是否自动停用 Key（#3386）。
+    pub disable_on_auth_error: bool,
 }
 
 /// 冷却中的一个候选与它还要冷却多久。
@@ -94,11 +96,30 @@ pub fn relay_models(relay: &RelayProfile) -> Vec<String> {
     models
 }
 
-/// 能聊天的模型：去掉生图模型（见 [`crate::gateway::images::is_image_model`]）。
+/// 不能聊天的模型的名字特征：视频、转写 / 语音、嵌入、重排、审核（#3325）。
+/// 上游给了端点或输出模态的，获取模型列表时已经按它筛掉；这里给没给这些字段的上游兜底。
+const NON_CHAT_MODEL_MARKS: &[&str] = &[
+    // 视频
+    "seedance", "hailuo", "kling", "sora", "veo-", "veo2", "veo3", "wan-2", "wan-3", "wan2.", "happyhorse",
+    // 转写、语音合成
+    "transcribe", "scribe_", "whisper", "tts", "speech", "eleven_",
+    // 嵌入、重排、审核
+    "embedding", "embed-", "rerank", "moderation",
+];
+
+/// 按名字判断是不是不能聊天的模型（不分大小写，忽略供应商前缀）。生图模型另见 `is_image_model`。
+pub fn is_non_chat_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    let name = model.rsplit('/').next().unwrap_or(&model);
+    NON_CHAT_MODEL_MARKS.iter().any(|mark| name.contains(mark))
+}
+
+/// 能聊天的模型：去掉生图模型（见 [`crate::gateway::images::is_image_model`]）和视频、语音、嵌入这类
+/// 不能聊天的模型（见 [`is_non_chat_model`]）。
 pub fn chat_models(relay: &RelayProfile) -> Vec<String> {
     relay_models(relay)
         .into_iter()
-        .filter(|model| !crate::gateway::images::is_image_model(model))
+        .filter(|model| !crate::gateway::images::is_image_model(model) && !is_non_chat_model(model))
         .collect()
 }
 
@@ -140,19 +161,32 @@ fn build_auto_group(
     lists: &[(&RelayProfile, Vec<String>)],
     model: &str,
 ) -> Option<GatewayGroup> {
-    let members: Vec<GroupMember> = lists
+    let mut matching: Vec<_> = lists
         .iter()
         .filter(|(_, models)| models.iter().any(|known| known.eq_ignore_ascii_case(model)))
+        .collect();
+    if matching.len() < 2 {
+        return None;
+    }
+    let key = model.to_ascii_lowercase();
+    let defaults = AutoGroupSettings::default();
+    let settings = gateway.auto_groups.get(&key).unwrap_or(&defaults);
+    if !settings.member_order.is_empty() {
+        matching.sort_by_key(|(relay, _)| {
+            settings
+                .member_order
+                .iter()
+                .position(|id| id == &relay.id)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    let members = matching
+        .into_iter()
         .map(|(relay, _)| GroupMember {
             model: format!("{}/{model}", relay.id),
             weight: 1,
         })
         .collect();
-    if members.len() < 2 {
-        return None;
-    }
-    let key = model.to_ascii_lowercase();
-    let settings = gateway.auto_groups.get(&key).cloned().unwrap_or_default();
     Some(GatewayGroup {
         id: format!("{AUTO_GROUP_PREFIX}{key}"),
         name: model.to_string(),
@@ -161,7 +195,7 @@ fn build_auto_group(
         sticky: settings.sticky,
         members,
         hide_members: settings.hide_members,
-        pick: settings.pick,
+        pick: settings.pick.clone(),
         // 自动组的成员都是同一个模型，不需要另指图像输入模型。
         image_input_model: String::new(),
         extra: Default::default(),
@@ -169,7 +203,7 @@ fn build_auto_group(
 }
 
 /// 池里打开的供应商里多家都有的模型，各自一个自动组（含已隐藏的），按模型第一次出现的先后。
-/// 成员是每家固定的那份 `<供应商 id>/<模型>`，按池顺序；模式、会话固定等取用户改过的设置。
+/// 成员是每家固定的那份 `<供应商 id>/<模型>`；未自定义顺序的成员按池顺序追加。
 pub fn auto_groups(gateway: &GatewaySettings) -> Vec<GatewayGroup> {
     let lists = enabled_relay_models(gateway);
     let mut seen: Vec<String> = Vec::new();
@@ -284,7 +318,7 @@ pub(crate) fn group_listed_for_binding(gateway: &GatewaySettings, binding: &Agen
 /// - 只有一家提供的模型：通常用裸模型名；固定到该供应商的默认模型沿用带前缀的名称
 ///   （Codex 模型目录里另有一份隐藏的裸名，见 [`codex_pinned_default_alias`]）；
 /// - 多家都提供的模型：每家各列一份 `<供应商 id>/<模型>`（固定发给那一家）；打开「多家自动切换」
-///   （`auto_models`）时再单独列一份裸模型名：按池顺序依次尝试各家，出错换下一家；
+///   （`auto_models`）时再单独列一份裸模型名，按自动组的设置路由；
 /// - 最后是有成员的模型组。
 pub fn codex_pool_models(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<String> {
     codex_pool_blocks(gateway, binding).concat()
@@ -318,12 +352,8 @@ pub fn codex_binding_models(gateway: &GatewaySettings, binding: &AgentBinding) -
             return relays.len() + 1;
         }
         match codex_model_route(gateway, binding, &relays, model) {
-            Some((_, upstream, providers))
-                if upstream.eq_ignore_ascii_case(model) && providers > 1 =>
-            {
-                relays.len()
-            }
-            Some((index, _, _)) => index,
+            Some(route) if route.shared_bare => relays.len(),
+            Some(route) => route.index,
             None => relays.len() + 2,
         }
     };
@@ -418,15 +448,11 @@ fn codex_pool_blocks(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<V
     for relay in &relays {
         let mut block = Vec::new();
         // 上游列表里 `<本家 id>/<模型>` 与裸 `<模型>` 常是同一个模型的两份写法（网关类上游会
-        // 同时公布两种），都列出来客户端选择器里就出现重复的模型名（#3268）。按剥掉本家前缀
-        // 后的模型名去重，保留先出现的那份。
-        let self_prefix = format!("{}/", relay.id);
+        // 同时公布两种），都列出来客户端选择器里就出现重复的模型名（#3268 / #3488）。按不区分大小写
+        // 剥掉本家前缀后的模型名去重，保留先出现的那份。
         let mut identities: Vec<String> = Vec::new();
         let mut fresh_entry = |entry: &str, block: &mut Vec<String>, identities: &mut Vec<String>| {
-            let identity = entry
-                .strip_prefix(self_prefix.as_str())
-                .unwrap_or(entry)
-                .to_ascii_lowercase();
+            let identity = strip_self_prefix(&relay.id, entry).to_ascii_lowercase();
             if identities.iter().any(|known| *known == identity) {
                 return;
             }
@@ -523,6 +549,28 @@ pub fn model_entry_window(
                 .and_then(|provider| provider.window_for(&upstream))
         })
         .min()
+}
+
+/// Agent 模型列表里一项的显示名覆盖：它实际会发到的各家里，modelMetadata 写了 display_name 的
+/// 取第一家（与窗口、思考档位同一套成员展开）。都没写返回 None，调用方回落到组名或裸 id。
+pub fn model_entry_display_name(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> Option<String> {
+    model_entry_members(gateway, binding, model)
+        .into_iter()
+        .find_map(|(relay, upstream)| {
+            let slug = crate::model_suffix::parse_model_suffix(upstream.trim()).0;
+            let map = crate::relay_config::parse_model_metadata_map(&relay.model_metadata).ok()?;
+            let metadata = map.get(&slug.to_ascii_lowercase())?;
+            metadata
+                .get("display_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
 }
 
 /// 这一项只发给官方账号供应商时，本机 Codex 官方缓存给这些模型的窗口（取最小）。
@@ -623,8 +671,7 @@ pub fn serving_count(relays: &[&RelayProfile], model: &str) -> usize {
     relays.iter().filter(|relay| serves(relay, model)).count()
 }
 
-/// Codex 模型列表里一项归哪家供应商、发给它的模型名：裸模型名归第一个提供它的供应商
-/// （多家都有时它是「自动切换」入口，元数据取第一家的），`<供应商 id>/<模型>` 归那一家。
+/// Codex 模型列表的默认归属及上游模型名：裸名按池顺序找第一家，限定名归指定供应商。
 /// 模型组和认不出的返回 None。
 pub fn codex_model_owner<'a>(relays: &[&'a RelayProfile], model: &str) -> Option<(usize, String)> {
     if let Some(index) = relays.iter().position(|relay| serves(relay, model)) {
@@ -637,25 +684,65 @@ pub fn codex_model_owner<'a>(relays: &[&'a RelayProfile], model: &str) -> Option
     Some((index, upstream))
 }
 
-/// 目录按实际路由补齐显式声明的模型归属，不改变通用成员查询及请求路由。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CodexModelRoute {
+    pub index: usize,
+    pub upstream: String,
+    pub providers: usize,
+    /// 目录入口的身份。自动组首选的实际模型名可能与入口不同。
+    pub shared_bare: bool,
+}
+
+/// 目录优先使用显式声明或自动组的首选供应商，不改变请求路由。
 pub(crate) fn codex_model_route(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
     relays: &[&RelayProfile],
     model: &str,
-) -> Option<(usize, String, usize)> {
+) -> Option<CodexModelRoute> {
     if binding.selection_for(model).is_some() {
         let members = model_entry_members(gateway, binding, model);
         let (relay, upstream) = members.first()?;
         let index = relays.iter().position(|candidate| candidate.id == relay.id)?;
-        return Some((index, upstream.clone(), serving_count(relays, upstream)));
+        return Some(CodexModelRoute {
+            index,
+            upstream: upstream.clone(),
+            providers: serving_count(relays, upstream),
+            shared_bare: false,
+        });
     }
     if model.starts_with(GROUP_MODEL_PREFIX) {
         return None;
     }
     if let Some((index, upstream)) = codex_model_owner(relays, model) {
         let providers = serving_count(relays, &upstream);
-        return Some((index, upstream, providers));
+        let mut route = CodexModelRoute {
+            index,
+            shared_bare: providers > 1 && upstream.eq_ignore_ascii_case(model),
+            upstream,
+            providers,
+        };
+        if route.shared_bare
+            && gateway
+                .auto_groups
+                .get(&model.to_ascii_lowercase())
+                .is_some_and(|settings| {
+                    !settings.member_order.is_empty()
+                        && matches!(settings.mode, GroupMode::InOrder | GroupMode::Rotate)
+                })
+            && let Some(mut group) = active_auto_group(gateway, model)
+        {
+            // 目录取保存顺序的首个可用成员，不跟着请求的轮换位置变化。
+            group.mode = GroupMode::InOrder;
+            let members = expand_group(gateway, binding, &group, 0, &mut Vec::new(), false);
+            if let Some((relay, upstream)) = members.first()
+                && let Some(index) = relays.iter().position(|candidate| candidate.id == relay.id)
+            {
+                route.index = index;
+                route.upstream = upstream.clone();
+            }
+        }
+        return Some(route);
     }
     let members = codex_model_members(gateway, binding, model);
     let (relay, upstream) = members.first()?;
@@ -664,7 +751,12 @@ pub(crate) fn codex_model_route(
         .iter()
         .filter(|relay| members.iter().any(|(member, _)| member.id == relay.id))
         .count();
-    Some((index, upstream.clone(), providers))
+    Some(CodexModelRoute {
+        index,
+        upstream: upstream.clone(),
+        providers,
+        shared_bare: providers > 1 && upstream.eq_ignore_ascii_case(model),
+    })
 }
 
 /// 仅供目录补全：只返回能够确认归属的模型成员，未知声明不猜默认供应商。
@@ -765,16 +857,34 @@ pub(super) fn retired_codex_model(gateway: &GatewaySettings, binding: &AgentBind
         && !codex_model_available(gateway, binding, model)
 }
 
+/// #3445：登记的选择失效（供应商被编辑 / 重建、与上游自带的同名条目冲突等）不代表模型死了——
+/// 只要池里仍有供应商把它当模型名声明（或组还能展开），它照常能路由，就不能从模型列表里剔除；
+/// 只有真的没人服务了才判不可用（写 patch 与 `GET /gw/<agent>/v1/models` 共用本判断）。
+fn listed_unavailable(gateway: &GatewaySettings, binding: &AgentBinding, model: &str) -> bool {
+    if !unavailable_registered_model(gateway, binding, model) {
+        return false;
+    }
+    if let Some(group) = group_by_model(gateway, model) {
+        return expand_group(gateway, binding, group, 0, &mut Vec::new(), false).is_empty();
+    }
+    !declared_by_any(&binding_pool_relays(gateway, binding), model)
+}
+
 /// 暴露给 Agent 的模型：默认模型在前，然后是池里所有能用的模型和路由组，以及绑定里声明的模型。
 pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<String> {
     let mut models = Vec::new();
     let default = binding_default_model(gateway, binding);
-    if !default.is_empty() && !unavailable_registered_model(gateway, binding, &default) {
+    if !default.is_empty() && !listed_unavailable(gateway, binding, &default) {
         models.push(default);
     }
     let unlisted = unlisted_members(gateway);
     for model in pool_models(gateway, binding) {
-        if unavailable_registered_model(gateway, binding, &model) {
+        // #3445：登记的选择失效但模型仍被池内供应商服务时，除了裸名，也把各供应商的
+        // 限定名一并列出——客户端历史上选过的那份不应消失（见
+        // `generic_agent_catalog_retains_available_historical_selection`）。
+        let stale_but_served = unavailable_registered_model(gateway, binding, &model)
+            && !listed_unavailable(gateway, binding, &model);
+        if listed_unavailable(gateway, binding, &model) {
             for relay in binding_pool_relays(gateway, binding) {
                 if serves(relay, &model)
                     && let Some(pinned) = qualified_catalog_model(gateway, binding, relay, &model)
@@ -785,12 +895,23 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
                 }
             }
         } else if !is_disabled_group_model(gateway, &model) && !models.contains(&model) {
+            let qualifieds: Vec<String> = if stale_but_served {
+                binding_pool_relays(gateway, binding)
+                    .into_iter()
+                    .filter(|relay| serves(relay, &model))
+                    .filter_map(|relay| qualified_catalog_model(gateway, binding, relay, &model))
+                    .filter(|pinned| !unlisted.contains(&pinned.to_ascii_lowercase()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             models.push(model);
+            models.extend(qualifieds);
         }
     }
     for model in binding.declared_models() {
         if !is_disabled_group_model(gateway, &model)
-            && !unavailable_registered_model(gateway, binding, &model)
+            && !listed_unavailable(gateway, binding, &model)
             && !models.contains(&model)
         {
             models.push(model);
@@ -799,7 +920,7 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
     for selection in &binding.model_selections {
         let model = selection.model_name();
         if !is_disabled_group_model(gateway, &model)
-            && !unavailable_registered_model(gateway, binding, &model)
+            && !listed_unavailable(gateway, binding, &model)
             && !models.iter().any(|known| known.eq_ignore_ascii_case(&model))
         {
             models.push(model);
@@ -828,7 +949,10 @@ fn drop_bare_duplicates_of_pinned(
                 .find(|known| known.eq_ignore_ascii_case(&upstream))?;
             (serving_count(&relays, &bare) == 1
                 && !bare.eq_ignore_ascii_case(&default)
-                && !declared.iter().any(|known| known.eq_ignore_ascii_case(&bare)))
+                && !declared.iter().any(|known| known.eq_ignore_ascii_case(&bare))
+                // #3445：裸名上的登记选择已失效但模型仍被服务时，历史选择不该被当成
+                // 冗余重复剔除——裸名与限定名都保留。
+                && !unavailable_registered_model(gateway, binding, &bare))
             .then(|| bare.to_ascii_lowercase())
         })
         .collect();
@@ -1166,6 +1290,19 @@ pub(super) fn model_identity_kind(
         "provider"
     } else {
         "bare"
+    }
+}
+
+/// 不区分大小写剥离本家 `<relay.id>/` 前缀；未命中或剥离后为空时原样返回（#3488）。
+pub(crate) fn strip_self_prefix<'a>(relay_id: &str, model: &'a str) -> &'a str {
+    let Some((prefix, rest)) = model.split_once('/') else {
+        return model;
+    };
+    let rest = rest.trim();
+    if !rest.is_empty() && prefix.trim().eq_ignore_ascii_case(relay_id.trim()) {
+        rest
+    } else {
+        model
     }
 }
 
@@ -2060,6 +2197,7 @@ fn resolve_plan_with(
         candidates,
         cooling,
         waiting: waiting_candidates,
+        disable_on_auth_error: gateway.key_policy.disable_on_auth_error,
     })
 }
 
@@ -2067,6 +2205,39 @@ fn resolve_plan_with(
 mod tests {
     use super::*;
     use crate::settings::RelayMode;
+
+    #[test]
+    fn model_entry_display_name_prefers_model_metadata_over_bare_id() {
+        // #3444 / #3455：裸模型在 modelMetadata 里写了 display_name 时优先使用它。
+        let mut gateway = gateway("deepseek-v4-pro");
+        gateway.providers[0].relay.model_metadata = serde_json::json!({
+            "deepseek-v4-pro": { "display_name": "DeepSeek V4 Pro Custom" }
+        })
+        .to_string();
+        let binding = gateway.binding(&ToolId::Claude).unwrap().clone();
+        assert_eq!(
+            model_entry_display_name(&gateway, &binding, "deepseek-v4-pro").as_deref(),
+            Some("DeepSeek V4 Pro Custom")
+        );
+        // 没有写 display_name 的模型返回 None，交由调用方回落默认名。
+        assert_eq!(model_entry_display_name(&gateway, &binding, "deepseek-v4-flash"), None);
+    }
+
+    #[test]
+    fn chat_models_leave_out_video_audio_and_embedding_models() {
+        // #3325：上游没给端点 / 模态时按名字兜底。
+        let relay = RelayProfile {
+            model_list: [
+                "gpt-6", "qwen3-max", "qwen2.5-coder", "deepseek-v4-pro", "kimi-k3",
+                "alibaba/wan-3.0", "bytedance/seedance-2.5", "minimax/hailuo-3", "openai/gpt-4o-mini-transcribe",
+                "elevenlabs/scribe_v2", "elevenlabs/eleven_v4", "gpt-4o-mini-tts", "openai/text-embedding-3-small",
+                "qwen/text-embedding-v4", "google/gemini-nano-banana-2.1", "gpt-image-2",
+            ]
+            .join("\n"),
+            ..RelayProfile::default()
+        };
+        assert_eq!(chat_models(&relay), vec!["gpt-6", "qwen3-max", "qwen2.5-coder", "deepseek-v4-pro", "kimi-k3"]);
+    }
 
     fn provider(id: &str, models: &str) -> GatewayProvider {
         GatewayProvider {
@@ -3273,6 +3444,109 @@ mod tests {
     }
 
     #[test]
+    fn codex_auto_group_metadata_uses_ranked_members_in_agent_pool() {
+        let model = "catalog-rank-fixture";
+        let mut gateway = gateway(model);
+        gateway.providers = [
+            ("rank-a", "Alpha", "low"),
+            ("rank-b", "Beta", "high"),
+            ("rank-c", "Gamma", "medium"),
+        ]
+        .map(|(id, display, effort)| {
+            let mut provider = provider(id, model);
+            provider.relay.model_metadata = serde_json::json!({
+                (model): {
+                    "display_name": display,
+                    "supported_reasoning_levels": [{ "effort": effort }],
+                    "default_reasoning_level": effort,
+                    "codex_plus_fast_support": if id == "rank-b" { "supported" } else { "unsupported" },
+                }
+            })
+            .to_string();
+            provider
+        })
+        .into();
+        gateway
+            .bindings
+            .get_mut("claude")
+            .unwrap()
+            .pool_exclude
+            .push("rank-c".into());
+        let metadata = |gateway: &GatewaySettings| -> serde_json::Value {
+            let binding = gateway.binding(&ToolId::Claude).unwrap();
+            let catalog = crate::gateway::apply::codex_gateway_model_catalog(gateway, binding);
+            serde_json::from_str(&catalog.model_metadata).unwrap()
+        };
+        assert_eq!(metadata(&gateway)[model]["default_reasoning_level"], "low");
+
+        gateway.auto_groups.insert(
+            model.into(),
+            AutoGroupSettings {
+                member_order: ["rank-c", "rank-b", "rank-a"].map(str::to_string).into(),
+                ..AutoGroupSettings::default()
+            },
+        );
+        assert_eq!(routed(&gateway, model)[0].0, "rank-b");
+        let catalog = metadata(&gateway);
+        assert_eq!(catalog[model]["default_reasoning_level"], "high");
+        // Fast 和合入排序前一样跟着目录首选（现在是排在最前的成员）显示。
+        assert_eq!(
+            catalog[model]["additional_speed_tiers"],
+            serde_json::json!(["fast"])
+        );
+        assert_eq!(
+            catalog["rank-b/catalog-rank-fixture"]["additional_speed_tiers"],
+            serde_json::json!(["fast"])
+        );
+        assert_eq!(
+            catalog["rank-a/catalog-rank-fixture"]["default_reasoning_level"],
+            "low"
+        );
+    }
+
+    #[test]
+    fn codex_ranked_auto_group_checks_capabilities_when_member_name_collides() {
+        let model = "catalog-collision";
+        let collision = "rank-b/catalog-collision";
+        let mut gateway = gateway(model);
+        let mut first = provider("rank-a", model);
+        first.relay.model_metadata = serde_json::json!({
+            (model): { "input_modalities": ["text"] }
+        })
+        .to_string();
+        let second = provider("rank-b", model);
+        let mut native = provider("native", collision);
+        native.relay.model_metadata = serde_json::json!({
+            (collision): {
+                "input_modalities": ["text", "image"],
+                "codex_plus_fast_support": "supported"
+            }
+        })
+        .to_string();
+        gateway.providers = vec![first, second, native];
+        gateway.auto_groups.insert(
+            model.into(),
+            AutoGroupSettings {
+                member_order: vec!["rank-b".into(), "rank-a".into()],
+                ..AutoGroupSettings::default()
+            },
+        );
+
+        let binding = gateway.binding(&ToolId::Claude).unwrap();
+        let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, binding);
+        let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        assert_eq!(metadata[model]["codex_plus_group"], "自动组");
+        assert_eq!(
+            metadata[model]["input_modalities"],
+            serde_json::json!(["text"])
+        );
+        assert_eq!(
+            metadata[collision]["input_modalities"],
+            serde_json::json!(["text", "image"])
+        );
+    }
+
+    #[test]
     fn usage_groups_only_hold_when_this_request_switched_member() {
         // 额度优先每次按实时额度重排：固定在 A 后 A 的余量落到 B 后面，A 照常回答不能被判成顶替，
         // 否则额度接近的两个账号会每 10 分钟来回切、缓存反复失效。
@@ -3663,6 +3937,74 @@ mod tests {
     }
 
     #[test]
+    fn codex_binding_models_dedupe_single_provider_bare_and_qualified_forms_and_case() {
+        use crate::gateway::store::DefaultModelSelection;
+
+        // 场景 A（#3488）：单供应商模型在默认固定为 `<id>/3.0` 且历史 model_selections 残留
+        // `<id>/2.5` 时，目录保留旧会话可用的 `<id>/2.5` 但标为 visibility=hide，同一供应商下只露 1 条。
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(provider("MyRelay", "xxx-3.0-pro\nxxx-2.5-flash"));
+        gateway.bindings.insert(
+            "codex".to_string(),
+            AgentBinding {
+                enabled: true,
+                model: "MyRelay/xxx-3.0-pro".to_string(),
+                model_selections: vec![DefaultModelSelection {
+                    provider_id: "MyRelay".to_string(),
+                    upstream_model: "xxx-2.5-flash".to_string(),
+                    provider_source: String::new(),
+                    provider_removed: false,
+                }],
+                ..AgentBinding::default()
+            },
+        );
+        let binding = gateway.binding(&ToolId::Codex).unwrap().clone();
+        let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, &binding);
+        let listed: Vec<String> = catalog
+            .model_list
+            .lines()
+            .map(|line| crate::model_suffix::parse_model_suffix(line).0)
+            .collect();
+        let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        let visible_25: Vec<&String> = listed
+            .iter()
+            .filter(|m| {
+                (m.eq_ignore_ascii_case("xxx-2.5-flash")
+                    || m.eq_ignore_ascii_case("MyRelay/xxx-2.5-flash"))
+                    && metadata[m.as_str()]["visibility"] != "hide"
+            })
+            .collect();
+        assert_eq!(visible_25.len(), 1, "目录里 2.5 可见条目应只有 1 条：{listed:?}");
+        assert_eq!(metadata["MyRelay/xxx-2.5-flash"]["visibility"], "hide");
+        assert_eq!(metadata["xxx-3.0-pro"]["visibility"], "hide");
+
+        // 场景 B：上游同时公布裸名与大小写不同的 `<id>/<model>` 前缀时，池列表直接去重。
+        let mut mixed_case = GatewaySettings::default();
+        mixed_case.providers.push(provider(
+            "MyRelay",
+            "xxx-2.5-flash\nmyrelay/xxx-2.5-flash",
+        ));
+        mixed_case.bindings.insert(
+            "codex".to_string(),
+            AgentBinding {
+                enabled: true,
+                model: "xxx-2.5-flash".to_string(),
+                ..AgentBinding::default()
+            },
+        );
+        let mixed_binding = mixed_case.binding(&ToolId::Codex).unwrap().clone();
+        let pool = codex_pool_models(&mixed_case, &mixed_binding);
+        assert_eq!(
+            pool.iter()
+                .filter(|m| m.eq_ignore_ascii_case("xxx-2.5-flash")
+                    || m.eq_ignore_ascii_case("myrelay/xxx-2.5-flash"))
+                .count(),
+            1,
+            "池列表对大小写不同的本家前缀只应保留 1 条：{pool:?}"
+        );
+    }
+
+    #[test]
     fn codex_endpoint_uses_provider_entries_without_changing_other_agents() {
         let mut gateway = gateway("kimi-k3");
         let binding = gateway.binding(&ToolId::Claude).unwrap().clone();
@@ -3853,7 +4195,12 @@ mod tests {
         let relays = binding_pool_relays(&gateway, binding);
         assert_eq!(
             codex_model_route(&gateway, binding, &relays, "ds/deepseek-v4-pro"),
-            Some((0, "deepseek-v4-pro".into(), 2))
+            Some(CodexModelRoute {
+                index: 0,
+                upstream: "deepseek-v4-pro".into(),
+                providers: 2,
+                shared_bare: false,
+            })
         );
         let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, binding);
         let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
@@ -3976,10 +4323,10 @@ mod tests {
             vec![pair("native", "ds/deepseek-v4-pro")]
         );
         let relays = binding_pool_relays(&gateway, binding);
-        let (index, upstream, _) =
+        let route =
             codex_model_route(&gateway, binding, &relays, "native/ds/deepseek-v4-pro").unwrap();
-        assert_eq!(relays[index].id, "native");
-        assert_eq!(upstream, "ds/deepseek-v4-pro");
+        assert_eq!(relays[route.index].id, "native");
+        assert_eq!(route.upstream, "ds/deepseek-v4-pro");
         let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, binding);
         let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
         assert_eq!(
@@ -4002,10 +4349,10 @@ mod tests {
         gateway.providers.push(provider("native3", "native/ds/deepseek-v4-pro"));
         let binding = gateway.binding(&ToolId::Claude).unwrap();
         let relays = binding_pool_relays(&gateway, binding);
-        let (index, upstream, _) =
+        let route =
             codex_model_route(&gateway, binding, &relays, "native/ds/deepseek-v4-pro").unwrap();
-        assert_eq!(relays[index].id, "native3");
-        assert_eq!(upstream, "native/ds/deepseek-v4-pro");
+        assert_eq!(relays[route.index].id, "native3");
+        assert_eq!(route.upstream, "native/ds/deepseek-v4-pro");
     }
 
     #[test]
@@ -4053,7 +4400,8 @@ mod tests {
         gateway.providers.push(provider("native", "ds/deepseek-v4-pro"));
         let binding = gateway.binding(&ToolId::Claude).unwrap();
         let models = binding_exposed_models(&gateway, binding);
-        assert!(!models.iter().any(|model| model == "ds/deepseek-v4-pro"), "{models:?}");
+        // #3445：登记名失效但 native 仍声明该模型，照常列出（连同 native 的限定名）。
+        assert!(models.iter().any(|model| model == "ds/deepseek-v4-pro"), "{models:?}");
         assert!(models.iter().any(|model| model == "native/ds/deepseek-v4-pro"), "{models:?}");
         assert_eq!(
             routed(&gateway, "native/ds/deepseek-v4-pro"),
@@ -4179,6 +4527,113 @@ mod tests {
                 .iter()
                 .any(|m| m == "deepseek-v4-pro")
         );
+    }
+
+    #[test]
+    fn auto_group_reorder_changes_route_and_keeps_rotation() {
+        let model = "auto-order-regression";
+        let mut initial = gateway(model);
+        initial.providers = ["order-a", "order-b", "order-c"]
+            .map(|id| provider(id, model))
+            .into();
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::gateway::store::GatewayStore::at(temp.path().join("gateway.json"));
+        store.save(&initial).unwrap();
+        let resolve = |gateway: &GatewaySettings, conversation| {
+            resolve_plan(gateway, &ToolId::Claude, model, Some(conversation)).unwrap()
+        };
+        let first = resolve(&initial, "auto-order-regression-cache");
+        assert_eq!(first.candidates[0].relay.id, "order-a");
+        remember_answer(&first, &first.candidates[0]);
+        let set_mode = |mode, sticky| {
+            store
+                .update(|gateway| {
+                    let settings = gateway.auto_groups.entry(model.into()).or_default();
+                    settings.mode = mode;
+                    settings.sticky = sticky;
+                    Ok(())
+                })
+                .unwrap()
+                .0
+        };
+        let session = set_mode(GroupMode::InOrder, GroupSticky::Session);
+        let first = resolve(&session, "auto-order-regression-session");
+        remember_answer(&first, &first.candidates[0]);
+        let reorder = |ids: [&str; 3]| {
+            crate::gateway::apply::reorder_auto_group_members(
+                &store,
+                model,
+                &ids.map(|id| format!("order-{id}/{model}")),
+            )
+            .unwrap()
+        };
+        let reordered = reorder(["c", "b", "a"]);
+        assert_eq!(
+            auto_groups(&reordered)[0]
+                .members
+                .iter()
+                .map(|member| member.model.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "order-c/auto-order-regression",
+                "order-b/auto-order-regression",
+                "order-a/auto-order-regression"
+            ]
+        );
+        assert_eq!(
+            routed(&reordered, model),
+            [
+                pair("order-c", model),
+                pair("order-b", model),
+                pair("order-a", model)
+            ]
+        );
+        // 排序后，固定在旧首选上的会话仍先试它，但它回答只算临时顶替，到期回到新排的第一个。
+        let session_after_reorder = resolve(&reordered, "auto-order-regression-session");
+        assert_eq!(session_after_reorder.candidates[0].relay.id, "order-a");
+        remember_answer(&session_after_reorder, &session_after_reorder.candidates[0]);
+        let session_key = (
+            session_after_reorder.group_id.clone().unwrap(),
+            "auto-order-regression-session".to_string(),
+        );
+        let session_sticky = sticky_table()
+            .lock()
+            .unwrap()
+            .get(&session_key)
+            .cloned()
+            .unwrap();
+        assert_eq!(session_sticky.3, FALLBACK_STICKY_TTL, "排序后旧首选只临时固定");
+        assert!(session_sticky.4);
+        sticky_table()
+            .lock()
+            .unwrap()
+            .get_mut(&session_key)
+            .unwrap()
+            .2 = Instant::now() - FALLBACK_STICKY_TTL - Duration::from_secs(1);
+        assert_eq!(
+            resolve(&reordered, "auto-order-regression-session").candidates[0]
+                .relay
+                .id,
+            "order-c",
+            "临时固定到期后按新顺序"
+        );
+        let off = set_mode(GroupMode::InOrder, GroupSticky::Off);
+        assert_eq!(
+            resolve(&off, "auto-order-regression-cache").candidates[0]
+                .relay
+                .id,
+            "order-c"
+        );
+
+        let rotate = set_mode(GroupMode::Rotate, GroupSticky::Off);
+        assert_eq!(routed(&rotate, model)[0].0, "order-c");
+        let reordered = reorder(["a", "c", "b"]);
+        let preview = preview_plan(&reordered, &ToolId::Claude, model, None).unwrap();
+        assert_eq!(preview.candidates[0].relay.id, "order-c");
+        let firsts: Vec<_> = (0..3)
+            .map(|_| routed(&reordered, model).remove(0).0)
+            .collect();
+        assert_eq!(firsts, ["order-c", "order-b", "order-a"]);
     }
 
     #[test]

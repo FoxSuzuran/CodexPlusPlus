@@ -48,7 +48,7 @@ export type AgentBinding = {
 export type GatewaySettings = {
   version: number;
   bindings: Partial<Record<GatewayAgentId, AgentBinding>>;
-  keyPolicy: { mode: KeyRotationMode };
+  keyPolicy: { mode: KeyRotationMode; disableOnAuthError?: boolean };
   restoreOnExit: boolean;
   /** 左键点托盘图标弹出快捷面板（旧版后端没有这个字段，视为开）。 */
   trayPanel?: boolean;
@@ -109,8 +109,12 @@ export type GatewayPoolEntry = {
   stripResponsesImageDetail?: boolean;
   /** 转发前移除 Responses `include` 里的 `output.encrypted_content`。旧版后端没有。 */
   stripResponsesOutputEncryptedContent?: boolean;
+  /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG。旧版后端没有。 */
+  imageCompress?: boolean;
   /** 不向该上游发送 `tool_search`（#2868）。旧版后端没有。 */
   disableToolSearch?: boolean;
+  /** 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。旧版后端没有。 */
+  multiAgent?: string;
   /** 归哪个 Agent 的页面：codex（引用 Codex 直连供应商的）、claude（Claude 页添加或导入的）；本地服务页加的为空。旧版后端没有。 */
   owner?: "codex" | "claude" | null;
   /** 引用的 Codex 直连供应商 id：地址、Key、模型在 Codex「连接与供应商」里改，共享供应商里只读。旧版后端没有。 */
@@ -144,6 +148,8 @@ export type GatewayPoolEntry = {
   customHeaders?: ProviderHeaderView[];
   /** 这家的全部 Key / 登录账号（打码），各自的设置和额度。旧版后端没有。 */
   credentials?: CredentialView[];
+  /** 当前用于计费查询的 Key 标识，原文不在池载荷里。 */
+  activeKeyId?: string;
   /** 这家多个 Key / 账号之间怎么分请求；`rotationSet` 为 false 时跟着全局的 Key 策略。旧版后端没有。 */
   rotation?: CredentialRotation;
   rotationSet?: boolean;
@@ -187,6 +193,8 @@ export type CredentialView = {
   id: string;
   kind: "account" | "key";
   label: string;
+  /** 用户给 API Key 填写的备注名（#3367）。 */
+  note?: string;
   plan: string;
   quota?: ProviderQuota | null;
   settings: CredentialSettings;
@@ -195,14 +203,14 @@ export type CredentialView = {
 /** 已保存的 new-api 访问令牌：只有打码后的样子和用户 ID。 */
 export type NewApiAccessView = { masked: string; userId: string };
 
-/** 供应商已保存的一个 Key：后端只给标识和打码后的样子，原文不出后端。删除 / 替换按 `id`。 */
-export type ProviderKeyView = { id: string; masked: string };
+/** 供应商已保存的一个 Key：后端只给标识、自定义备注和打码后的样子，原文不出后端。删除 / 替换按 `id`。 */
+export type ProviderKeyView = { id: string; name?: string; masked: string };
 
-/** Key 池健康状态里的 Key 标识换成打码后的 Key 显示；只剩一个 Key 时 Key 池按 `primary` 记。找不到就原样显示标识。 */
+/** Key 池健康状态里的 Key 标识换成备注名或打码后的 Key 显示；只剩一个 Key 时 Key 池按 `primary` 记。找不到就原样显示标识。 */
 export function keyLabel(keys: ProviderKeyView[] | undefined, keyId: string): string {
   const list = keys ?? [];
   const found = list.find((key) => key.id === keyId) ?? (keyId === "primary" && list.length === 1 ? list[0] : undefined);
-  return found ? found.masked : keyId;
+  return found ? (found.name?.trim() || found.masked) : keyId;
 }
 
 export type ProviderPrice = { currency: string; input: number; cachedInput: number; output: number };
@@ -222,6 +230,47 @@ export type GatewayGroupEntry = {
   /** 图像输入模型（#3150）：请求带图片时改发给它；空表示跟随默认（图片能力取各成员交集）。 */
   imageInputModel?: string;
 };
+
+type GroupOrder = Pick<GatewayGroupEntry, "mode" | "members">;
+
+export function canReorderGroupMembers({ mode, members }: GroupOrder): boolean {
+  return (mode === "inOrder" || mode === "rotate") && members.length > 1;
+}
+
+/** 成员的稳定标识（React key、拖动 id）：第一次出现用模型名，旧数据里重复的成员加上第几次出现。 */
+export function groupMemberKeys(members: readonly { model: string }[]): string[] {
+  const seen = new Map<string, number>();
+  return members.map(({ model }) => {
+    const count = seen.get(model) ?? 0;
+    seen.set(model, count + 1);
+    return count === 0 ? model : `${model}\n${count + 1}`;
+  });
+}
+
+/** `active` / `over` 是 {@link groupMemberKeys} 给的标识；返回移位后的成员模型名列表，没有有效移位时返回 null。 */
+export function groupMemberDropOrder(group: GroupOrder, active: string, over: string | null): string[] | null {
+  if (!canReorderGroupMembers(group) || !over || active === over) return null;
+  const keys = groupMemberKeys(group.members);
+  const from = keys.indexOf(active);
+  const to = keys.indexOf(over);
+  if (from < 0 || to < 0) return null;
+  const models = group.members.map((member) => member.model);
+  models.splice(to, 0, ...models.splice(from, 1));
+  return models;
+}
+
+/** 按模型名列表排出成员；重复的成员按出现次数逐个对上，对不上（成员已变化）返回 null。 */
+export function orderGroupMembers<T extends { model: string }>(members: readonly T[], models: readonly string[]): T[] | null {
+  if (members.length !== models.length) return null;
+  const remaining = [...members];
+  const ordered: T[] = [];
+  for (const model of models) {
+    const index = remaining.findIndex((member) => member.model === model);
+    if (index < 0) return null;
+    ordered.push(...remaining.splice(index, 1));
+  }
+  return ordered;
+}
 
 /** 自动组：池里多家都有的模型各一个，`name` 是模型名，`id` 是 `auto:<小写模型名>`。 */
 export type AutoGroupEntry = GatewayGroupEntry & { hidden: boolean; customized: boolean };
@@ -1222,7 +1271,13 @@ export function memberStatus(payload: GatewayPayload | null, relayId: string, no
     .filter((agent) => agent.last?.result === "answered" && agent.last.steps.at(-1)?.relayId === relayId && nowMs - agent.last.finishedAtMs < RECENT_USE_MS)
     .sort((left, right) => (right.last?.finishedAtMs ?? 0) - (left.last?.finishedAtMs ?? 0))[0];
   if (answered) return { state: "answered", text: "{0} 刚用过", args: [agentName(answered.agent)] };
-  if (unhealthy.length) return { state: "idle", text: "{0} 个 Key · {1} 个冷却中", args: [keyCount, unhealthy.length] };
+  if (unhealthy.length) {
+    const disabled = unhealthy.filter((key) => key.state === "disabled").length;
+    const cooling = unhealthy.length - disabled;
+    if (disabled && !cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用", args: [keyCount, disabled] };
+    if (disabled && cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用 · {2} 个冷却中", args: [keyCount, disabled, cooling] };
+    return { state: "idle", text: "{0} 个 Key · {1} 个冷却中", args: [keyCount, unhealthy.length] };
+  }
   return { state: "idle", text: "{0} 个 Key", args: [Math.max(keyCount, 1)] };
 }
 
@@ -1488,13 +1543,17 @@ export type ProviderDraft = {
   stripResponsesImageDetail?: boolean;
   /** 转发前移除 Responses `include` 里的 `output.encrypted_content`。 */
   stripResponsesOutputEncryptedContent?: boolean;
+  /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG。 */
+  imageCompress?: boolean;
   /** 不向上游发送 `tool_search`：上游 400 时开启（#2868）。 */
   disableToolSearch?: boolean;
+  /** 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。 */
+  multiAgent?: string;
   /** 自定义请求头（#3075）：测试、拉模型、实际请求都带上；不带表示不改。 */
   customHeaders?: ProviderHeaderRow[];
 };
 
-const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, disableToolSearch: false };
+const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, disableToolSearch: false, multiAgent: "" };
 
 export function providerDraftFromPreset(preset: GatewayPreset | null): ProviderDraft {
   if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
@@ -1527,7 +1586,9 @@ export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
     subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
     stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
     stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
+    imageCompress: entry.imageCompress === true,
     disableToolSearch: entry.disableToolSearch === true,
+    multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
     customHeaders: providerHeaderRows(entry.customHeaders),
   };
 }
@@ -1548,7 +1609,9 @@ export function providerInput(draft: ProviderDraft) {
     ...(draft.subscriptionPolicy !== undefined ? { subscriptionPolicy: draft.subscriptionPolicy } : {}),
     stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
     stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
+    imageCompress: draft.imageCompress === true,
     disableToolSearch: draft.disableToolSearch === true,
+    multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
     ...(draft.customHeaders !== undefined ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}),
   };
 }
@@ -1679,7 +1742,10 @@ export function currencySymbol(currency: string): string {
 }
 
 export function formatMoney(amount: number, currency: string): string {
-  return `${currencySymbol(currency)}${amount.toFixed(2)}`;
+  const formatted = Number.isFinite(amount)
+    ? amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    : amount.toFixed(2);
+  return `${currencySymbol(currency)}${formatted}`;
 }
 
 /** 缓存命中率（命中的输入 / 全部输入），没有输入时为 null。 */

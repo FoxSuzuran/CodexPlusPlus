@@ -23,7 +23,7 @@ import {
 import { Check, ChevronRight, Copy, GripVertical, Pencil, Plus, RefreshCw, Search, X, Zap } from "lucide-react";
 import { getLanguage, t, tf } from "./i18n";
 import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layout";
-import { ProviderBalancePoolBadge, RelayBillingPoolBadge, RelayBillingPoolLabel, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
+import { RelayBillingRefreshButton, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
 import { providerHeadersSummary } from "./relay-headers";
 import {
@@ -35,7 +35,9 @@ import {
   gatewayPresets,
   groupModeLabel,
   groupStickyLabel,
+  globMatches,
   importCandidates,
+  isPattern,
   memberStatus,
   pendingImportCount,
   pendingImports,
@@ -76,11 +78,75 @@ import { withUnlistedAutoCompact } from "./gateway-auto-compact-model";
 import { ProviderReasoningDialog, reasoningSummary, type ReasoningSyncPick } from "./ProviderReasoningDialog";
 import { ProviderModelsDialog, type ModelSyncPicks } from "./ProviderModelsDialog";
 import { ProviderKeyList } from "./ProviderKeyList";
+import { providerRowSubtitle, ProviderRowReadings } from "./ProviderRowReadings";
 import { ProviderTestDialog } from "./ProviderTestDialog";
 import { takeGatewayJump, useGatewayViewState } from "./gateway-store";
 import { useEscapeLayer } from "./use-escape-layer";
 import { useModalShell } from "./use-modal-shell";
 import { MAGPIE_UPSTREAM_ID, togglePoolPick } from "./third-party-import-model";
+
+/** 计算删除共享池供应商时受影响的 Agent 绑定与自定义模型组（无影响时返回空串）。 */
+export function poolProviderDeleteImpact(payload: GatewayPayload | null | undefined, entry: GatewayPoolEntry | null | undefined): string {
+  if (!payload || !entry) return "";
+  const idLower = entry.id.toLowerCase();
+  const prefix = `${idLower}/`;
+  const entryModelsLower = new Set(entry.models.map((model) => model.toLowerCase()));
+  const otherEnabled = (payload.pool ?? []).filter((item) => item.id !== entry.id && item.enabled !== false);
+  const refsModel = (model: string | null | undefined, exclude: string[] = []): boolean => {
+    const trimmed = (model ?? "").trim();
+    if (!trimmed) return false;
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith(prefix)) return true;
+    if (!entryModelsLower.has(lower)) return false;
+    return !otherEnabled.some((item) => !exclude.includes(item.id) && item.models.some((m) => m.toLowerCase() === lower));
+  };
+  const affectedAgents: string[] = [];
+  for (const agent of payload.agents ?? []) {
+    const binding = payload.gateway.bindings[agent.agent];
+    const exclude = binding?.poolExclude ?? [];
+    const imageModel = payload.gateway.imageModels?.[agent.agent] ?? "";
+    const directHit = agent.directPoolProvider === entry.id;
+    const bindingHit = Boolean(binding && (
+      binding.defaultModelSelection?.providerId === entry.id
+      || refsModel(binding.model, exclude)
+      || refsModel(binding.titleModel, exclude)
+      || refsModel(binding.compactionModel, exclude)
+      || refsModel(binding.autoReviewModel, exclude)
+      || refsModel(binding.claudeRoles?.opus, exclude)
+      || refsModel(binding.claudeRoles?.sonnet, exclude)
+      || refsModel(binding.claudeRoles?.haiku, exclude)
+      || refsModel(binding.claudeRoles?.subagent, exclude)
+    ));
+    const imageHit = imageModel.trim().toLowerCase().startsWith(prefix);
+    if (directHit || bindingHit || imageHit) affectedAgents.push(agent.name);
+  }
+  const affectedGroups: string[] = [];
+  for (const group of payload.groups ?? []) {
+    const memberHit = group.members.some((member) => {
+      const text = member.model.trim();
+      if (!text) return false;
+      const lower = text.toLowerCase();
+      if (lower.startsWith(prefix)) return true;
+      if (isPattern(text)) {
+        return entry.models.some((model) => globMatches(text, `${entry.id}/${model}`) || globMatches(text, model));
+      }
+      return entryModelsLower.has(lower) && !otherEnabled.some((item) => item.models.some((m) => m.toLowerCase() === lower));
+    });
+    const imageHit = (group.imageInputModel ?? "").trim().toLowerCase().startsWith(prefix);
+    if (memberHit || imageHit) affectedGroups.push(group.name);
+  }
+  const parts: string[] = [];
+  if (affectedAgents.length) parts.push(tf("受影响的 Agent：{0}", [affectedAgents.join("、")]));
+  if (affectedGroups.length) parts.push(tf("受影响的模型组：{0}", [affectedGroups.join("、")]));
+  return parts.join("；");
+}
+
+/** 构造删除共享池供应商的确认文案（附受影响的 Agent 与自定义模型组）。 */
+export function poolProviderDeleteConfirmMessage(payload: GatewayPayload | null, entry: GatewayPoolEntry): string {
+  const base = tf("从本地服务删除「{0}」？直连模式里的供应商不受影响。", [maskAccountName(entry.name)]);
+  const impact = poolProviderDeleteImpact(payload, entry);
+  return impact ? `${base}\n\n${impact}` : base;
+}
 
 /** 能在网关里直接登录的订阅。 */
 export type AccountKind = "chatgpt" | "chatgpt-api" | "copilot" | "grok" | `sub:${string}`;
@@ -254,22 +320,6 @@ function ResetCreditsRow({ entry, busy, run }: { entry: GatewayPoolEntry; busy: 
         ) : null}
       </span>
     </div>
-  );
-}
-
-/** 折叠状态下的重置券张数：和 5h / 每周额度条并排，一眼看出还有没有牌可打。 */
-function ResetCardsChip({ entry }: { entry: GatewayPoolEntry }) {
-  const usable = usableResetCardCount(entry);
-  if (usable === null) return null;
-  const soonest = soonestResetCardExpiry(entry);
-  return (
-    <span
-      className="gw-reset-chip"
-      data-tone={usable ? "ok" : "none"}
-      title={soonest ? tf("最近一张 {0} 到期", [creditTime(soonest, t("未知"))]) : usable ? t("未提供到期时间") : t("没有重置卡")}
-    >
-      {tf("重置券 {0}", [String(usable)])}
-    </span>
   );
 }
 
@@ -828,6 +878,7 @@ function PoolRow({
   const failures = (payload?.health.keys ?? []).filter((key) => key.relayId === entry.id && key.state !== "ok");
   const breaker = payload?.health.providers.some((item) => item.relayId === entry.id && item.breakerOpen);
   const tone = !enabled ? "off" : status.state === "cooling" ? "error" : "on";
+  // 倍率 / 余额显示在名字下面（ProviderRowReadings，同一个缓存键、同一次查询）；这里只用来判断访问令牌、给刷新入口。
   const billing = useRelayBillingProbe(
     relayBillingGatewayCacheKey(entry),
     () => invoke<Partial<RelayBillingProbe> & { status: string }>("probe_gateway_provider_billing", { id: entry.id }),
@@ -841,10 +892,7 @@ function PoolRow({
     const title = clear ? t("清除访问令牌") : t("保存访问令牌");
     if (await run(`newapi-access:${entry.id}`, "save_gateway_provider_newapi_access", { id: entry.id, token, userId, clear }, title)) setAccessOpen(false);
   };
-  const sub = (entry.account
-    ? [t("订阅登录"), tf("{0} 个模型", [entry.models.length])]
-    : [linked ? t("来自 Codex") : "", protocolLabel(entry.protocol), presetHost(entry.baseUrl), tf("{0} 个模型", [entry.models.length])]
-  ).filter(Boolean).join(" · ");
+  const sub = <>{linked ? `${t("来自 Codex")} · ` : null}{providerRowSubtitle(entry, payload)}</>;
   // 价格、代理各开各的弹窗。
   const [extrasOpen, setExtrasOpen] = useState<"price" | "proxy" | null>(null);
   const [limitsOpen, setLimitsOpen] = useState(false);
@@ -896,7 +944,7 @@ function PoolRow({
     if (await run(`limits:${entry.id}`, "save_gateway_provider_limits", { id: entry.id, rpm, concurrency }, t("保存限速"))) setLimitsOpen(false);
   };
   const remove = async () => {
-    const ok = await appConfirm(tf("从本地服务删除「{0}」？直连模式里的供应商不受影响。", [maskAccountName(entry.name)]), { title: t("删除供应商"), confirmText: t("删除"), danger: true });
+    const ok = await appConfirm(poolProviderDeleteConfirmMessage(payload, entry), { title: t("删除供应商"), confirmText: t("删除"), danger: true });
     if (ok) await run(`remove:${entry.id}`, "delete_gateway_provider", { id: entry.id }, t("删除供应商"));
   };
   return (
@@ -921,11 +969,7 @@ function PoolRow({
         <Avatar baseUrl={entry.baseUrl} name={entry.name} size="lg" />
         <div className="gw-pool-main">
           <strong>{maskAccountName(entry.name)}</strong>
-          <small>{sub}</small>
-          {hasQuota ? entry.quota
-            ? <QuotaWindows compact maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} quota={entry.quota} />
-            : <small>{t("额度待刷新")}</small> : null}
-          {entry.account === "chatgpt" ? <ResetCardsChip entry={entry} /> : null}
+          <small>{sub}<ProviderRowReadings entry={entry} /></small>
         </div>
         <span className="gw-pool-status">
           {newModels && !linked ? (
@@ -934,13 +978,21 @@ function PoolRow({
             </button>
           ) : null}
           <i className="gw-dot" data-tone={tone} />
-          {/* 订阅账号空闲时显示套餐（和剩余额度），中转站（sub2api / new-api）显示倍率（和余额），其它供应商显示 Key 数。 */}
-          {!enabled ? t("已关闭") : status.state === "idle" && entry.account && entry.plan ? entry.plan
-            : status.state === "idle" && billing.probe?.rate ? <RelayBillingPoolLabel probe={billing.probe} />
+          {/* 套餐、倍率、余额都在名字下面那几行（ProviderRowReadings），右边只放状态和刷新入口，不重复。 */}
+          {!enabled ? t("已关闭")
             // 只有一个 Key（订阅登录就是一个账号）时「🔑 1」没信息量，写「可用」。
             : status.text === "{0} 个 Key" && Number(status.args[0]) <= 1 ? t("可用") : <MemberStatusLabel status={status} />}
-          {enabled && billing.probe ? <RelayBillingPoolBadge failure={billing.failure} loading={billing.loading} onRefresh={billing.refresh} probe={billing.probe} /> : null}
-          {vendorBalance.balance ? <ProviderBalancePoolBadge balance={vendorBalance.balance} loading={vendorBalance.loading} onRefresh={vendorBalance.refresh} /> : null}
+          {enabled && (billing.probe || vendorBalance.balance) ? (
+            // 和「重新识别」同一种隐形按钮：悬停这一行才出现，不挤动「● 可用」。
+            <RelayBillingRefreshButton
+              className="relay-billing-retry"
+              loading={billing.loading || vendorBalance.loading}
+              onRefresh={() => {
+                if (billing.probe) billing.refresh();
+                if (vendorBalance.balance) vendorBalance.refresh();
+              }}
+            />
+          ) : null}
           {enabled && !billing.probe && billing.settled ? (
             <RelayBillingRetry failure={billing.failure} loading={billing.loading} onRefresh={billing.refresh} />
           ) : null}

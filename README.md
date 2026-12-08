@@ -48,7 +48,7 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
 
 | Agent | Codex++ 能做什么 |
 | --- | --- |
-| **Codex 桌面版** | 聚合（经本地服务）或直连接入供应商、协议转换、会话管理、界面增强、Codex 插件、多开、拓展与桌宠 |
+| **Codex 桌面版** | 聚合（经本地服务）或直连接入供应商、协议转换、请求避震（默认关）、会话管理、界面增强、Codex 插件、多开、拓展与桌宠 |
 | **Claude Code** | 聚合时经本地服务接入任意协议的供应商（Anthropic 请求转成 Chat / Responses / Gemini），直连时把 Anthropic 协议的供应商直接写进它自己的配置；接入 Computer Use |
 | **Claude Desktop** | 始终经本地服务接入供应商；完整功能模式（中文界面、听写、Cowork）、补丁副本、万物皆拓展、接入 Computer Use |
 | **Grok CLI** | 在「本地服务 → 服务与接入」接入，可用 SuperGrok 订阅 |
@@ -193,7 +193,7 @@ Codex 的「连接与供应商」、Claude Code 的「供应商」都是同一�
 
 ### Computer Use：把 Codex 的桌面控制借给其他 Agent
 
-在「设置 → Computer Use」给客户端点「接入」，重启后就能在 Claude Code、Claude Desktop、DeepSeek Harness 等里操作桌面和浏览器。目前仅支持 macOS。
+在「设置 → Computer Use」给客户端点「接入」，重启后就能在 Claude Code、BaoCode、Antigravity、Claude Desktop、DeepSeek Harness 等里操作桌面和浏览器。目前仅支持 macOS。
 
 <p align="center">
   <img src="docs/images/readme-preview/computer-use.webp" alt="Computer Use 工作原理：Claude Code 与 DeepSeek Harness 已接入，经 Codex++ MCP 服务调用 ChatGPT.app 的原生 Computer Use 与 Chrome 扩展" width="100%">
@@ -283,6 +283,7 @@ Codex++ 自带的 Codex 增强（插件市场解锁、模型白名单、原生 F
 | 你的设备 | 安装包 |
 | --- | --- |
 | Windows · x64 | `CodexPlusPlus-*-windows-x64-setup.exe` |
+| Windows · ARM64（2.9.1 起） | `CodexPlusPlus-*-windows-arm64-setup.exe` |
 | macOS · Apple Silicon / Intel | `CodexPlusPlus-*-macos-universal.dmg` |
 
 首次打开会有两步的启动引导：连接模型、启动 Codex。也可以跳过，按下面自己来。

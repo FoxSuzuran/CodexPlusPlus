@@ -3,7 +3,7 @@
 import { useId, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { Check, RefreshCw, X } from "lucide-react";
+import { Check, Eye, EyeOff, Pencil, Plus, RefreshCw, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { t, tf } from "./i18n";
@@ -22,6 +22,8 @@ import {
 import { Avatar } from "./gateway-ui";
 import { filterModels } from "./provider-sync-model";
 import { useModalShell } from "./use-modal-shell";
+import { useRelayBillingProbe } from "./RelayBillingLine";
+import { newApiAccessVisibility, relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
 import "./ProviderFormDialog.css";
 
 type Result = { status: string; message: string };
@@ -301,9 +303,12 @@ export function ProviderExtrasDialog({
   section,
   renderTabs,
   noEnterAnimation,
+  accessField,
 }: {
   entry: GatewayPoolEntry;
   busy: boolean;
+  /** 价格页下面的「访问令牌」一节（没有「常规」页时由宿主传入，自带保存）。 */
+  accessField?: ReactNode;
   /** 只编辑价格或只编辑代理；另一项原样保留。 */
   section: "price" | "proxy";
   /** `modelPrices` 为 null 表示不改按模型的价格。 */
@@ -370,7 +375,8 @@ export function ProviderExtrasDialog({
               onChangeRow={setRow}
               rows={rows}
             />
-          ) : (
+          ) : null}
+          {section === "price" ? accessField : (
             <ProviderGatewayProxyFields
               mode={proxyMode}
               onChangeMode={setProxyMode}
@@ -485,6 +491,7 @@ export function ProviderNewApiAccessDialog({
 }) {
   const saved = entry.newapiAccess ?? null;
   const [token, setToken] = useState("");
+  const [showToken, setShowToken] = useState(false);
   const [userId, setUserId] = useState(saved?.userId ?? "");
   const tokenValue = token.trim();
   const userIdValue = userId.trim();
@@ -506,6 +513,8 @@ export function ProviderNewApiAccessDialog({
         className="pf-modal pf-extras-modal"
         onSubmit={(event) => {
           event.preventDefault();
+          // 叠在供应商编辑弹窗（也是 form）上：React 事件会穿过 portal 冒泡，不拦住就会顺带提交外层表单。
+          event.stopPropagation();
           if (!error && !missing) onSave(tokenValue || null, userIdValue);
         }}
       >
@@ -521,17 +530,30 @@ export function ProviderNewApiAccessDialog({
         <div className="pf-body">
           <section className="pf-section">
             <h4>{t("访问令牌")}<small>{t("在 new-api 的「个人设置 → 安全设置」里生成，不是 API Key")}</small></h4>
-            <label className="pf-field">
+            <div className="pf-field">
               <span>{t("访问令牌")}</span>
-              <Input
-                autoComplete="off"
-                onChange={(event) => setToken(event.currentTarget.value)}
-                placeholder={saved ? tf("已保存 {0}，留空不改", [saved.masked]) : t("粘贴访问令牌")}
-                spellCheck={false}
-                type="password"
-                value={token}
-              />
-            </label>
+              <div className="pf-key">
+                <Input
+                  aria-label={t("访问令牌")}
+                  autoComplete="off"
+                  onChange={(event) => setToken(event.currentTarget.value)}
+                  placeholder={saved ? tf("已保存 {0}，留空不改", [saved.masked]) : t("粘贴访问令牌")}
+                  spellCheck={false}
+                  type={showToken ? "text" : "password"}
+                  value={token}
+                />
+                <button
+                  aria-label={showToken ? t("隐藏访问令牌") : t("显示访问令牌")}
+                  aria-pressed={showToken}
+                  className="pf-icon"
+                  onClick={() => setShowToken((shown) => !shown)}
+                  title={showToken ? t("隐藏访问令牌") : t("显示访问令牌")}
+                  type="button"
+                >
+                  {showToken ? <EyeOff /> : <Eye />}
+                </button>
+              </div>
+            </div>
             <label className="pf-field">
               <span>{t("用户 ID")} <small>New-Api-User</small></span>
               <Input inputMode="numeric" onChange={(event) => setUserId(event.currentTarget.value)} placeholder={t("个人设置里显示的 ID")} value={userId} />
@@ -551,5 +573,88 @@ export function ProviderNewApiAccessDialog({
       </form>
     </div>,
     document.body,
+  );
+}
+
+/**
+ * 共享供应商编辑弹窗里的「访问令牌」一行（#2793，2.9.0 改版后丢了入口，#3330 补回）：
+ * 显示已保存的令牌（打码）和用户 ID，点编辑叠一层 ProviderNewApiAccessDialog。识别成 new-api 或配过时照常显示；
+ * 还没识别出类型时也显示，标明「仅 new-api 站点」，供识别不出来的站点手动填写。识别结果和行上读数共用一份缓存，不多发请求。
+ * `variant`：field 嵌在「常规」的连接一节里（和 API Key 同一种字段），section 在「价格」页单独成一节。
+ */
+export function ProviderNewApiAccessField({
+  entry,
+  busy,
+  onSave,
+  variant = "field",
+}: {
+  entry: GatewayPoolEntry;
+  busy: boolean;
+  /** 保存（clear 为 true 时清除）；成功返回 true，弹窗随之关闭。 */
+  onSave: (token: string | null, userId: string, clear: boolean) => Promise<boolean>;
+  variant?: "field" | "section";
+}) {
+  const { probe } = useRelayBillingProbe(
+    relayBillingGatewayCacheKey(entry),
+    () => invoke<Partial<RelayBillingProbe> & { status: string }>("probe_gateway_provider_billing", { id: entry.id }),
+  );
+  const [open, setOpen] = useState(false);
+  const visibility = newApiAccessVisibility(entry, probe?.platform);
+  if (visibility === "hidden") return null;
+  const saved = entry.newapiAccess ?? null;
+  const subtitle = visibility === "newapi"
+    ? t("Key 不限额度时用它查 new-api 账户余额")
+    : t("仅 new-api 站点：没自动识别出来也可以手动填写，用来查账户余额");
+  const value = (
+    <div className="gw-key-list">
+      {saved ? (
+        <span className="gw-key-item">
+          <code className="gw-chip">{saved.masked}</code>
+          {saved.userId ? <span className="gw-muted">{tf("用户 ID {0}", [saved.userId])}</span> : null}
+          <button
+            aria-label={t("编辑访问令牌")}
+            className="gw-icon-button gw-inline-icon"
+            disabled={busy}
+            onClick={() => setOpen(true)}
+            title={t("编辑访问令牌")}
+            type="button"
+          >
+            <Pencil className="h-3.5 w-3.5" />
+          </button>
+        </span>
+      ) : (
+        <button className="gw-text-button" disabled={busy} onClick={() => setOpen(true)} type="button">
+          <Plus className="h-3.5 w-3.5" />
+          {t("填写访问令牌")}
+        </button>
+      )}
+    </div>
+  );
+  const dialog = open ? (
+    <ProviderNewApiAccessDialog
+      busy={busy}
+      entry={entry}
+      onCancel={() => setOpen(false)}
+      onClear={() => void onSave(null, "", true).then((ok) => { if (ok) setOpen(false); })}
+      onSave={(token, userId) => void onSave(token, userId, false).then((ok) => { if (ok) setOpen(false); })}
+    />
+  ) : null;
+  if (variant === "section") {
+    return (
+      <section className="pf-section" data-newapi-access={visibility}>
+        <h4>{t("访问令牌")}<small>{subtitle}</small></h4>
+        {value}
+        {dialog}
+      </section>
+    );
+  }
+  return (
+    <div className="pf-field" data-newapi-access={visibility}>
+      <div className="pf-field-head">
+        <span>{t("访问令牌")} <small>{subtitle}</small></span>
+      </div>
+      {value}
+      {dialog}
+    </div>
   );
 }

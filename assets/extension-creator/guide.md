@@ -34,8 +34,9 @@
    后续默认使用本对话的关联继续修改。代码放在 `files` 里（默认入口 `renderer.js`）。`codexpp.json` 由工具生成，不要自己写。
 4. 看返回结果里的 `status` / `error`：
    - `reload.reloaded = null`：重载请求超时、执行结果尚未确认。先检查实际效果，不要自动重复重载。
-   - `loaded` 且没有 `error`：改了界面的话用 `codexpp_extension_screenshot` 截图确认真的生效（选择器没命中
-     时拓展不会报错，只是没效果），再告诉用户去哪里看（例如「左侧图标栏新出现的 X 入口」）。
+   - `loaded` 且没有 `error`：改了界面的话，默认调用 `codexpp_extension_screenshot({ saveAs: "assets/preview.png", setPreview: true })`
+     （需要聚焦某个区域可附带 `selector`），既确认选择器真的生效、又顺手把实拍封面图存进包内并写入 `codexpp.json` 的
+     `preview` 字段（拓展市场和 Web 拓展广场会直接展示这张效果图），再告诉用户去哪里看（例如「左侧图标栏新出现的 X 入口」）。
    - `failed` 或有 `error`：读错误、改代码、在同一个关联拓展上再写一次，不要因报错另建一个。
    - `reload.reloaded = false`：按 `reload.reason` 告诉用户需要做什么（通常是在 Codex++ 管理器里点「热重载」）。
 5. 改已有拓展前先 `codexpp_extension_read` 读回现有代码，在它的基础上改。
@@ -258,11 +259,11 @@ export default (error) => (error.status === 429 && error.attempt < 2 ? { retry: 
 
 拓展要自己接管某一步时，在 `gateway` 参数里写 `"replaces": ["builtin:…"]`，拓展启用时关掉那个内置环节、停用后恢复：
 
-- 两种模式都经过：`builtin:foreign-reasoning`（别家加密推理内容的处理）、`builtin:unlisted-model-mapping`（目录外模型名映射）、
+- 两种模式都经过：`builtin:auto-retry`（请求避震，默认关闭、用户在本地服务设置里打开才生效；关掉后上游错误原样交回，重试交给 `gateway.error`）、
+  `builtin:foreign-reasoning`（别家加密推理内容的处理）、`builtin:unlisted-model-mapping`（目录外模型名映射）、
   `builtin:local-compaction`（本地压缩）、`builtin:reasoning-collapse`、`builtin:exec-adapt`、`builtin:relay-rotation`（失败换下一个供应商）。
 - 网关模式：`builtin:gateway-failover`（候选失败换下一个）、`builtin:key-cooldown`（429 后 Key 冷却）、
   `builtin:key-breaker`（供应商熔断）、`builtin:local-rate-limit`（Key 的 RPM / 并发限速）、`builtin:title-model`（起名请求改发起名模型）。
-- `builtin:auto-retry` 已废弃：它对应的「请求避震」已移除，写了也不再有效果，只为已发布的拓展照常加载而保留；新拓展不要写。
 - 关掉冷却 / 熔断后，在冷却的 Key 照常当候选（排在可用的后面），要避开谁在 `route` 段的中间件里自己筛。
 - 也能关请求转换 `builtin:request-conversion`（upstream 段拿到 Responses 形状的请求体，自己转成上游协议；响应仍由 Codex++ 转回）、鉴权头 `builtin:auth-headers`（只有声明它的拓展在 upstream 段拿到 `context.credential.apiKey`，自己往 `context.headers` 写鉴权头）、官方整理 `builtin:official-shaping`、请求日志与用量 `builtin:request-log`（关掉后不记日志、不计用量）。
 - 只在用户明确要接管这一步时才关，并告诉用户关掉了什么；关掉鉴权头意味着拓展脚本会拿到 Key，要提醒用户。
@@ -544,3 +545,12 @@ codexPlus.extension((ctx) => {
   );
 });
 ```
+
+
+## 封面预览图与发布前自检
+
+写完拓展并确认效果满意后，建议顺手补齐封面图与展示元信息，让它在拓展市场和 Web 拓展广场更显眼：
+
+1. 调用 `codexpp_extension_screenshot({ selector: "...", saveAs: "assets/preview.png", setPreview: true })`，自动把效果图存到拓展包内并写入 `codexpp.json` 的 `preview` 和 `screenshots`。
+2. 在 `codexpp_extension_write` 里可以补充 `description`、`keywords`、`author`、`license` 等展示字段。
+3. 当用户说「帮我检查能不能发布」或「准备发布到市场」时，调用 `codexpp_extension_publish_check()` 检查必填项、预览图与密钥扫描，补全后引导用户在 Codex++ 管理器「万物皆拓展 → 本地 → 更多操作 → 发布到 GitHub」完成一键发布。

@@ -161,6 +161,51 @@ fn catalog_lookup_prefers_exact_case_before_case_insensitive_fallback() {
 }
 
 #[test]
+fn catalog_lookup_strips_known_vendor_prefix_as_fallback() {
+    let models = vec![
+        serde_json::json!({ "slug": "glm-5.3", "display_name": "GLM 5.3" }),
+        serde_json::json!({ "slug": "MiniMax-M3", "display_name": "MiniMax M3" }),
+    ];
+    // 精确匹配仍优先。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "glm-5.3").unwrap()["display_name"],
+        "GLM 5.3"
+    );
+    // 已知 vendor 前缀未命中后剥前缀重试（含大小写不敏感）。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "z-ai/glm-5.3").unwrap()["display_name"],
+        "GLM 5.3"
+    );
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "minimax/minimax-m3").unwrap()["display_name"],
+        "MiniMax M3"
+    );
+    // 未知 vendor 前缀不剥离，避免误命中。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "unknown-vendor/glm-5.3"),
+        None
+    );
+    // 已知 vendor 前缀但裸名不存在，返回 None。
+    assert_eq!(
+        find_catalog_entry_for_test(&models, "z-ai/nonexistent"),
+        None
+    );
+    // 完整 slug 与裸名同时存在时优先匹配完整 slug，不被剥前缀重试带偏。
+    let both = vec![
+        serde_json::json!({ "slug": "kimi-k3", "display_name": "prefixed" }),
+        serde_json::json!({ "slug": "k3", "display_name": "bare" }),
+    ];
+    assert_eq!(
+        find_catalog_entry_for_test(&both, "moonshotai/kimi-k3").unwrap()["display_name"],
+        "prefixed"
+    );
+    assert_eq!(
+        find_catalog_entry_for_test(&both, "moonshotai/k3").unwrap()["display_name"],
+        "bare"
+    );
+}
+
+#[test]
 fn parse_suffix_extracts_k_and_m_units() {
     assert_eq!(
         parse_model_suffix("deepseek-v4-pro[1M]"),
@@ -809,6 +854,65 @@ fn runtime_capabilities_replace_stale_compatibility_defaults() {
 }
 
 #[test]
+fn anthropic_asset_covers_claude_effort_levels() {
+    let _lock = runtime_cache_env_lock();
+
+    fn efforts(entry: &serde_json::Value) -> Vec<String> {
+        entry["supported_reasoning_levels"]
+            .as_array()
+            .expect("带思考等级")
+            .iter()
+            .map(|level| level["effort"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    // 中转常见的 `anthropic/` 前缀写法：剥掉前缀后命中资产。
+    let opus = builtin_model_metadata("anthropic/claude-opus-5.5").expect("claude-opus-5.5 内置");
+    assert_eq!(opus.source, "Anthropic");
+    assert_eq!(opus.entry["slug"], "claude-opus-5.5");
+    // 官方 Effort 页：opus-5.5 默认 medium（其余多数默认 high）。
+    assert_eq!(opus.entry["default_reasoning_level"], "medium");
+    assert_eq!(
+        efforts(&opus.entry),
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
+    // 官方 Models overview：当前在售模型 1M 上下文 / 128K 输出、文本 + 图片输入。
+    assert_eq!(opus.entry["context_window"], 1_000_000);
+    assert_eq!(opus.entry["max_output_tokens"], 128_000);
+    assert_eq!(
+        opus.entry["input_modalities"],
+        serde_json::json!(["text", "image"])
+    );
+
+    // 官方：sonnet-4.6 支持 max 但不支持 xhigh（"Not every model that supports max supports xhigh"）。
+    let sonnet = builtin_model_metadata("claude-sonnet-4.6").expect("claude-sonnet-4.6 内置");
+    assert_eq!(sonnet.entry["default_reasoning_level"], "high");
+    assert_eq!(
+        efforts(&sonnet.entry),
+        vec!["low", "medium", "high", "max"]
+    );
+
+    // 11 个 Claude 模型全部命中，不再落到通用四档。
+    for slug in [
+        "claude-fable-5",
+        "claude-fable-5.1",
+        "claude-fable-5.2",
+        "claude-opus-4.7",
+        "claude-opus-4.8",
+        "claude-opus-5",
+        "claude-opus-5.5",
+        "claude-sonnet-4.6",
+        "claude-sonnet-5",
+        "claude-sonnet-5.5",
+        "claude-haiku-5.5",
+    ] {
+        let metadata = builtin_model_metadata(slug).unwrap_or_else(|| panic!("{slug} 内置"));
+        assert_eq!(metadata.source, "Anthropic");
+        assert!(!efforts(&metadata.entry).is_empty(), "{slug} 缺思考等级");
+    }
+}
+
+#[test]
 fn builtin_resolution_and_catalog_requirement_share_suffix_and_case_rules() {
     use codex_plus_core::model_suffix::requires_bundled_metadata_catalog;
 
@@ -867,7 +971,8 @@ fn builtin_model_metadata_index_covers_all_embedded_entries() {
         .map(|level| level["effort"].as_str().unwrap())
         .collect();
     assert_eq!(kimi_efforts, vec!["low", "high", "max"]);
-    assert_eq!(kimi["default_reasoning_level"], "high");
+    // 官方：low/high/max，默认 max。
+    assert_eq!(kimi["default_reasoning_level"], "max");
 }
 
 #[test]

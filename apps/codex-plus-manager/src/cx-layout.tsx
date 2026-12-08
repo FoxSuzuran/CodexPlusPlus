@@ -11,7 +11,7 @@
  *
  * 样式在 cursor-ui.css 的「页面骨架」一节。
  */
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { Plus, Search, X } from "lucide-react";
 import { t } from "./i18n";
 
@@ -89,11 +89,13 @@ export function CxCard({ children, className = "" }: { children: ReactNode; clas
   return <div className={`cx-card ${className}`.trim()}>{children}</div>;
 }
 
-export function CxRow({ icon, title, badges, detail, children, onClick, muted = false, selected = false, className = "", tooltip }: {
+export function CxRow({ icon, title, badges, detail, aside, children, onClick, muted = false, selected = false, className = "", tooltip, handle, rowRef, style, dragging }: {
   icon?: ReactNode;
   title: ReactNode;
   badges?: ReactNode;
   detail?: ReactNode;
+  /** 右侧辅助读数（额度、Key 预览、倍率、余额等），右对齐排在右侧控件左边，仍属于整行可点区。 */
+  aside?: ReactNode;
   /** 右侧控件：开关、按钮、下拉、箭头。 */
   children?: ReactNode;
   /** 整行可点（打开详情）；右侧控件自己的点击要 stopPropagation。 */
@@ -102,6 +104,11 @@ export function CxRow({ icon, title, badges, detail, children, onClick, muted = 
   selected?: boolean;
   className?: string;
   tooltip?: string;
+  /** 拖动排序的把手（见 SortableRows），悬停时出现在行最左边。 */
+  handle?: ReactNode;
+  rowRef?: (node: HTMLDivElement | null) => void;
+  style?: CSSProperties;
+  dragging?: boolean;
 }) {
   const body = (
     <>
@@ -113,10 +120,12 @@ export function CxRow({ icon, title, badges, detail, children, onClick, muted = 
         </span>
         {detail ? <span className="cx-row-detail">{detail}</span> : null}
       </span>
+      {aside ? <span className="cx-row-aside">{aside}</span> : null}
     </>
   );
   return (
-    <div className={`cx-row ${onClick ? "cx-row-clickable" : ""} ${className}`.trim()} data-muted={muted || undefined} data-selected={selected || undefined} title={tooltip}>
+    <div className={`cx-row ${onClick ? "cx-row-clickable" : ""} ${className}`.trim()} data-dragging={dragging || undefined} data-muted={muted || undefined} data-selected={selected || undefined} ref={rowRef} style={style} title={tooltip}>
+      {handle}
       {onClick ? (
         <button className="cx-row-main" onClick={onClick} type="button">{body}</button>
       ) : (

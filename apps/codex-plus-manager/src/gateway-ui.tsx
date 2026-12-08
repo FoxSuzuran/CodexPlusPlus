@@ -95,6 +95,7 @@ const AGENT_BRANDS: Record<string, string> = {
   "qoder-cn": "qoder-color",
   "grok-app": "grok",
   zcode: "zai",
+  antigravity: "antigravity-color",
   workbuddy: "workbuddy-color",
   "workbuddy-ai": "workbuddy-color",
   codebuddy: "codebuddy-color",
@@ -119,11 +120,10 @@ export function agentIconIsColor(agent: string): boolean {
 }
 
 /**
- * 网关里 Agent 的图标。Codex 用 Codex 应用自己的彩色图标；Claude Code、Grok 只有黑色单色图，
- * 直接当 <img> 在深色主题里看不见，所以用遮罩按当前文字颜色绘制，跟随主题。
+ * 网关里 Agent 的图标。Codex、Claude Code、Grok 等单色图标用遮罩按当前文字颜色绘制，
+ * 深浅主题下都能看清且风格一致；带 -color 后缀的彩色品牌图原样渲染。
  */
 export function AgentIcon({ agent, className = "" }: { agent: string; className?: string }) {
-  if (agent === "codex") return <img alt="" className={className} src={AGENT_ICONS.codexApp} />;
   const url = AGENT_ICONS[agent];
   if (url && agentIconIsColor(agent)) return <img alt="" className={className} data-agent-icon={agent} src={url} />;
   // 通用 Agent 没有打包图标：用名字首字母。
@@ -249,10 +249,13 @@ export function QuotaBadge({ quota }: { quota: ProviderQuota }) {
 }
 
 /** 官方实际返回的窗口；卡片与详情共用，未知读数不显示为恢复。 */
-export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600 }: { quota: ProviderQuota; compact?: boolean; maxAgeSeconds?: number }) {
+export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600, trailing }: { quota: ProviderQuota; compact?: boolean; maxAgeSeconds?: number; trailing?: ReactNode }) {
   const now = Date.now();
   const fresh = quota.updatedAtMs <= now && now - quota.updatedAtMs <= maxAgeSeconds * 1000;
-  if (!quota.windows.length) return <span className="gw-muted">{fresh && quota.officialAllowed === false ? t("订阅额度受限") : fresh && quota.windowsComplete && quota.officialAllowed === true ? t("官方未返回时间窗口") : t("额度待刷新")}</span>;
+  if (!quota.windows.length) {
+    const message = <span className="gw-muted">{fresh && quota.officialAllowed === false ? t("订阅额度受限") : fresh && quota.windowsComplete && quota.officialAllowed === true ? t("官方未返回时间窗口") : t("额度待刷新")}</span>;
+    return trailing ? <span className="gw-provider-quota-tail">{message}{trailing}</span> : message;
+  }
   return (
     <span className="gw-quota-windows" data-compact={compact || undefined}>
       {quota.windows.map((window, index) => {
@@ -261,7 +264,7 @@ export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600 }: { 
         const known = quotaWindowFresh(quota, window, now, maxAgeSeconds);
         const used = Math.round(window.usedPercent);
         const name = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d" : label.args.length ? tf(label.text, label.args) : t(label.text);
-        return (
+        const reading = (
           <span className="gw-quota-window" data-tone={!known ? "unknown" : used >= 90 ? "low" : used >= 70 ? "mid" : "ok"} key={index} title={reset ? tf("{0} 后重置", [reset]) : undefined}>
             <b>{name}</b>
             <i aria-hidden="true" style={{ "--gw-quota": known ? `${Math.max(0, Math.min(100, used))}%` : "0%" } as CSSProperties} />
@@ -269,6 +272,9 @@ export function QuotaWindows({ quota, compact = false, maxAgeSeconds = 600 }: { 
             {!compact && reset ? <small>{tf("{0} 后重置", [reset])}</small> : null}
           </span>
         );
+        return trailing && index === quota.windows.length - 1
+          ? <span className="gw-provider-quota-tail" key={index}>{reading}{trailing}</span>
+          : reading;
       })}
     </span>
   );
@@ -282,6 +288,22 @@ export function MemberStatusLabel({ status }: { status: MemberStatus }) {
       <>
         <KeyCount count={Number(status.args[0])} />
         {tf("{0} 个冷却中", [status.args[1]])}
+      </>
+    );
+  }
+  if (status.text === "{0} 个 Key · {1} 个已停用") {
+    return (
+      <>
+        <KeyCount count={Number(status.args[0])} />
+        {tf("{0} 个已停用", [status.args[1]])}
+      </>
+    );
+  }
+  if (status.text === "{0} 个 Key · {1} 个已停用 · {2} 个冷却中") {
+    return (
+      <>
+        <KeyCount count={Number(status.args[0])} />
+        {tf("{0} 个已停用 · {1} 个冷却中", [status.args[1], status.args[2]])}
       </>
     );
   }

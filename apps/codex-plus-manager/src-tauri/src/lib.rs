@@ -132,14 +132,14 @@ pub fn run_computer_use_cli(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
         "install" => {
             let id = target.as_deref().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "install 需要 target：claudeCode / claudeDesktop / dsh / zcode / workBuddy / devin"
+                    "install 需要 target：claudeCode / claudeDesktop / dsh / zcode / workBuddy / devin / baocode / antigravity / antigravityBaoCode"
                 )
             })?;
             let parsed = codex_plus_core::computer_use::Target::parse(id)?;
             serde_json::to_value(codex_plus_core::computer_use::install(parsed)?)?
         }
         "uninstall" => {
-            let id = target.as_deref().ok_or_else(|| anyhow::anyhow!("uninstall 需要 target：claudeCode / claudeDesktop / dsh / zcode / workBuddy / devin（codex：移除旧版本留在 Codex 里的条目）"))?;
+            let id = target.as_deref().ok_or_else(|| anyhow::anyhow!("uninstall 需要 target：claudeCode / claudeDesktop / dsh / zcode / workBuddy / devin / baocode / antigravity / antigravityBaoCode（codex：移除旧版本留在 Codex 里的条目）"))?;
             let parsed = codex_plus_core::computer_use::Target::parse(id)?;
             serde_json::to_value(codex_plus_core::computer_use::uninstall(parsed)?)?
         }
@@ -306,6 +306,7 @@ pub fn run() {
         }
     });
     if let Ok(settings) = codex_plus_core::settings::SettingsStore::default().load() {
+        codex_plus_launcher::sync_usage_history_capture();
         // 请求体上限是运行期策略：管理器启动即按设置应用，之后启动的 helper 直接继承，
         // 不必等完整启动流程。环境变量仍由 launcher 侧统一优先。
         codex_plus_core::launcher::set_http_body_limit_bytes(
@@ -346,7 +347,10 @@ pub fn run() {
                 codex_plus_core::extension_hooks::sync_default(&commands::default_user_script_manager());
             });
             codex_plus_core::settings::set_external_settings_change_listener(
-                gateway_commands::notify_settings_changed,
+                || {
+                    codex_plus_launcher::sync_usage_history_capture();
+                    gateway_commands::notify_settings_changed();
+                },
             );
             // Codex 页面里的「供应商」页经 bridge 调这里的保存 / 切换（core `provider_page`）。
             codex_plus_core::provider_page::set_provider_page_host(commands::provider_page_host());
@@ -451,6 +455,8 @@ pub fn run() {
             computer_use_commands::computer_use_custom_add,
             computer_use_commands::computer_use_custom_rename,
             computer_use_commands::computer_use_mode_set,
+            computer_use_commands::computer_use_package_set,
+            computer_use_commands::computer_use_claude_mode_set,
             computer_use_commands::computer_use_pip_set,
             cu_pip::cu_pip_target,
             cu_pip::cu_pip_dismiss,
@@ -494,6 +500,8 @@ pub fn run() {
             gateway_commands::save_gateway_responses_websocket,
             gateway_commands::scan_gateway_local_logins,
             gateway_commands::save_gateway_auto_group,
+            gateway_commands::save_gateway_auto_group_settings,
+            gateway_commands::reorder_gateway_auto_group_members,
             gateway_commands::set_gateway_auto_group_enabled,
             gateway_commands::save_gateway_auto_models,
             gateway_commands::save_gateway_favorites,
@@ -532,6 +540,8 @@ pub fn run() {
             gateway_commands::set_gateway_provider_enabled,
             gateway_commands::reorder_gateway_providers,
             gateway_commands::save_gateway_group,
+            gateway_commands::save_gateway_group_settings,
+            gateway_commands::reorder_gateway_group_members,
             gateway_commands::set_gateway_group_enabled,
             gateway_commands::delete_gateway_group,
             gateway_commands::reveal_gateway_agent_config,
@@ -612,6 +622,7 @@ pub fn run() {
             commands::load_provider_sync_recovery,
             commands::recover_provider_sync,
             commands::refresh_script_market,
+            commands::list_native_installed_plugins,
             commands::refresh_plugin_market,
             commands::install_plugin_market_item,
             commands::uninstall_plugin_market_item,
@@ -798,7 +809,7 @@ pub fn run() {
             match event {
                 tauri::RunEvent::Opened { urls } => {
                     for url in urls {
-                        if handle_dream_skin_url(url.as_str()) || handle_provider_import_url(url.as_str()) {
+                        if handle_dream_skin_url(url.as_str()) || handle_extension_install_url(url.as_str()) || handle_provider_import_url(url.as_str()) {
                             show_main_window(app_handle);
                             // 界面收到后读一次待确认导入 / 一键换肤并弹确认框（不再轮询）。
                             let _ = app_handle.emit(PENDING_IMPORT_CHANGED_EVENT, ());
@@ -821,6 +832,37 @@ pub fn run() {
                     "error": error.to_string()
                 }),
             );
+        }
+    }
+}
+
+/// 网页拓展安装链接（codexplusplus://v1/extension/install?repo=owner/repo）：存为待确认安装，
+/// 界面读到后切到拓展页并弹出权限确认框，绝不静默安装。
+pub fn handle_extension_install_url(url: &str) -> bool {
+    if !codex_plus_core::extension_install_link::is_extension_install_url(url) {
+        return false;
+    }
+    match codex_plus_core::extension_install_link::save_pending_extension_install_from_url(url) {
+        Ok(link) => {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "manager.extension_install_url.pending",
+                serde_json::json!({
+                    "repo": link.repo,
+                    "id": link.id,
+                    "channel": link.channel,
+                    "source": link.source,
+                }),
+            );
+            true
+        }
+        Err(error) => {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "manager.extension_install_url.failed",
+                serde_json::json!({
+                    "error": error.to_string()
+                }),
+            );
+            false
         }
     }
 }

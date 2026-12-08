@@ -32,6 +32,7 @@ There is also session management, Codex UI enhancements, Claude Desktop enhancem
 Download the latest installer from [GitHub Releases](https://github.com/BigPizzaV3/CodexPlusPlus/releases):
 
 - Windows: `CodexPlusPlus-*-windows-x64-setup.exe`
+- Windows on ARM (from 2.9.1): `CodexPlusPlus-*-windows-arm64-setup.exe`
 - macOS Intel and Apple Silicon: `CodexPlusPlus-*-macos-universal.dmg`
 
 After installation, one `Codex++` entry is available. Double-click it to open the window, then:
@@ -60,7 +61,7 @@ Friendly link: <a href="https://linux.do">LINUX DO</a>
 
 | Agent | What Codex++ does |
 | --- | --- |
-| **Codex desktop** | Providers in Aggregate (through the local service) or Direct mode, protocol conversion, session management, UI enhancements, Codex plugins, multi-launch, extensions, and the Agent pet |
+| **Codex desktop** | Providers in Aggregate (through the local service) or Direct mode, protocol conversion, request shock absorption (off by default), session management, UI enhancements, Codex plugins, multi-launch, extensions, and the Agent pet |
 | **Claude Code** | In Aggregate mode, providers of any protocol through the local service (Anthropic requests are converted to Chat / Responses / Gemini); in Direct mode, Anthropic-protocol providers are written straight into its own settings; Computer Use connection |
 | **Claude Desktop** | Always through the local service; full-feature mode (Chinese UI, dictation, Cowork), a patched copy, extensions, and Computer Use connection |
 | **Grok CLI** | Connected under **Local service → Service & Agents**, including SuperGrok subscriptions |
@@ -79,7 +80,7 @@ Friendly link: <a href="https://linux.do">LINUX DO</a>
 | Usage and request log | Daily cost, tokens, cache hits, and calls broken down by agent, provider, or model, plus hourly usage, a heatmap, and subscription quota trends; every request with status, retries, time to first token, tokens, cache, estimated cost, and the failure reason |
 | Direct mode | Official login, official login plus API, pure API, and Failover / Model aggregation providers; Responses / Chat Completions; model tests, Provider Doctor, third-party and deep-link imports. **Codex sign-in identity** picks a ChatGPT account, a virtual account (API key with ChatGPT-only entries), or no sign-in |
 | Models and context | Per-model context windows, prices, and reasoning levels; `model_catalog_json`; per-provider proxies; image generation models per agent |
-| Computer Use sharing | Expose the Computer Use and Chrome browser control built into the Codex desktop app (ChatGPT.app) over MCP to Claude Code, Claude Desktop, Codex CLI, DeepSeek Harness, ZCode, and WorkBuddy, with a selectable approval policy (macOS) |
+| Computer Use sharing | Expose the Computer Use and Chrome browser control built into the Codex desktop app (ChatGPT.app) over MCP to Claude Code, BaoCode, Antigravity, Claude Desktop, Codex CLI, DeepSeek Harness, ZCode, WorkBuddy, and Devin, with a selectable approval policy (macOS) |
 | Claude Desktop | Full-feature mode launches the official Claude through the local service with Chinese UI, dictation, Cowork, and page extensions; or use a patched copy. The official app's files stay untouched |
 | Session management | Codex, Claude Code, and Grok sessions in one list; bulk deletion with undo, Markdown export, project move, thread IDs, opt-in [turn rewind](docs/turn-rewind.md), and side chats saved as ordinary conversations |
 | Codex multi-launch | Start an isolated Codex instance per provider identity, each with its own config, sessions, and user data directory; restart or stop each one individually |

@@ -1059,7 +1059,7 @@ describe("renderer injection header compatibility", () => {
     const embeddedNav = renderer.slice(renderer.indexOf("function installCodexPlusEmbeddedNav("), renderer.indexOf("function installCodexPlusEmbeddedNav(") + 4000);
     assert.match(embeddedNav, /data-codex-plus-embedded-nav-body="true"/);
     assert.doesNotMatch(embeddedNav, /data-codex-plus-page-nav-body/);
-    assert.match(embeddedNav, /new MutationObserver\(syncSection\)\.observe\(pageBody, \{ childList: true, subtree: true \}\)/);
+    assert.match(embeddedNav, /window\.__codexPlusEmbeddedSectionObserver = new MutationObserver\(syncSection\);\n\s*window\.__codexPlusEmbeddedSectionObserver\.observe\(pageBody, \{ childList: true, subtree: true \}\)/);
     assert.match(embeddedNav, /window\.localStorage\.setItem\(`codex-plus-section-nav:\$\{section\.nav\.title\}`, sectionId\)/);
     // 克隆来的图标栏入口去掉原生悬浮区标记，否则停在我们的入口上会浮出模板那一项的原生侧栏。
     const railButton = renderer.slice(renderer.indexOf("function createCodexPlusRailButton("), renderer.indexOf("function createCodexPlusRailButton(") + 2500);
@@ -1220,8 +1220,8 @@ describe("renderer injection header compatibility", () => {
     // 市场走 bridge 的两个新路由。
     assert.match(renderer, /postJson\("\/script-market\/list", \{\}\)/);
     assert.match(renderer, /postJson\("\/script-market\/install", \{ id \}\)/);
-    // 分栏与管理器「拓展」页一致：精选 / 社区 / 本地 / 我发布的 / dsh 插件。
-    assert.match(renderer, /\["market", "精选"\],\s*\["community", "社区"\],\s*\["installed", "本地"\],\s*\["mine", "我发布的"\],\s*\["dsh", "dsh 插件"\]/);
+    // 分栏与管理器「拓展」页一致：市场（精选与社区合并）/ 本地 / 我发布的 / dsh 插件。
+    assert.match(renderer, /\["market", "市场"\],\s*\["installed", "本地"\],\s*\["mine", "我发布的"\],\s*\["dsh", "dsh 插件"\]/);
     const start = renderer.indexOf("  function refreshCodexPlusExtensionsView()");
     const end = renderer.indexOf("  function codexPlusExtensionsSelectionDetail()", start);
     assert.ok(start >= 0 && end > start);
@@ -1766,7 +1766,7 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     html = sortRuntime.overview();
     assert.match(html, /aria-expanded="true"/);
     const items = Array.from(html.matchAll(/role="menuitemradio" aria-checked="(true|false)" data-codex-extensions-sort-value="(\w+)"><span class="codex-plus-menu-item-label">([^<]+)</g)).map((match) => [match[2], match[3], match[1]]);
-    assert.deepEqual(items, [["default", "默认顺序", "false"], ["updated", "最近更新", "false"], ["name", "名称", "true"]]);
+    assert.deepEqual(items, [["default", "默认顺序", "false"], ["updated", "最近更新", "false"], ["stars", "星数", "false"], ["name", "名称", "true"]]);
     assert.equal(html.match(/M12\.7216 2\.99666/g)?.length, 1, "only the selected item carries the check mark");
     // 选一项：改排序并收起菜单。
     assert.equal(sortRuntime.click(fakeTarget({ "data-codex-extensions-sort-value": "updated" })), true);
@@ -1864,10 +1864,44 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     assert.match(runtime.overview(), /社区拓展已关闭，不会访问 GitHub。/);
   });
 
+  it("merges curated and community extensions into 市场 and deduplicates overlapping repos", async () => {
+    const runtime = extensionRuntime(await rendererSource, { sources: true });
+    const permissions = { backend: "", hooks: [], gatewayRequest: 0, gatewayResponse: 0, tools: [], routes: [], renderer: [] };
+    runtime.responses["/extension-market/community:list"] = () => ({
+      enabled: true,
+      fetchedAt: Math.floor(Date.now() / 1000) - 60,
+      problems: [],
+      message: "",
+      entries: [
+        { repo: "BigPizzaV3/codexpp-request-toasts", url: "https://github.com/BigPizzaV3/codexpp-request-toasts", owner: "BigPizzaV3", ownerAvatar: "", name: "重复的社区项", id: "request-toasts", description: "dup", stars: 100, pushedAt: "2026-12-01", compatible: true, engine: 1, keywords: [], permissions, installed: null },
+        { repo: "alice/community-only", url: "https://github.com/alice/community-only", owner: "alice", ownerAvatar: "", name: "纯社区拓展", id: "community-only", description: "only community", stars: 12, pushedAt: "2026-12-02", compatible: true, engine: 1, keywords: [], permissions, installed: null },
+      ],
+    });
+    runtime.load("market");
+    await settle();
+    runtime.configure([], [], {
+      filter: "market",
+      packages: [
+        { kind: "package", id: "request-toasts", name: "请求滚动提示", description: "curated", repo: "BigPizzaV3/codexpp-request-toasts", official: true, version: "0.2.0", tag: "v0.2.0", sha: "a".repeat(40), installed: false, localSource: false, tags: [] },
+      ],
+    });
+    const html = runtime.overview();
+    const names = Array.from(html.matchAll(/codex-plus-extension-card-title">([^<]+)</g)).map((match) => match[1]);
+    assert.deepEqual(names, ["纯社区拓展", "请求滚动提示"]);
+    assert.match(html, /市场 <span class="codex-plus-extensions-filter-count">2<\/span>/);
+    assert.match(html, />社区</);
+    // 点社区卡片主区在应用内展开详情（带预览图、安全体检和一键安装链接），不用直接跳出浏览器。
+    assert.equal(runtime.click(fakeTarget({ "data-codex-community-select": "alice/community-only" })), true);
+    const communityDetail = runtime.detail();
+    assert.match(communityDetail, /安全体检/);
+    assert.match(communityDetail, /data-codex-copy-install-link="alice\/community-only"/);
+    assert.match(communityDetail, /data-codex-community-install="alice\/community-only"/);
+  });
+
   it("renders 我发布的 and only deletes a repo after its name is typed back", async () => {
     const runtime = extensionRuntime(await rendererSource, { sources: true });
     runtime.responses["/extension-market/published:mine"] = { account: "me", entries: [
-      { repo: "me/codexpp-a", url: "https://github.com/me/codexpp-a", description: "A", stars: 2, pushedAt: "2026-10-01T00:00:00Z", visibility: "PUBLIC", archived: false, listed: true, id: "a", version: "1.0.0" },
+      { repo: "me/codexpp-a", url: "https://github.com/me/codexpp-a", name: "用量簿 <Usage Ledger>", description: "A", stars: 2, pushedAt: "2026-10-01T00:00:00Z", visibility: "PUBLIC", archived: false, listed: true, id: "a", version: "1.0.0" },
       { repo: "me/codexpp-b", url: "https://github.com/me/codexpp-b", description: "B", stars: 0, pushedAt: "", visibility: "PRIVATE", archived: true, listed: false, id: null, version: null },
     ] };
     runtime.load("mine");
@@ -1881,7 +1915,12 @@ return codexPlusNavEntryReusable(node);`)({ __codexPlusBackendGeneration: latest
     assert.match(html, />已归档</);
     assert.match(html, /data-codex-published-action="unlist" data-codex-published-repo="me\/codexpp-a"/);
     assert.match(html, /data-codex-published-action="relist" data-codex-published-repo="me\/codexpp-b"/);
+    assert.match(html, /codex-plus-extension-card-title">用量簿 &lt;Usage Ledger&gt;</);
     assert.match(html, /codex-plus-extension-card-title">codexpp-b</, "falls back to the repo name without a local id");
+    runtime.configure([], [], { filter: "mine", query: "用量簿" });
+    assert.match(runtime.overview(), /codex-plus-extension-card-title">用量簿/);
+    assert.doesNotMatch(runtime.overview(), /codex-plus-extension-card-title">codexpp-b</);
+    runtime.configure([], [], { filter: "mine" });
 
     runtime.answer({ value: "delete", text: "me/codexpp-x" });
     runtime.click(fakeTarget({ "data-codex-published-action": "deleteRepo", "data-codex-published-repo": "me/codexpp-a" }));
@@ -3157,6 +3196,8 @@ describe("拓展接口层", () => {
       assert.ok(!routes.includes(forbidden), `${forbidden} 不应默认开放给拓展`);
     }
     assert.ok(routes.includes("/usage/history"), "只读用量历史应开放给拓展");
+    assert.ok(routes.includes("/usage/executions"), "工具分类元数据应开放给拓展");
+    assert.ok(!routes.includes("/usage/execution-detail"), "工具原文须独立授权，不能随元数据开放");
     assert.ok(routes.includes("/usage/archive"), "固定 schema 的独立消费者封存应开放给拓展");
     assert.ok(routes.includes("/diagnostics/log"), "诊断上报应保持开放");
     assert.ok(routes.includes("/cdp/targets"), "CDP 页面列表应开放给拓展");
@@ -3179,10 +3220,11 @@ describe("拓展接口层", () => {
     const routeType = declarations.match(/type CodexPlusExtensionRoute\s*=([\s\S]*?);/);
     assert.ok(routeType, "找不到公开路由类型");
     const declared = Array.from(routeType[1].matchAll(/"([^"]+)"/g), ([, route]) => route);
-    for (const route of ["/usage/history", "/usage/archive"]) {
+    for (const route of ["/usage/history", "/usage/archive", "/usage/executions"]) {
       assert.ok(routes.includes(route), `${route} 未开放`);
       assert.ok(declared.includes(route), `${route} 缺少公开类型`);
     }
+    assert.ok(!declared.includes("/usage/execution-detail"), "未开放的原文接口不应声明为公开类型");
   });
 
   it("接口对象在 IIFE 收尾前挂载", async () => {
@@ -4127,7 +4169,7 @@ describe("拓展运行时内核", () => {
     };
     const api = new Function(
       "window", "runCodexPlusExtensionCallback", "codexPlusMarkExtensionFailure", "codexPlusCurrentExtensionScriptKey",
-      "codexPlusRegisterExtensionItem", "codexPlusRegisterExtensionPage", "codexPlusRegisterExtensionSidePanel", "codexPlusRegisterExtensionSlot", "codexPlusRegistry", "codexPlusExtensionCall", "showToast", "localStorage", "document",
+      "codexPlusRegisterExtensionItem", "codexPlusRegisterExtensionPage", "codexPlusRegisterExtensionSidePanel", "codexPlusRegisterExtensionSlot", "codexPlusRegistry", "codexPlusExtensionCall", "showToast", "localStorage", "document", "codexSessionContextService",
       `${source}\nreturn { create: codexPlusCreateExtension, waterfall: codexPlusRunWaterfall, emit: codexPlusEmitExtensionEvent, instances: codexPlusExtensionInstances, bridge: installCodexExtensionEventBridge, requestMiddleware: codexPlusApplyExtensionRequestMiddleware, services: codexPlusServices, installBuiltins: installCodexPlusBuiltinServices, sessionItem: codexPlusSessionItem, sessionsCall: codexPlusSessionsCall };`,
     )(
       window,
@@ -4160,6 +4202,7 @@ describe("拓展运行时内核", () => {
       (message: string) => toasts.push(message),
       localStorage,
       { documentElement: { lang: "en-US" } },
+      () => ({}),
     ) as { create: (...args: any[]) => any; waterfall: (name: string, value: unknown) => any; emit: (event: string, args: unknown[]) => void; instances: Set<unknown>;
       bridge: (dispatcher: unknown) => boolean; requestMiddleware: (method: string, params: unknown) => any;
       services: Map<string, { value: unknown; owner: string }>; installBuiltins: () => void;
@@ -5552,5 +5595,82 @@ return { call: codexPlusExtensionCall, routes: codexPlusExtensionRoutes };`,
     const h = await harness();
     await assert.rejects(h.call("/settings/set", {}), /未开放的路由/);
     assert.equal(h.calls.length, 0);
+  });
+});
+
+/**
+ * app-server 连接的 scope 缓存回退（91-extension-runtime.js）。
+ *
+ * 界面重建后旧 scope 会失效：缓存命中失败必须清零并走重试现取，
+ * 否则会拿着坏 scope 永久卡死（#3483 复审）。
+ */
+describe("app-server 连接 scope 缓存回退", () => {
+  async function buildClient(options: {
+    cachedScope?: unknown;
+    cachedAtom?: unknown;
+    scopes: Array<unknown | null>;
+    manager: { forHost: (hostId: string) => unknown };
+    atom: object;
+  }) {
+    const source = await readFile(
+      new URL("../../../assets/inject/renderer-inject/91-extension-runtime.js", import.meta.url), "utf8",
+    );
+    const body = source.slice(source.indexOf("  const codexPlusAppServerModuleHints"),
+      source.indexOf("  function installCodexThreadContextObserver"))
+      .replaceAll("await import(url)", "await importModule(url)");
+    let findCalls = 0;
+    const findAppScope = () => { const scope = options.scopes[findCalls] ?? null; findCalls += 1; return scope; };
+    const waits: number[] = [];
+    const api = new Function(
+      "codexPlusFindAppScope", "codexPlusInjectionStillCurrent", "document", "importModule",
+      "loadOptionalCodexAppModule", "codexAppAssetCandidateUrls", "sendCodexPlusDiagnostic",
+      "setTimeout", "cachedScope", "cachedAtom",
+      `let codexPlusLastAppScope = cachedScope;
+       let codexPlusManagerAtom = cachedAtom;
+       ${body}
+       return { client: codexPlusAppServerClient, state: () => ({ last: codexPlusLastAppScope, atom: codexPlusManagerAtom }) };`,
+    )(
+      findAppScope,
+      () => true,
+      { scripts: [] },
+      async () => { throw new Error("valid scopes must resolve via the cached atom, not ESM scan"); },
+      () => { throw new Error("legacy app-initial fallback must not run"); },
+      () => [],
+      () => {},
+      (fn: () => void, ms: number) => { waits.push(ms); fn(); return 0; },
+      options.cachedScope ?? null,
+      options.cachedAtom ?? null,
+    ) as { client: (hostId?: string) => Promise<unknown>; state: () => { last: unknown; atom: unknown } };
+    return { ...api, waits, findCalls: () => findCalls };
+  }
+
+  it("现取失败时回退仍有效的缓存 scope，不做 ESM 扫描", async () => {
+    const atom = {};
+    const manager = { forHost: (hostId: string) => ({ hostId }) };
+    const cachedScope = { get: (candidate: unknown) => candidate === atom ? manager : null };
+    const env = await buildClient({
+      cachedScope, cachedAtom: atom, manager, atom,
+      scopes: [null],
+    });
+    assert.deepEqual(await env.client("local"), { hostId: "local" });
+    assert.equal(env.findCalls(), 1); // 缓存命中后不再退避重试
+    assert.equal(env.waits.length, 0);
+    assert.equal(env.state().last, cachedScope);
+  });
+
+  it("缓存失效时自动清零并走重试，成功后只缓存有效 scope", async () => {
+    const atom = {};
+    const manager = { forHost: (hostId: string) => ({ hostId }) };
+    const staleScope = { get: () => { throw new Error("stale scope after rebuild"); } };
+    const freshScope = { get: (candidate: unknown) => candidate === atom ? manager : null };
+    const env = await buildClient({
+      cachedScope: staleScope, cachedAtom: atom, manager, atom,
+      scopes: [null, freshScope],
+    });
+    assert.deepEqual(await env.client("local"), { hostId: "local" });
+    assert.equal(env.findCalls(), 2); // 现取失败 → 清缓存 → 退避重试成功
+    assert.equal(env.waits.length, 1);
+    assert.equal(env.state().last, freshScope); // 坏 scope 不会留在缓存里
+    assert.notEqual(env.state().last, staleScope);
   });
 });

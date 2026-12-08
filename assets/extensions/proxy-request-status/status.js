@@ -3,7 +3,7 @@
    *
    * 状态由代理侧 `/proxy-status` 路由提供（POST），阶段包括：
    *   requesting（正在请求）、waiting（等待上游返回）、
-   *   generating（正在生成，可带输出 token 估算）。
+   *   retrying（「请求避震」退避中，正在重试 ×N）、generating（正在生成，可带输出 token 估算）。
    *
    * 节点放进公开插槽 composer.above 给的容器（输入框上方）；没有插槽容器时挂在输入框之前，
    * 空闲时 display:none，不占位；带 data-codex-plus-ext 让扫描调度器排除自喂循环。
@@ -90,6 +90,7 @@
       ? {
           requesting: "正在请求",
           waiting: "等待上游返回",
+          retrying: (count) => `正在重试 ×${count}`,
           generating: "正在生成",
           fallback: "请求进行中",
           lastError: "上次",
@@ -98,6 +99,7 @@
       : {
           requesting: "Requesting",
           waiting: "Waiting for upstream",
+          retrying: (count) => `Retrying ×${count}`,
           generating: "Generating",
           fallback: "Request in progress",
           lastError: "Last",
@@ -237,12 +239,16 @@
     codexPlusProxyStatusState.lastShownAtMs = codexPlusProxyStatusState.nowMs;
     const text = codexPlusProxyStatusText();
     const phase = String(request.phase || "");
-    // 换了聚合成员、或改写请求后重发（#2777 / #2917）时 attempts 会大于 1。
+    // 「请求避震」退避重试的次数（默认关闭，开着才会大于 0）。换了聚合成员、或改写请求后重发
+    // （#2777 / #2917）时 attempts 也会大于 1，但不算重试。
+    const retries = Number(request.autoRetries) || 0;
     const attempts = Number(request.attempts) || 0;
     let label = text.fallback;
     if (phase === "requesting") label = text.requesting;
     else if (phase === "waiting") label = text.waiting;
+    else if (phase === "retrying") label = text.retrying(Math.max(1, retries));
     else if (phase === "generating") label = text.generating;
+    else if (retries > 0) label = text.retrying(retries);
 
     const attemptDetails = Array.isArray(request.attemptDetails) ? request.attemptDetails : [];
     const lastAttempt = attemptDetails.length ? attemptDetails[attemptDetails.length - 1] : null;

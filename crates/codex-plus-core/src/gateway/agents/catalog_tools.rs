@@ -235,7 +235,7 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
     let dir = dsh_dir(env);
     let path = dir.join("cordis.patch.yml");
     let before = set.raw(&path)?.clone();
-    let (outside, _) = split_marked(before.as_deref().unwrap_or_default(), &path)?;
+    let (outside, _) = split_marked_repairable(before.as_deref().unwrap_or_default(), &path)?;
     let outside = dsh_outside(&outside, &path)?;
 
     // 用户自己的 llm-pi-ai 配置（dsh 模型页加的供应商）：全局层块外的优先，其次第一个有它的 profile。
@@ -274,29 +274,179 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
     Ok(())
 }
 
+/// Codex 的档位名 → pi-ai 的 `reasoningEfforts`（档位名 → 分派时发送的写法）。
+///
+/// pi-ai 只认 off / minimal / low / medium / high / xhigh / max 这七个档位名，
+/// 而网关的 Chat 入站把表里没有的档位名一律当成 medium（`chat_inbound::reasoning_effort`），
+/// 所以发出去的写法只能落在它认的那几个上，不能自己造词。
+///
+/// - `none` 是「不发思考参数」，对应 `off` 的空值（pi-ai 文档里 off 就是这样示意）；
+/// - `ultra` 没有别的档位名可用，借 `max` 的位置、发 `max`，由网关按上游实有档位收敛；
+/// - 同时有 `max` 和 `ultra` 时只认 `max`，不把两档并成一档；
+/// - 没有非 off 档位就不写：pi-ai 拒绝只有 off 的表，宁可让该模型没有档位可选。
+fn dsh_reasoning_efforts(levels: &[String]) -> Option<Value> {
+    let has = |level: &str| levels.iter().any(|item| item == level);
+    let mut efforts = Map::new();
+    if has("none") {
+        efforts.insert("off".to_string(), Value::Null);
+    }
+    for level in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+        if has(level) {
+            efforts.insert(level.to_string(), json!(level));
+        }
+    }
+    if !has("max") && has("ultra") {
+        efforts.insert("max".to_string(), json!("max"));
+    }
+    let thinking = efforts.keys().any(|level| level != "off");
+    thinking.then_some(Value::Object(efforts))
+}
+
+/// 把一份档位表里的档位名映射成 pi-ai 的写法，供路由级 `reasoning` 使用。
+///
+/// 目录里的档位名（`none` / `low` / `high` / `max` / `ultra`）与 pi-ai 的档位名
+/// （`off` / `low` / `medium` / `high` / `xhigh` / `max`）不是同一套，而且每个模型声明过
+/// 的档位不一定包含默认档：只在表里真有对应档位时才给，否则交给上游默认。
+fn dsh_default_effort(efforts: &Value, level: &str) -> Option<String> {
+    let table = efforts.as_object()?;
+    let candidates: &[&str] = match level {
+        "none" | "off" | "disabled" => &["off"],
+        "minimal" | "low" => &["low", "minimal", "medium", "high"],
+        "medium" => &["medium", "high", "low"],
+        "high" => &["high", "medium", "low"],
+        "xhigh" | "max" | "ultra" => &["max", "xhigh", "high", "medium", "low"],
+        _ => &["medium"],
+    };
+    candidates
+        .iter()
+        .find(|candidate| table.contains_key(**candidate))
+        .map(|candidate| (*candidate).to_string())
+}
+
+/// 生成 DSH `cordis.patch.yml` 的模型显示名（#3444）：
+/// - 常规模型优先用友好显示名（`pretty_model_name`，保留 `<供应商>/` 前缀）；
+/// - 模型组不撞名时原样用组名，避免破坏已有展示；
+/// - 大小写不敏感撞名时自动消歧（例如 `group/glm-5.3-flash` 与裸 `glm-5.3-flash`），
+///   保证每条模型 `name` 唯一，不再被 DSH 选择器折叠。
+fn dsh_model_names(models: &[super::ModelEntry]) -> Vec<String> {
+    let is_group = |id: &str| {
+        id.get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("group/"))
+    };
+    let bases: Vec<String> = models
+        .iter()
+        .map(|model| {
+            let trimmed = model.display_name.trim();
+            if is_group(&model.id) {
+                if trimmed.is_empty() {
+                    model.id.clone()
+                } else {
+                    trimmed.to_string()
+                }
+            } else if !trimmed.is_empty() && trimmed != model.id {
+                trimmed.to_string()
+            } else {
+                crate::gateway::apply::pretty_model_name(&model.id)
+            }
+        })
+        .collect();
+
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut group_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (model, base) in models.iter().zip(&bases) {
+        let key = base.to_ascii_lowercase();
+        *counts.entry(key.clone()).or_insert(0) += 1;
+        if is_group(&model.id) {
+            *group_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut resolved = Vec::with_capacity(models.len());
+    for (model, base) in models.iter().zip(bases) {
+        let key = base.to_ascii_lowercase();
+        let mut candidate = if counts.get(&key).copied().unwrap_or(0) <= 1 {
+            base.clone()
+        } else if is_group(&model.id) && group_counts.get(&key).copied().unwrap_or(0) == 1 {
+            format!("{base}（模型组）")
+        } else {
+            format!("{base} ({})", model.id)
+        };
+        if !seen.insert(candidate.to_ascii_lowercase()) {
+            let fallback = format!("{base} ({})", model.id);
+            if seen.insert(fallback.to_ascii_lowercase()) {
+                candidate = fallback;
+            } else {
+                let mut suffix = 2usize;
+                loop {
+                    let numbered = format!("{fallback} #{suffix}");
+                    if seen.insert(numbered.to_ascii_lowercase()) {
+                        candidate = numbered;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+        }
+        resolved.push(candidate);
+    }
+    resolved
+}
+
 fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
+    let display_names = dsh_model_names(&wiring.models);
     let models: Vec<Value> = wiring
         .models
         .iter()
-        .map(|model| {
-            // pi-ai 的模型条目缺 `input` 时只当文本模型，dsh 就不让发图（#3042）。
-            // 网关的 Chat 入站会把 image_url 转成 input_image，图片按各供应商的图片处理设置走，
-            // 与 Codex 侧一样声明可收图。
-            let mut entry = json!({ "id": model.id, "name": model.display_name, "input": ["text", "image"] });
+        .zip(display_names)
+        .map(|(model, name)| {
+            // `input` 按目录声明的模态写：上游没声明时回退「文本+图片」（#3042——缺省只当
+            // 文本模型，dsh 就不让发图）。声明了纯文本的模型不再宣称收图。
+            let modalities: Vec<String> = if model.input_modalities.is_empty() {
+                vec!["text".to_string(), "image".to_string()]
+            } else {
+                model.input_modalities.clone()
+            };
+            let mut entry = json!({ "id": model.id, "name": name, "input": modalities });
             if let Some(window) = model.context_window {
                 entry["contextWindow"] = json!(window);
+            }
+            // 有真实输出上限就用它，没有才按窗口推算。
+            if let Some(max) = model.max_output_tokens {
+                entry["maxTokens"] = json!(max);
+            } else if let Some(window) = model.context_window {
                 entry["maxTokens"] = json!(output_limit(window));
+            }
+            // 有档位元数据才写：选择器只给声明过档位的模型显示「推理强度」。
+            // 合并后的档位表跨供应商取并集，只保证「至少有一档」，不保证每家都支持同一个档位。
+            if let Some(efforts) = dsh_reasoning_efforts(&model.reasoning_levels) {
+                entry["reasoningEfforts"] = efforts;
             }
             entry
         })
         .collect();
-    let route = json!({
+    // 默认档位写在路由上（pi-ai 的模型条目没有这个字段）。取主模型声明过的默认档，且必须
+    // 落在它自己的档位表里——写进去一个它没有的档位会让整条路由不可用，所以校验不过就不写。
+    let default_effort = wiring
+        .models
+        .iter()
+        .find(|model| model.id == wiring.default_model)
+        .and_then(|model| {
+            let efforts = dsh_reasoning_efforts(&model.reasoning_levels)?;
+            let level = model.default_reasoning_level.as_deref()?;
+            dsh_default_effort(&efforts, level)
+        });
+    let mut route = json!({
         "displayName": PROVIDER_NAME,
         "apiKeyEnv": DSH_KEY_ENV,
         "api": "openai-completions",
         "baseURL": wiring.v1(),
         "models": models,
     });
+    if let Some(level) = default_effort {
+        route["reasoning"] = json!(level);
+    }
     let mut config = YamlDoc::parse(user_config.unwrap_or_default());
     yaml_set_child(&mut config, "providers", PROVIDER_ID, Some(&route));
 
@@ -352,7 +502,7 @@ fn split_marked(text: &str, path: &Path) -> anyhow::Result<(String, Option<Strin
         }
         if inside {
             block.get_or_insert_with(String::new).push_str(line);
-            if line.trim_end() == DSH_END {
+            if line.trim() == DSH_END {
                 inside = false;
             }
             continue;
@@ -366,6 +516,70 @@ fn split_marked(text: &str, path: &Path) -> anyhow::Result<(String, Option<Strin
         );
     }
     Ok((outside, block))
+}
+
+
+/// 残块里要摘掉的、我们写的两条顶层条目（dsh_block 只写这两条）。
+const DSH_OWNED_ENTRIES: [&str; 2] = ["- id: llm-pi-ai", "- id: agent-default-model"];
+
+fn is_dsh_owned_entry(trimmed: &str) -> bool {
+    DSH_OWNED_ENTRIES.iter().any(|id| {
+        trimmed == *id || trimmed.starts_with(&format!("{id} "))
+    })
+}
+
+/// 与 `split_marked` 相同，但托管块缺结束标记时不报错，改为「保守摘除」交回调用方
+/// 重写：从每个起始标记（含前面已完整、后面残留的多块情形）起，摘掉首尾标记行和
+/// 我们写的两条顶层条目；遇到第一个其它 id 的顶层条目就停，其后内容（包括残块之后
+/// 用户自己的条目）一律原样保留。写入是原子的（settings::atomic_write），不会留半截
+/// 块，残块多半是 dsh 或用户改写文件造成的，所以宁可少删不可多删。只用于重写路径；
+/// 还原（restore）仍走严格版本，不能把无法确认归属的内容当块外悄悄删掉。
+fn split_marked_repairable(
+    text: &str,
+    path: &Path,
+) -> anyhow::Result<(String, Option<String>)> {
+    match split_marked(text, path) {
+        Ok(result) => Ok(result),
+        Err(_) => {
+            if !text.contains(DSH_BEGIN) {
+                bail!("{} 的托管块缺结束标记且找不到起始标记", path.display());
+            }
+            let mut outside = String::new();
+            // 正在摘我们的条目（从某个起始标记起）
+            let mut stripping = false;
+            for line in text.split_inclusive('\n') {
+                let trimmed = line.trim_end();
+                if line.starts_with(DSH_BEGIN) {
+                    stripping = true;
+                    continue;
+                }
+                // 游离的结束标记行（含带行首空格的）也是我们写的；
+                // 完整块结束后停止摘除，以免丢掉块与下一块之间的用户内容。
+                if line.trim() == DSH_END {
+                    stripping = false;
+                    continue;
+                }
+                if stripping {
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if leading_spaces(line) > 0 {
+                        continue; // 我们条目的缩进续行
+                    }
+                    if is_dsh_owned_entry(trimmed) {
+                        continue;
+                    }
+                    // 用户的顶层条目/内容到了：从这里起原样保留
+                    stripping = false;
+                }
+                outside.push_str(line);
+            }
+            if !outside.is_empty() && !outside.ends_with('\n') {
+                outside.push('\n');
+            }
+            Ok((outside, None))
+        }
+    }
 }
 
 /// 断开只撤销网关的标记块，接入期间新增或改写的用户补丁仍保留。
@@ -1951,12 +2165,20 @@ mod tests {
                     display_name: "ds/deepseek-chat".to_string(),
                     context_window: Some(128_000),
                     reasoning_levels: Vec::new(),
+                    input_modalities: Vec::new(),
+                    supports_reasoning: false,
+                    default_reasoning_level: None,
+                    max_output_tokens: None,
                 },
                 ModelEntry {
                     id: "group/daily".to_string(),
                     display_name: "group/daily".to_string(),
                     context_window: None,
                     reasoning_levels: Vec::new(),
+                    input_modalities: Vec::new(),
+                    supports_reasoning: false,
+                    default_reasoning_level: None,
+                    max_output_tokens: None,
                 },
             ],
         }
@@ -2160,6 +2382,224 @@ mod tests {
         odd.put(".dsh/cordis.patch.yml", "foo: bar\n");
         let mut set = FileSet::new();
         assert!((DSH.write)(&odd.env, &wiring("dsh"), &mut set).is_err());
+    }
+
+    #[test]
+    fn dsh_rewrites_a_block_missing_its_end_marker() {
+        let home = Home::new();
+        // 模拟写入中途被打断：起始标记在、结束标记没了。刷新不应再报错卡死，
+        // 用户写在块之前的内容保留，残块整段重写成带结束标记的新块。
+        let path = home.put(
+            ".dsh/cordis.patch.yml",
+            "# 用户说明\n- id: ui-chat\n  config:\n    usage: compact\n# >>> codex-plus-gateway：由 Codex++ 本地服务写入，断开本地服务时自动移除，请不要手改\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n",
+        );
+        let files = home.connect(&DSH);
+        let layer = &files[".dsh/cordis.patch.yml"];
+        assert!(layer.starts_with("# 用户说明\n- id: ui-chat\n"));
+        assert!(layer.ends_with(&format!("{DSH_END}\n")), "{layer}");
+        assert_eq!(layer.matches(DSH_BEGIN).count(), 1);
+        // 残块里的旧声明按 wiring 重写，而不是原样留下。
+        assert!(layer.contains("      codexplus:\n"), "{layer}");
+        assert!(layer.contains("    provider: \"codexplus\"\n"), "{layer}");
+        // 重写后文件恢复正常：再刷新不再改动
+        std::fs::write(&path, layer).unwrap();
+        assert!(!home.connect(&DSH).contains_key(".dsh/cordis.patch.yml"));
+    }
+
+    #[test]
+    fn dsh_keeps_user_entries_after_a_broken_block() {
+        let home = Home::new();
+        // 残块之后用户又加了自己的条目：修复只摘我们的两条顶层条目，遇到
+        // 第一个其它 id 的顶层条目就停，后面的用户内容原样保留。
+        home.put(
+            ".dsh/cordis.patch.yml",
+            "# >>> codex-plus-gateway：由 Codex++ 本地服务写入，断开本地服务时自动移除，请不要手改\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n- id: agent-default-model\n  config:\n    model: old\n- id: ui-chat\n  config:\n    usage: compact\n",
+        );
+        let files = home.connect(&DSH);
+        let layer = &files[".dsh/cordis.patch.yml"];
+        // 残块后用户的条目保留在新块之前
+        assert!(layer.contains("- id: ui-chat\n  config:\n    usage: compact\n"), "{layer}");
+        assert!(
+            layer.find("- id: ui-chat").unwrap() < layer.rfind(DSH_BEGIN).unwrap(),
+            "{layer}"
+        );
+        assert!(layer.ends_with(&format!("{DSH_END}\n")), "{layer}");
+        // 残块里的旧条目已按 wiring 重写，不残留旧 model
+        assert!(!layer.contains("model: old"), "{layer}");
+        assert_eq!(layer.matches(DSH_BEGIN).count(), 1);
+    }
+
+    #[test]
+    fn dsh_keeps_user_entries_between_a_complete_block_and_a_residual() {
+        let home = Home::new();
+        // 前面一个完整块、中间是用户条目、后面再跟一个残块：两个起始标记都按
+        // 同样规则摘除，中间和残块之后的用户内容都保留。
+        home.put(
+            ".dsh/cordis.patch.yml",
+            "# 说明\n- id: before-chat\n  config:\n    usage: before\n# >>> codex-plus-gateway：由 Codex++ 本地服务写入，断开本地服务时自动移除，请不要手改\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n- id: agent-default-model\n  config:\n    model: first\n# <<< codex-plus-gateway\n- id: mid-chat\n  config:\n    usage: mid\n# >>> codex-plus-gateway：由 Codex++ 本地服务写入，断开本地服务时自动移除，请不要手改\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n- id: after-chat\n  config:\n    usage: after\n",
+        );
+        let files = home.connect(&DSH);
+        let layer = &files[".dsh/cordis.patch.yml"];
+        assert!(layer.contains("- id: before-chat\n  config:\n    usage: before\n"), "{layer}");
+        assert!(layer.contains("- id: mid-chat\n  config:\n    usage: mid\n"), "{layer}");
+        assert!(layer.contains("- id: after-chat\n  config:\n    usage: after\n"), "{layer}");
+        assert!(
+            layer.find("- id: mid-chat").unwrap() < layer.rfind(DSH_BEGIN).unwrap(),
+            "{layer}"
+        );
+        assert!(
+            layer.find("- id: after-chat").unwrap() < layer.rfind(DSH_BEGIN).unwrap(),
+            "{layer}"
+        );
+        assert!(layer.ends_with(&format!("{DSH_END}\n")), "{layer}");
+        assert!(!layer.contains("model: first"), "{layer}");
+        assert_eq!(layer.matches(DSH_BEGIN).count(), 1);
+    }
+
+    #[test]
+    fn dsh_tolerates_indented_end_marker() {
+        // 结束标记带行首空格（手工整理过缩进）：不算缺标记，能正常重写为规范
+        // 结束标记；再刷新一次内容不再改动。
+        let home = Home::new();
+        let path = home.put(".dsh/cordis.patch.yml", "# 说明\n[]\n");
+        let first = home.connect(&DSH);
+        let layer = first[".dsh/cordis.patch.yml"]
+            .replace(&format!("{DSH_END}\n"), &format!("  {DSH_END}\n"));
+        std::fs::write(&path, &layer).unwrap();
+        let second = home.connect(&DSH);
+        let rewritten = &second[".dsh/cordis.patch.yml"];
+        assert!(rewritten.ends_with(&format!("{DSH_END}\n")), "{rewritten}");
+        assert!(!rewritten.contains(&format!("  {DSH_END}")), "{rewritten}");
+        std::fs::write(&path, rewritten).unwrap();
+        assert!(!home.connect(&DSH).contains_key(".dsh/cordis.patch.yml"));
+    }
+
+    #[test]
+    fn dsh_reasoning_efforts_translate_codex_levels() {
+        let levels = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            dsh_reasoning_efforts(&levels(&["none", "low", "high", "max"])),
+            Some(json!({ "off": null, "low": "low", "high": "high", "max": "max" }))
+        );
+        // ultra 没有自己的档位名，借 max 的位置、发 max（发 ultra 会被网关当成 medium）
+        assert_eq!(
+            dsh_reasoning_efforts(&levels(&["none", "ultra"])),
+            Some(json!({ "off": null, "max": "max" }))
+        );
+        // 同时有 max / ultra 时只保留 max，不把两档合成一档
+        assert_eq!(
+            dsh_reasoning_efforts(&levels(&["max", "ultra"])),
+            Some(json!({ "max": "max" }))
+        );
+        // 写出去的写法必须都是网关认得的，不能凭空造词
+        for level in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] {
+            let Some(efforts) = dsh_reasoning_efforts(&levels(&[level])) else {
+                continue;
+            };
+            for wire in efforts.as_object().unwrap().values().filter_map(Value::as_str) {
+                assert!(
+                    ["minimal", "low", "medium", "high", "xhigh", "max"].contains(&wire),
+                    "{level} → {wire}"
+                );
+            }
+        }
+        // 只有 none、或没有档位：不写，pi-ai 不接受只有 off 的表
+        assert_eq!(dsh_reasoning_efforts(&levels(&["none"])), None);
+        assert_eq!(dsh_reasoning_efforts(&[]), None);
+    }
+
+    /// `dsh_block` 按模型资料写能力：`input` 用声明的模态、`maxTokens` 用真实输出上限、
+    /// 默认档位写到路由级 `reasoning` 上。上游没声明时保持旧行为（回退文本+图片、按窗口推算）。
+    #[test]
+    fn dsh_block_maps_declared_capabilities() {
+        let mut model = wiring("dsh");
+        model.models[0].input_modalities = vec!["text".to_string()];
+        model.models[0].max_output_tokens = Some(8_192);
+        model.models[0].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "high".to_string(), "max".to_string()];
+        model.models[0].default_reasoning_level = Some("max".to_string());
+        // 夹具第二项也要声明，否则它仍按「没声明」回退 text+image，干扰下面的断言。
+        model.models[1].input_modalities = vec!["text".to_string()];
+        let block = dsh_block(&model, None);
+
+        // 只声明了文本就不再宣称收图（旧行为是硬编码 text+image）。
+        assert!(block.contains("- \"text\""), "{block}");
+        assert!(!block.contains("- \"image\""), "纯文本模型不该写 image：{block}");
+        // 有真实输出上限时不再按窗口推算。
+        assert!(block.contains("maxTokens: 8192"), "{block}");
+        // 默认档位写在路由上，且落在模型自己的档位表里。
+        assert!(block.contains("reasoning: \"max\""), "{block}");
+
+        // 目录默认档不在自己的档位表里时不写，pi-ai 会拒绝整条路由。
+        let mut mismatch = wiring("dsh");
+        mismatch.models[0].reasoning_levels = vec!["none".to_string(), "low".to_string()];
+        mismatch.models[0].default_reasoning_level = Some("max".to_string());
+        assert!(!dsh_block(&mismatch, None).contains("reasoning: \"max\""));
+
+        // 上游没声明模态时保持旧行为，回退「文本+图片」，不把能收图的模型写成纯文本。
+        let plain = dsh_block(&wiring("dsh"), None);
+        assert!(plain.contains("- \"image\""), "{plain}");
+    }
+
+    /// 默认档位映射：目录的档位名和 pi-ai 的档位名不是同一套，只在表里真有对应档位时才给。
+    #[test]
+    fn dsh_default_effort_maps_only_present_levels() {
+        let names: Vec<String> = ["none", "low", "high", "max"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let efforts = dsh_reasoning_efforts(&names).unwrap();
+        assert_eq!(dsh_default_effort(&efforts, "max").as_deref(), Some("max"));
+        assert_eq!(dsh_default_effort(&efforts, "ultra").as_deref(), Some("max"));
+        assert_eq!(dsh_default_effort(&efforts, "high").as_deref(), Some("high"));
+        assert_eq!(dsh_default_effort(&efforts, "low").as_deref(), Some("low"));
+        assert_eq!(dsh_default_effort(&efforts, "none").as_deref(), Some("off"));
+        // 表里没有 medium：退到 high，而不是凭空写一个 pi-ai 不认的组合。
+        assert_eq!(dsh_default_effort(&efforts, "medium").as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn dsh_block_declares_reasoning_efforts_per_model() {
+        let mut model = wiring("dsh");
+        model.models[0].reasoning_levels =
+            vec!["none".to_string(), "low".to_string(), "high".to_string()];
+        let block = dsh_block(&model, None);
+        assert!(block.contains("reasoningEfforts:"), "{block}");
+        assert!(block.contains("off: null"), "{block}");
+        assert!(block.contains("low: \"low\""), "{block}");
+        // 没有档位元数据的模型不写这个字段，选择器就不出现这一行
+        let plain = dsh_block(&wiring("dsh"), None);
+        assert_eq!(plain.matches("reasoningEfforts").count(), 0, "{plain}");
+    }
+
+    #[test]
+    fn dsh_model_names_prettify_and_disambiguate_group_and_bare_collisions() {
+        let entry = |id: &str, display_name: &str| ModelEntry {
+            id: id.to_string(),
+            display_name: display_name.to_string(),
+            context_window: None,
+            reasoning_levels: Vec::new(),
+            input_modalities: Vec::new(),
+            supports_reasoning: false,
+            default_reasoning_level: None,
+            max_output_tokens: None,
+        };
+        // #3444：模型组与同名裸模型不能输出相同 name，否则 DSH 选择器会折叠。
+        let models = vec![
+            entry("group/glm-5.3-flash", "glm-5.3-flash"),
+            entry("glm-5.3-flash", "glm-5.3-flash"),
+            entry("rhythm/glm-5.3-flash", "rhythm/glm-5.3-flash"),
+            entry("group/work", "6.1 Sol"),
+        ];
+        let names = dsh_model_names(&models);
+        assert_eq!(names[0], "glm-5.3-flash（模型组）");
+        assert_eq!(names[1], "GLM-5.3-Flash (glm-5.3-flash)");
+        assert_eq!(names[2], "rhythm/GLM-5.3-Flash");
+        // 不撞名的模型组保持原始组名。
+        assert_eq!(names[3], "6.1 Sol");
+        let unique: std::collections::HashSet<String> =
+            names.iter().map(|name| name.to_ascii_lowercase()).collect();
+        assert_eq!(unique.len(), names.len());
     }
 
     #[test]

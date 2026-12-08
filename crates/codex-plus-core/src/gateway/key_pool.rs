@@ -29,6 +29,8 @@ const RATE_LIMIT_MAX_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const QUOTA_DEFAULT_COOLDOWN: Duration = Duration::from_secs(60 * 60);
 /// 官方登录的 401：凭据由 Codex 的登录维护、指纹不会变，不能永久停用，冷却一会儿再试。
 const OFFICIAL_AUTH_COOLDOWN: Duration = Duration::from_secs(60);
+/// 关闭「认证失败时自动停用 Key」（#3386）后，401/403 改为短冷却，落在 COOLING_WAIT_LIMIT 内可自动恢复。
+const AUTH_FAILURE_COOLDOWN: Duration = Duration::from_secs(10);
 /// 连续多少次 5xx/连接失败后熔断供应商，以及熔断时长。
 const BREAKER_THRESHOLD: u32 = 3;
 const BREAKER_OPEN: Duration = Duration::from_secs(60);
@@ -87,6 +89,17 @@ impl FailureClass {
     }
 }
 
+/// 识别 Multi-Agent 加密载荷归属冲突（#3509）：上游明确要求不得切换账号或重放，
+/// 网关与协议代理均应立即原样返回 409，禁止切换候选或自动重试。
+pub(crate) fn is_encrypted_agent_owner_conflict(status: u16, body: &[u8]) -> bool {
+    if status != 409 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
+    text.contains("encrypted_agent_recovery_owner_conflict")
+        || text.contains("encrypted agent items have conflicting compatible owners")
+}
+
 /// 按状态码、响应头和错误体给失败分类。
 pub fn classify_failure(
     status: u16,
@@ -129,13 +142,18 @@ pub fn classify_failure(
             reset_after: reset_after_from_body(&text),
         },
         400 | 413 | 422 => FailureClass::ClientError,
+        409 if text.contains("encrypted_agent_recovery_owner_conflict")
+            || text.contains("encrypted agent items have conflicting compatible owners") =>
+        {
+            FailureClass::ClientError
+        }
         408 | 500..=599 => FailureClass::ServerError,
         _ => FailureClass::Failover,
     }
 }
 
 /// `Retry-After`（秒数或 HTTP 日期）与 `retry-after-ms`。
-fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     if let Some(ms) = headers
         .get("retry-after-ms")
         .and_then(|value| value.to_str().ok())
@@ -694,6 +712,28 @@ pub fn cooling_remaining(key: &KeyRef, upstream_model: &str, now: Instant) -> Op
         .and_then(|health| health.cooling_for(upstream_model, now))
 }
 
+/// 「请求避震」退避前后各查一次：这个 Key 用 `upstream_model` 现在还该不该再发。
+///
+/// 这个模型或整个 Key 正在冷却（#3229，常是别的并发请求刚打进去的）、Key 已因登录失效停用、
+/// 供应商正处于熔断时返回原因；这时本地不再重试，错误交回网关按原有逻辑冷却 / 换候选 / 回 429。
+pub fn retry_blocked(key: &KeyRef, upstream_model: &str, now: Instant) -> Option<&'static str> {
+    let state = lock();
+    if let Some(health) = state.keys.get(&(key.relay_id.clone(), key.key_id.clone())) {
+        if health.disabled_fingerprint == Some(key.fingerprint) {
+            return Some("key_disabled");
+        }
+        if health.cooling_for(upstream_model, now).is_some() {
+            return Some("cooling");
+        }
+    }
+    state
+        .providers
+        .get(&key.relay_id)
+        .and_then(|provider| provider.open_until)
+        .is_some_and(|open_until| open_until > now)
+        .then_some("breaker_open")
+}
+
 /// 记一次失败。返回是否应该换下一个候选。
 ///
 /// 429 限流只冷却 `upstream_model` 这一个模型（#3229）；额度耗尽、官方登录 401 仍冷却整个 Key，
@@ -702,6 +742,17 @@ pub fn record_failure(
     key: &KeyRef,
     upstream_model: &str,
     class: &FailureClass,
+    now: Instant,
+) -> bool {
+    record_failure_with_policy(key, upstream_model, class, true, now)
+}
+
+/// 按网关 Key 策略记一次失败：`disable_on_auth_error` 为 `false` 时，401/403 仅短冷却而不停用 Key（#3386）。
+pub fn record_failure_with_policy(
+    key: &KeyRef,
+    upstream_model: &str,
+    class: &FailureClass,
+    disable_on_auth_error: bool,
     now: Instant,
 ) -> bool {
     let mut state = lock();
@@ -731,6 +782,9 @@ pub fn record_failure(
         }
         FailureClass::AuthInvalid if is_official_key(key) => {
             entry.cooldown_until = Some(now + OFFICIAL_AUTH_COOLDOWN);
+        }
+        FailureClass::AuthInvalid if !disable_on_auth_error => {
+            entry.cooldown_until = Some(now + AUTH_FAILURE_COOLDOWN);
         }
         FailureClass::AuthInvalid => {
             entry.disabled_fingerprint = Some(key.fingerprint);
@@ -791,6 +845,15 @@ pub fn reset(relay_id: &str) {
     state.providers.remove(relay_id);
     state.sticky.retain(|(relay, _), _| relay != relay_id);
     state.round_robin.remove(relay_id);
+}
+
+/// 关闭「认证失败时自动停用 Key」时，立刻解除当前内存中已被 401/403 停用的所有 Key（#3386），
+/// 保留其他仍在进行的限流冷却与熔断状态。
+pub fn clear_auth_disabled() {
+    let mut state = lock();
+    for entry in state.keys.values_mut() {
+        entry.disabled_fingerprint = None;
+    }
 }
 
 /// 某个 Key 被删除或换成新值（#2782）：清掉它的冷却 / 停用记录、限速计数，以及固定到它的会话。
@@ -1712,5 +1775,54 @@ mod tests {
                 .iter()
                 .all(|view| view.relay_id != "kp-limit-health")
         );
+    }
+
+    #[test]
+    fn disable_on_auth_error_false_cools_instead_of_disabling_and_clear_unblocks() {
+        let relay = relay("kp-auth-policy-3386", &[("a", "sk-a")]);
+        let key = expand_keys(&relay)[0].key.clone();
+        let now = Instant::now();
+        record_failure_with_policy(&key, "gpt-5", &FailureClass::AuthInvalid, false, now);
+        let (available, soonest) = order_keys(&relay, KeyRotationMode::Sticky, None, now);
+        assert!(available.is_empty());
+        assert!(
+            soonest.is_some_and(|wait| wait <= AUTH_FAILURE_COOLDOWN),
+            "关闭自动停用后应进入短冷却而不是永久停用"
+        );
+        let (recovered, _) = order_keys(
+            &relay,
+            KeyRotationMode::Sticky,
+            None,
+            now + AUTH_FAILURE_COOLDOWN + Duration::from_secs(1),
+        );
+        assert_eq!(recovered.len(), 1);
+
+        // 开启自动停用后 401 会停用，调 clear_auth_disabled 立即解除。
+        reset("kp-auth-policy-3386");
+        record_failure_with_policy(&key, "gpt-5", &FailureClass::AuthInvalid, true, now);
+        let (disabled, soonest) = order_keys(&relay, KeyRotationMode::Sticky, None, now);
+        assert!(disabled.is_empty());
+        assert_eq!(soonest, None);
+        clear_auth_disabled();
+        let (after_clear, _) = order_keys(&relay, KeyRotationMode::Sticky, None, now);
+        assert_eq!(after_clear.len(), 1);
+        reset("kp-auth-policy-3386");
+    }
+
+    #[test]
+    fn encrypted_agent_owner_conflict_409_does_not_failover() {
+        let headers = reqwest::header::HeaderMap::new();
+        let by_code = br#"{"error":{"code":"encrypted_agent_recovery_owner_conflict","message":"conflict"}}"#;
+        let by_message = br#"The encrypted agent items have conflicting compatible owners."#;
+        assert!(is_encrypted_agent_owner_conflict(409, by_code));
+        assert!(is_encrypted_agent_owner_conflict(409, by_message));
+        assert_eq!(classify_failure(409, &headers, by_code), FailureClass::ClientError);
+        assert!(!classify_failure(409, &headers, by_code).should_failover());
+        assert_eq!(classify_failure(409, &headers, by_message), FailureClass::ClientError);
+
+        // 普通 409 冲突不误拦，仍允许切换。
+        let generic_409 = br#"{"error":{"message":"resource busy"}}"#;
+        assert!(!is_encrypted_agent_owner_conflict(409, generic_409));
+        assert_eq!(classify_failure(409, &headers, generic_409), FailureClass::Failover);
     }
 }

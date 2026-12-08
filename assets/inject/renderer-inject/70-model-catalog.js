@@ -40,6 +40,8 @@
     patchStatsig: patchStatsigModelDynamicConfig,
     recordRequest: recordModelListRequest,
     patchMcp: patchMcpModelResponseData,
+    resetAgentDefault: handleGatewayAgentReset,
+    refresh: () => loadCodexModelCatalog(true),
   };
   window.__codexPlusModelCatalogRuntime = codexModelCatalogRuntime;
   let codexModelWhitelistRefreshTimer = 0;
@@ -50,6 +52,11 @@
     || (window.__codexPlusModelCollectionSnapshots = new WeakMap());
   const codexPlusModelDefaultSnapshots = window.__codexPlusModelDefaultSnapshots
     || (window.__codexPlusModelDefaultSnapshots = new WeakMap());
+
+  if (!window.__codexPlusGatewayAgentResetInstalled) {
+    window.__codexPlusGatewayAgentResetInstalled = true;
+    window.addEventListener("click", (event) => window.__codexPlusModelCatalogRuntime.resetAgentDefault(event), true);
+  }
 
   if (window.__CODEX_PLUS_TEST_SERVICE_TIER__) {
     window.__codexPlusServiceTierTest = {
@@ -90,6 +97,7 @@
       patchModelJsonResponse,
       patchMcpModelResponseData,
       recordModelListRequest,
+      syncNativeModelQueries: syncCodexPlusGroupModelQueries,
       setBackendSettings: (settings = {}) => {
         codexPlusBackendSettings = { ...codexPlusBackendSettings, ...settings };
         codexPlusBackendSettingsLoaded = true;
@@ -229,6 +237,9 @@
     const revision = ++codexModelCatalogRevision;
     const current = () => revision === codexModelCatalogRevision
       && window.__codexPlusModelCatalogRuntime === codexModelCatalogRuntime;
+    const latest = () => window.__codexPlusModelCatalogRuntime === codexModelCatalogRuntime
+      ? codexModelCatalogPromise || codexModelCatalogRuntime.failure || codexModelCatalog
+      : codexModelCatalog;
     let identity = "";
     if (codexPlusBackendSettingsLoaded) {
       codexModelCatalogRuntime.source = codexModelSettingsSource(codexPlusBackendSettings);
@@ -238,7 +249,7 @@
     let failedCatalog = null;
     const request = readCodexAppServerPreparation("/codex-model-catalog", {}, timeoutMs)
       .then(async (result) => {
-        if (!current()) return codexModelCatalog;
+        if (!current()) return latest();
         const nextCatalog = result && typeof result === "object" ? result : { status: "failed", models: [] };
         if (!["ok", "not_applied", "not_configured"].includes(nextCatalog.status) || !Array.isArray(nextCatalog.models)) {
           failedCatalog = nextCatalog;
@@ -263,7 +274,7 @@
             sendCodexPlusDiagnostic("model_catalog_fallback_error", { error: String(fallbackError?.message || fallbackError) });
           }
         }
-        if (!current()) return codexModelCatalog;
+        if (!current()) return latest();
         const previousCatalog = codexModelCatalog;
         const changed = JSON.stringify(previousCatalog) !== JSON.stringify(nextCatalog);
         const previousMetadata = previousCatalog.modelMetadata || previousCatalog.model_metadata || {};
@@ -276,7 +287,10 @@
         codexModelCatalogLoadedAt = codexModelCatalogRuntime.loadedAt = Date.now();
         codexModelCatalogRuntime.retryAt = 0;
         codexModelCatalogRuntime.failure = null;
-        if (changed) refreshCodexNativeModelQueries();
+        if (changed) {
+          refreshCodexNativeModelQueries();
+          codexPlusEmitExtensionEvent("sessionContext/changed");
+        }
         renderCodexPlusMenu();
         syncCodexPlusGroupModelQueries();
         scheduleCodexModelWhitelistRefresh();
@@ -295,7 +309,7 @@
         return codexModelCatalog;
       })
       .catch((error) => {
-        if (!current()) return codexModelCatalog;
+        if (!current()) return latest();
         const failure = { status: "failed", message: String(error?.message || error),
           model: typeof failedCatalog?.model === "string" ? failedCatalog.model : "",
           default_model: typeof failedCatalog?.default_model === "string" ? failedCatalog.default_model : "",
@@ -338,25 +352,32 @@
     for (const query of queries) {
       const response = query.state.data;
       if (!Array.isArray(response?.data)) continue;
-      let changed = false;
-      const models = response.data.map((model) => {
-        if (!model.model.startsWith("group/")) return model;
+      const models = [...response.data];
+      const previous = codexPlusModelCollectionSnapshots.get(response.data);
+      if (previous) codexPlusModelCollectionSnapshots.set(models, { ...previous });
+      // 请求包装没装上时（新版 Codex 的 model/list 可能不经 sendRequest），原生查询
+      // 拿到的是 app-server 启动时的旧目录（#3038）：在副本上按当前目录补齐 / 剔除，
+      // 与包装路径的结果一致。patchModelArray 只替换元素、不改原生对象，重复执行不再变化。
+      let changed = patchModelArray(models, true, "local");
+      models.forEach((model, index) => {
+        if (!model.model.startsWith("group/")) return;
         const metadata = codexPlusModelMetadata(model.model);
-        if (!metadata) return model;
+        if (!metadata) return;
         const next = { ...model };
         for (const key of ["displayName", "description"]) {
           if (typeof metadata[key] === "string" && metadata[key]) next[key] = metadata[key];
         }
-        if (next.displayName === model.displayName && next.description === model.description) return model;
+        if (next.displayName === model.displayName && next.description === model.description) return;
+        models[index] = next;
         changed = true;
-        return next;
       });
-      // 请求包装没装上时（新版 Codex 的 model/list 可能不经 sendRequest），原生查询
-      // 拿到的是 app-server 启动时的旧目录（#3038）：在副本上按当前目录补齐 / 剔除，
-      // 与包装路径的结果一致。patchModelArray 只替换元素、不改原生对象，重复执行不再变化。
-      if (patchModelArray(models, true, "local")) changed = true;
+      if (!changed) continue;
       // 原生悬停和输入框都订阅此缓存；发布新对象，并保留网络请求的更新时间。
-      if (changed) client.setQueryData(query.queryKey, { ...response, data: models }, { updatedAt: query.state.dataUpdatedAt });
+      const published = client.setQueryData(query.queryKey, { ...response, data: models }, { updatedAt: query.state.dataUpdatedAt });
+      const snapshot = codexPlusModelCollectionSnapshots.get(models);
+      if (snapshot && published?.data) {
+        codexPlusModelCollectionSnapshots.set(published.data, { ...snapshot, patched: [...published.data] });
+      }
     }
   }
 
@@ -524,6 +545,63 @@
     return matches.length === 1 && matches[0]?.relayMode === "pureApi" ? matches[0] : null;
   }
 
+  function gatewayAgentDefaultSlug() {
+    if (!codexPlusBackendSettingsLoaded || codexModelCatalogActiveProfile()?.id !== "codex-plus-gateway"
+        || codexModelCatalog.status !== "ok" || codexModelCatalog.model_provider !== "codex-plus-gateway") return "";
+    const slug = codexModelCatalog.default_model;
+    return slug && codexModelCatalog.models.includes(slug) && codexPlusModelMetadata(slug)?.hidden !== true ? slug : "";
+  }
+
+  function handleGatewayAgentReset(event) {
+    if (event.defaultPrevented || !codexPlusModelUnlockEnabled()
+        || codexModelCatalogActiveProfile()?.id !== "codex-plus-gateway") return;
+    const reset = event.target?.closest?.('[role="menuitem"][class^="ResetToDefault-"],[role="menuitem"][class*=" ResetToDefault-"]');
+    if (!reset?.closest("[data-model-picker-view]") || reset.matches('[aria-disabled="true"],[data-disabled]')) return;
+    const fiberKey = Object.keys(reset).find((key) => key.startsWith("__reactFiber$"));
+    let fiber = reset[fiberKey];
+    if (fiber?.alternate) {
+      let root = fiber;
+      while (root.return) root = root.return;
+      if (root.stateNode?.current === root.alternate) fiber = fiber.alternate;
+    }
+    for (; fiber; fiber = fiber.return) {
+      const picker = fiber.memoizedProps;
+      if (typeof picker?.onSelectDefault !== "function" || typeof picker.onSelectModel !== "function"
+          || !Array.isArray(picker.models)) continue;
+      const memo = fiber.return?.updateQueue?.memoCache?.data?.flat();
+      const conversation = memo?.find((entry) => entry?.modelSelection && typeof entry.executionHostId === "string");
+      const listing = memo?.find((entry) => entry?.additionalAvailableModels instanceof Set && entry.enabledReasoningEfforts);
+      if (conversation?.executionHostId !== "local" || listing?.hostId !== "local" || picker.isTeamCatalog) return;
+
+      if (picker.daybreak?.isSaving || picker.modelOptionsDisabled) return;
+      const slug = gatewayAgentDefaultSlug();
+      const row = slug && picker.models.find((model) => model.model === slug && !model.hidden);
+      const effort = row?.defaultReasoningEffort;
+      if (!effort || !row.supportedReasoningEfforts.some((item) => item.reasoningEffort === effort)
+          || !picker.modelOptions?.some((option) => option.model.model === slug && option.disabledReason == null)) {
+        sendCodexPlusDiagnostic("gateway_agent_default_reset_unavailable", {});
+        return;
+      }
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (picker.onBeforeSelectModel?.(slug) !== false) {
+        picker.onSelectModel(slug, effort);
+      }
+      return;
+    }
+  }
+
+  window.__codexPlusGatewayPickerDefault = (conversationHost, modelHost, teamCatalog) => {
+    if (conversationHost !== "local" || modelHost !== "local" || teamCatalog) return undefined;
+    if (!codexPlusBackendSettingsLoaded) return "";
+    const profile = codexModelCatalogActiveProfile();
+    if (profile?.id !== "codex-plus-gateway") return undefined;
+    if (codexPlusBackendSettings.codexMultiInstance && codexModelCatalog.model_provider === profile.id) {
+      return codexModelCatalog.default_model;
+    }
+    return codexPlusBackendSettings.activeRelayProfilePublic?.model ?? profile.model;
+  };
+
   function codexModelCatalogBelongsToProfile(profile) {
     const profileId = String(profile?.id || "").trim();
     return !!profileId && (codexModelCatalog.model_provider === profileId
@@ -539,9 +617,10 @@
     return !!right && left.length === right.length && left.every((item, index) => item === right[index]);
   }
 
-  function prepareModelCollection(collection, allowed, hostId) {
-    const policy = modelFilterPolicy(allowed) || (hostId === "local" && codexPlusModelNames().length
+  function prepareModelCollection(collection, allowed, hostId, agentDefault = "") {
+    const basePolicy = modelFilterPolicy(allowed) || (hostId === "local" && codexPlusModelNames().length
       ? `local:${JSON.stringify([codexPlusModelNames(), codexModelCatalog.modelMetadata])}` : "");
+    const policy = agentDefault ? `${basePolicy}:${agentDefault}` : basePolicy;
     const previous = codexPlusModelCollectionSnapshots.get(collection);
     let current = [...collection];
     let changed = false;
@@ -686,7 +765,8 @@
     if (!modelArrayLooksPatchable(models, allowEmpty)) return false;
     if (hostId && hostId !== "local") return prepareModelCollection(models, null);
     const allowed = codexModelAllowedSet(hostId);
-    let changed = prepareModelCollection(models, allowed, hostId);
+    const agentDefault = hostId === "local" ? gatewayAgentDefaultSlug() : "";
+    let changed = prepareModelCollection(models, allowed, hostId, agentDefault);
     const customModels = codexPlusModelNames();
     if (!customModels.length) return changed;
     if (allowed) {
@@ -706,6 +786,10 @@
           next.hidden = hidden;
           itemChanged = true;
         }
+        if (agentDefault && item.isDefault !== (item.model === agentDefault)) {
+          next.isDefault = item.model === agentDefault;
+          itemChanged = true;
+        }
         if (applyCodexPlusModelMetadata(next, item.model)) itemChanged = true;
         if (itemChanged) {
           models[index] = next;
@@ -715,7 +799,9 @@
     });
     customModels.forEach((modelName) => {
       if (!existing.has(modelName)) {
-        models.push(codexPlusModelDescriptor(modelName));
+        const descriptor = codexPlusModelDescriptor(modelName);
+        descriptor.isDefault = modelName === agentDefault;
+        models.push(descriptor);
         changed = true;
       }
     });
@@ -942,6 +1028,15 @@
     }, true);
   }
 
+  if (!window.__codexPlusModelSelectionRefreshInstalled) {
+    window.__codexPlusModelSelectionRefreshInstalled = true;
+    window.addEventListener("click", (event) => {
+      if (event.target?.closest?.('[data-model-picker-view] [role="menuitemradio"]')) {
+        void window.__codexPlusModelCatalogRuntime.refresh();
+      }
+    }, true);
+  }
+
   function modelResponseHasPagination(value) {
     return !!value && typeof value === "object"
       && ("nextCursor" in value || "next_cursor" in value);
@@ -1038,6 +1133,142 @@
       && (!!codexModelCatalog.runtimeContext || ["pureApi", "aggregate"].includes(profile?.relayMode));
   }
 
+  const codexThreadContextOverridePrefix = "codex-plus:thread-context:";
+  const codexThreadContextOverrideLifetime = 90 * 24 * 60 * 60 * 1000;
+  const codexThreadContextOverrideLimit = 256;
+  // 固定上限目录已由 runtimeContext 拒绝；无固定上限也不接受任意大小的会话覆盖。
+  const codexThreadContextMin = 8_000;
+  const codexThreadContextMax = 2_000_000;
+
+  function codexThreadContextOverrideKey(threadId, model) {
+    return codexThreadContextOverridePrefix + JSON.stringify([threadId, model]);
+  }
+
+  function codexThreadContextOverrideInRange(tokens) {
+    return Number.isInteger(tokens) && tokens >= codexThreadContextMin && tokens <= codexThreadContextMax;
+  }
+
+  function codexThreadContextOverrideRecord(raw, now) {
+    if (raw === null) return null;
+    const parts = raw.split(":");
+    if (parts.length !== 2) return null;
+    const [tokens, time] = parts.map(Number);
+    if (!codexThreadContextOverrideInRange(tokens) || !Number.isSafeInteger(time) || time < 1
+        || now - time >= codexThreadContextOverrideLifetime) return null;
+    return { tokens, time };
+  }
+
+  function pruneCodexThreadContextOverrides(storage, keep, now) {
+    const records = [];
+    const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index));
+    for (const key of keys) {
+      if (!key.startsWith(codexThreadContextOverridePrefix) || key === keep) continue;
+      const record = codexThreadContextOverrideRecord(storage.getItem(key), now);
+      if (!record) storage.removeItem(key);
+      else records.push({ key, time: record.time });
+    }
+    records.sort((a, b) => b.time - a.time);
+    for (const { key } of records.slice(codexThreadContextOverrideLimit - (keep ? 1 : 0))) {
+      storage.removeItem(key);
+    }
+  }
+
+  function codexThreadContextFromCatalog(runtime, threadId, model) {
+    if (runtime?.status !== "ok" || !Object.hasOwn(runtime.models, model)) return null;
+    const defaults = runtime.models[model];
+    const defaultWindow = defaults.model_context_window;
+    const key = threadId && codexThreadContextOverrideKey(threadId, model);
+    const override = key ? codexThreadContextOverrideRecord(window.localStorage.getItem(key), Date.now())?.tokens ?? null : null;
+    const config = override === null ? { ...defaults } : {
+      model_context_window: override,
+      model_auto_compact_token_limit: Math.min(override, Math.max(1,
+        Math.floor(override * (defaults.model_auto_compact_token_limit / defaultWindow)))),
+    };
+    const percent = runtime.effectiveWindowPercents?.[model];
+    const effectiveWindow = override === null ? runtime.effectiveWindows?.[model]
+      : percent === undefined ? undefined : Math.floor(override * percent / 100);
+    return { model, config, defaultWindow, override, effectiveWindow, signature: codexThreadContextSignature(config) };
+  }
+
+  function codexSessionContextSelection() {
+    const composer = [...document.querySelectorAll("[data-codex-composer-root]")]
+      .find((node) => node.getBoundingClientRect().width > 0);
+    const trigger = [...(composer?.querySelectorAll('[data-composer-navigation-target="reasoning"]') || [])]
+      .find((node) => node.getBoundingClientRect().width > 0);
+    const label = trigger?.querySelector('[data-tooltip-overflow-target] span.truncate.whitespace-nowrap')?.textContent.trim();
+    const runtime = codexModelCatalog.runtimeContext;
+    if (!label || runtime?.status !== "ok") return null;
+    const models = Object.keys(runtime.models);
+    const exact = models.includes(label) ? [label]
+      : models.filter((model) => codexPlusModelMetadata(model)?.displayName === label);
+    const labelKey = codexPlusModelPickerNativeLabelKey(label);
+    const matches = exact.length ? exact : models.filter((model) =>
+      codexPlusModelPickerNativeLabelKey(codexPlusModelMetadata(model)?.displayName || model) === labelKey);
+    if (matches.length !== 1) return null;
+    const threadId = composer.getAttribute("data-composer-placement") === "home" ? "" : codexPlusCurrentSessionId();
+    if (threadId) {
+      // 归属只认 currentSessionRef 对同一会话解析出的 host_id。侧栏收起或会话不在列表时它只能从地址取 ID、
+      // 没有 host_id，侧栏选中项也可能是别的会话；归属不明一律不当作本机，避免把远端会话按本机目录读写。
+      const ref = currentSessionRef();
+      const refId = normalizedCodexThreadUuid(ref?.session_id) || String(ref?.session_id || "");
+      if (refId !== threadId || ref?.host_id !== "local") return null;
+    }
+    const { signature, ...context } = codexThreadContextFromCatalog(runtime, threadId, matches[0]);
+    return { ...context, effectiveWindow: context.effectiveWindow ?? context.config.model_context_window, threadId, label };
+  }
+
+  function codexSessionContextService() {
+    async function refresh() {
+      const catalog = await loadCodexModelCatalog(true, codexBridgePreparationReadTimeoutMs);
+      if (catalog.status === "failed") throw new Error(catalog.message);
+      if (catalog.runtimeContext && catalog.runtimeContext.status !== "ok") {
+        throw new Error(catalog.runtimeContext.message);
+      }
+      return codexSessionContextSelection();
+    }
+
+    return Object.freeze({
+      read: codexSessionContextSelection,
+      refresh,
+      async set(threadId, model, value) {
+        if (!threadId || codexSessionContextSelection()?.threadId !== threadId) {
+          throw new Error("会话已切换，请重新打开上下文设置");
+        }
+        if (value !== null && !codexThreadContextOverrideInRange(value)) {
+          throw new Error("上下文窗口必须为 8K 至 2M 之间的整数 token 数");
+        }
+        return codexPlusRpcSerializeTurn(threadId, async () => {
+          if (!codexPerModelContextEnabled()) throw new Error("当前宿主未启用会话上下文设置");
+          const client = await codexPlusAppServerClient("local");
+          const selected = await refresh();
+          if (selected?.threadId !== threadId || selected.model !== model) {
+            throw new Error("会话或模型已切换，请重新打开上下文设置");
+          }
+          const storage = window.localStorage;
+          const key = codexThreadContextOverrideKey(threadId, model);
+          const previous = storage.getItem(key);
+          const now = Date.now();
+          if (value === null) storage.removeItem(key);
+          else storage.setItem(key, `${value}:${now}`);
+          let result;
+          try {
+            result = await refreshCodexThreadModelBeforeTurn({ hostId: "local" }, codexPlusRpcContextSendRequest(client),
+              "turn/start", { threadId, model }, {
+                sessionContext: codexThreadContextFromCatalog(codexModelCatalog.runtimeContext, threadId, model),
+              });
+          } catch (error) {
+            if (previous === null) storage.removeItem(key);
+            else storage.setItem(key, previous);
+            throw error;
+          }
+          pruneCodexThreadContextOverrides(storage, value === null ? null : key, now);
+          codexPlusEmitExtensionEvent("sessionContext/changed");
+          return { status: result === true ? "applied" : result ?? "unchanged" };
+        });
+      },
+    });
+  }
+
   function codexThreadModelRequestState(method, params, result) {
     if (method === "send-cli-request-for-host" && params?.method) {
       return codexThreadModelRequestState(String(params.method), params.params, result);
@@ -1056,22 +1287,8 @@
   }
 
   function codexThreadContextSignature(config) {
-    // 路由别名交给原生 turn/start；只有实际窗口配置变化才需要卸载线程。
-    return JSON.stringify([config.model_context_window, config.model_auto_compact_token_limit]);
-  }
-
-  function codexThreadContextMatches(cached, context) {
-    if (cached === context.signature) return true;
-    try {
-      // 热重注入保留了旧版内存缓存：[modelAlias, config]。
-      const previous = JSON.parse(cached);
-      return Array.isArray(previous) && previous.length === 2
-        && typeof previous[0] === "string" && previous[1]
-        && typeof previous[1] === "object" && !Array.isArray(previous[1])
-        && codexThreadContextSignature(previous[1]) === context.signature;
-    } catch {
-      return false;
-    }
+    // 路由别名交给原生 turn/start。热重注入时不能信任旧版未确认卸载就写下的签名。
+    return JSON.stringify(["native", config.model_context_window, config.model_auto_compact_token_limit]);
   }
 
   // 强制刷新失败（如桥接迟回超时，#3137）时，只有成功快照与当前供应商、目录指纹完全一致才退回它；
@@ -1086,7 +1303,7 @@
     return snapshot;
   }
 
-  async function codexThreadRuntimeContext(params) {
+  async function codexThreadRuntimeContext(params, useThreadOverride = false) {
     const catalog = codexModelCatalogSnapshotAfterFailure(
       await loadCodexModelCatalog(true, codexBridgePreparationReadTimeoutMs));
     const runtime = catalog.runtimeContext;
@@ -1095,9 +1312,8 @@
     }
     if (!runtime) return null;
     if (runtime.status !== "ok") throw new Error(runtime.message || "读取上下文配置失败，请稍后重新发送");
-    const model = codexThreadModelRequestState("", params).model || catalog.model;
-    const config = runtime.models[model];
-    return config ? { model, config, signature: codexThreadContextSignature(config) } : null;
+    const { threadId, model } = codexThreadModelRequestState("", params);
+    return codexThreadContextFromCatalog(runtime, useThreadOverride ? threadId : "", model || catalog.model);
   }
 
   async function prepareCodexThreadContextStart(method, params, hostId) {
@@ -1142,10 +1358,20 @@
         || !codexPerModelContextEnabled()) return null;
     const { threadId } = codexThreadModelRequestState(method, params);
     if (!threadId) return null;
-    const context = await codexThreadRuntimeContext(params);
+    const context = options?.sessionContext ?? await codexThreadRuntimeContext(params, true);
     if (!context) return null;
     const contexts = window.__codexPlusThreadContexts ||= new Map();
-    if (codexThreadContextMatches(contexts.get(threadId), context)) return null;
+    const observed = window.__codexPlusObservedContextWindows;
+    const observedWindow = observed?.get(threadId);
+    const attempts = window.__codexPlusContextRefreshAttempts ||= new Map();
+    const mismatch = observedWindow !== undefined && context.effectiveWindow !== undefined
+      && observedWindow !== context.effectiveWindow;
+    const target = mismatch ? JSON.stringify([context.signature, context.effectiveWindow]) : null;
+    if (observedWindow === context.effectiveWindow && observedWindow !== undefined) attempts.delete(threadId);
+    // 原生进程可能缓存了旧模型比例。相同目标只为实际差异额外恢复一次。
+    const needsRefresh = contexts.get(threadId) !== context.signature
+      || (mismatch && attempts.get(threadId) !== target);
+    if (!needsRefresh && !options?.sessionContext) return null;
     if (window.__codexPlusConnectionRecoveryPending?.has(threadId)
         || window.__codexPlusContextRefreshPending?.has(threadId)) {
       throw new Error("此会话正在检查连接，请稍后重新发送");
@@ -1157,10 +1383,26 @@
       const read = await originalSendRequest("thread/read", { threadId, includeTurns: false }, recoveryOptions);
       // 侧边聊天是 ephemeral 分叉：没有 rollout、不能卸载恢复，上下文已在分叉时写入（#3041）。
       if (read.thread?.ephemeral === true) {
+        if (options?.sessionContext) throw new Error("临时会话不能修改上下文窗口");
         contexts.set(threadId, context.signature);
+        if (mismatch) attempts.set(threadId, target);
         return null;
       }
+      if (options?.sessionContext || context.override !== null) {
+        // The on-disk catalog may be newer than the native process. Its unknown-model fallback
+        // has a fixed window ceiling, so even a cold resume cannot apply this override.
+        let cursor = null;
+        do {
+          const page = await originalSendRequest("model/list", { cursor, includeHidden: true }, recoveryOptions);
+          const nativeModels = codexPlusModelCollectionSnapshots.get(page.data)?.original ?? page.data;
+          if (nativeModels.some((item) => item.model === context.model)) break;
+          cursor = page.nextCursor;
+          if (!cursor) throw new Error("Codex 当前进程尚未加载此模型的上下文配置。请重启 Codex 后再应用或发送");
+        } while (cursor);
+      }
+      if (!needsRefresh) return null;
       if (!["idle", "notLoaded", "systemError"].includes(read.thread.status.type)) {
+        if (options?.sessionContext) return "deferred";
         throw new Error("请先等待当前回复结束，再应用上下文配置");
       }
       // 新建线程的 rollout 要到首轮才写入；仅路径存在不代表可以卸载恢复。
@@ -1169,21 +1411,39 @@
       // 还没有历史的新线程不能卸载恢复。Codex 26.1106 起侧边聊天用 attachToSource 分叉、不再标 ephemeral（#3062），
       // 拦下发送会让侧聊完全不可用：放行原生首轮，不记签名，等有了历史后的下一次发送再应用上下文配置。
       if (turns.data.length === 0) {
+        if (options?.sessionContext || context.override !== null) {
+          throw new Error("会话尚未保存首轮记录，请在第一条回复结束后再修改上下文");
+        }
         sendCodexPlusDiagnostic("thread_model_context_refresh_deferred", { threadId, reason: "no_history" });
         return null;
       }
       const current = await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
-      if (!["idle", "systemError"].includes(current.thread.status.type)) throw new Error("请先等待当前回复结束，再应用上下文配置");
+      if (!["idle", "systemError"].includes(current.thread.status.type)) {
+        if (options?.sessionContext) return "deferred";
+        throw new Error("请先等待当前回复结束，再应用上下文配置");
+      }
       let resumeParams = codexThreadReloadParams(threadId, current, { ...params, model: context.model });
       resumeParams.modelProvider = current.modelProvider;
       resumeParams.config = { ...resumeParams.config, ...context.config };
       resumeParams = applyCodexRemoteSessionProviderOverride("thread/resume", resumeParams);
       resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, "local");
+      contexts.delete(threadId);
       await originalSendRequest("thread/unsubscribe", { threadId }, recoveryOptions);
+      // Unsubscribe only drops this connection's subscription. A warm resume ignores config overrides.
+      const unloadDeadline = Date.now() + 70000;
+      for (;;) {
+        const loaded = await originalSendRequest("thread/loaded/list", {}, recoveryOptions);
+        if (!loaded.data.includes(threadId)) break;
+        if (Date.now() >= unloadDeadline) throw new Error("旧上下文会话尚未卸载，请关闭其他正在使用该会话的窗口后重试");
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
       const resumed = await originalSendRequest("thread/resume", resumeParams, recoveryOptions);
       if (!["idle", "systemError"].includes(resumed.thread.status.type)) throw new Error("会话已开始其他回复，请等待结束后重新发送");
       contexts.set(threadId, context.signature);
       if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+      if (mismatch) attempts.set(threadId, target);
+      else attempts.delete(threadId);
+      if (observedWindow !== undefined && observed.get(threadId) === observedWindow) observed.delete(threadId);
       sendCodexPlusDiagnostic("thread_model_context_refreshed", { threadId, model: context.model });
       return true;
     } catch (error) {
@@ -1195,6 +1455,7 @@
       throw error;
     } finally {
       pending.delete(threadId);
+      if (attempts.size > 256) attempts.delete(attempts.keys().next().value);
     }
   }
 

@@ -478,7 +478,8 @@ Codex++ 自己在发请求前也会做几件事（本地压缩、第三方推理
   `builtin:exec-adapt`（exec 工具适配）、`builtin:relay-rotation`（轮换失败后自动换下一个供应商；关掉后只用选中的那一个，
   配合 route 段自己决定顺序）、`builtin:gateway-failover`（网关模式里一个候选失败后换下一个；关掉后只试排第一的那个）。
   本地代理（中转与网关两种模式都经过）里还能关：
-  - `builtin:auto-retry`：已废弃，不再有效果。它对应的「请求避震」已移除，上游错误本来就原样交回、不再退避重发（要不要重试交给 `gateway.error`）；这个 id 仍被接受，只为已发布的拓展照常加载，新拓展不用再写。
+  - `builtin:auto-retry`：「请求避震」（「本地服务设置 → 请求避震」，默认关闭）。用户打开时它在本地对当前模型退避重发；
+    拓展关掉后上游错误原样交回，不再退避重发，要不要重试交给 `gateway.error`。用户没打开时关不关都一样。
   - `builtin:foreign-reasoning`：别家签发的加密推理内容的剥离与拒收后重发。关掉后加密项原样发出，被拒也不重发。
   - `builtin:unlisted-model-mapping`：目录外模型名映射到默认模型。关掉后模型名原样转发，映射在 request 段自己做。
 
@@ -961,6 +962,27 @@ codexPlus.extension({ inject: ["metrics"], apply(ctx) { ctx.metrics.record("open
 - 内置服务：`sessionQuery`、`locale`；官方拓展包的数据也是服务：`codexpp.usage`（用量状态栏提供，`cached(threadId?)` 取它算好的速度、缓存命中、上下文占用）、
   `codexpp.proxyStatus`（请求状态条提供，`requests()` 最近的代理请求、`fetch()` 立即问一次）。这两个服务随提供它的拓展包启停，
   要自己画界面又不想依赖它们，可以直接调白名单路由 `/thread-usage-live`、`/proxy-status`。`codexPlus.services()` 列出当前已提供的服务与提供方。
+
+#### 会话上下文窗口
+
+页面拓展可通过 `inject: { sessionContext: { required: false } }` 和
+`ctx.get("sessionContext")` 使用此内置服务。旧版宿主不提供它。
+
+- `read()` 同步读当前所选的本地模型和窗口；`refresh()` 先刷新受管模型目录，读取失败时抛错。当前通过原生模型选择器的
+  显示标签匹配模型；Codex 界面改版后可能暂时无法识别。远端会话、目录外模型或无法唯一识别的选项返回 `null`。
+  快照中的 `model` 是完整的模型 ID，不是显示标签 `label`；新会话尚无 `threadId` 时只能读。
+- `defaultWindow` 是目录配置的窗口，`override` 是本会话和模型的覆盖值（默认 `null`），`config` 是实际用于启动会话的窗口与压缩阈值，
+  `effectiveWindow` 是按模型可用比例计算的 token 数，可用于用量展示；目录未给比例时显示配置窗口。
+- `set(threadId, model, tokens)` 只允许写当前本机会话所选模型。无固定上限的受管目录接受 8,000 至 2,000,000 的整数
+  token 数，传 `null` 恢复默认。仍声明 `max_context_window` 固定上限的旧目录不支持写入，不尝试绕过原生上限。
+  不更改供应商配置或其它会话。返回 `{ status: "applied" }` 表示已恢复会话，`"unchanged"` 表示无需恢复，
+  `"deferred"` 表示正在回复或尚无历史，将在后续发送前应用。不可用或恢复失败时拒绝 Promise，并撤回本次覆盖变更。
+  临时会话不支持写入。
+- `ctx.on("sessionContext/changed", handler)` 在目录变化、保存或重置时通知拓展重读。切换模型后应重新读取所选模型。
+- 覆盖保存在当前 Codex 页面配置的 `localStorage` 中，按会话 ID 和完整模型 ID 隔离，随该页面配置保留，不同步到其他设备。
+  恢复默认时删除对应项；从最后一次保存起保留 90 天，使用会话不会自动续期。到期后回到供应商默认窗口，再次保存可续期。
+  保存或重置时清理过期和无效项，最多保留最近保存的 256 项。
+  停用拓展不会清除已有覆盖；需要恢复默认时先重置，或清除对应页面配置的本地存储。
 
 #### 后台提供的服务（跨进程）
 
@@ -1460,6 +1482,7 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 | `/diagnostics/log` | 写一条诊断日志 |
 | `/thread-usage-history` | 读会话用量历史 |
 | `/usage/history` | 读本机用量历史（要先在设置里开启用量历史，没开时返回 `{ status: "unavailable" }`） |
+| `/usage/executions` | 分页、搜索已采集的工具、Skill/MCP 元数据及时间轴，不返回输入输出正文；需要开启本机用量历史。 |
 | `/usage/archive` | 用量历史的封存接口，给按日固定 schema 的消费者用；写入只影响它自己的独立数据库（同样要求开启用量历史） |
 | `/archived-thread` | 读归档会话 |
 | `/export-markdown` | 导出 Markdown |
@@ -1481,6 +1504,10 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 **写能力没有开放**：`/settings/set`、`/delete`、`/undo`、`/share/create`、`/cdp/evaluate` 等都不在名单内。如果你确实需要某个路由，去 Codex++ 仓库提 issue 说明用途，不要在脚本里绕过白名单直接调底层桥接（见下方「限制」第 1 条）。
 
 `/usage/history` 的 `days[].breakdowns[]` 中，`usage` 与 `recordCount` 仍统计整组。当 `usage.cachedKnown` 为 `false` 且组内有缓存已知的记录时，`priceableUsage` 单列这些记录的 `inputTokens`、`cachedInputTokens` 和 `outputTokens`，供估算部分费用。明确的零缓存属于已知；字段缺失则不计价。不要将子集加到 `usage`，也不要把部分费用当作完整费用。整组缓存均已知或均未知时，不返回该字段。
+
+`/usage/executions` 接收毫秒时间范围 `[startAt,endAt)`，可传 `scopeSessionId`、`limit`（1 至 200，默认 50）、`kind`（`tool`、`skill`、`mcp`）、`search` 和 `includeActivitySummary`。结果含 `items`、`summary`、`coverage`、`revision` 和 `nextCursor`；搜索仅影响分页与 `summary.matched`。后续页传回同一查询的版本和游标，遇到 `stale` 重读第一页。普通工具名称列表覆盖最近 7 天，更早调用仍计入最近 60 个本地日期的已采集总数；Skill/MCP 列表及时间轴覆盖这个计数范围。`classificationComplete: false` 时计数仅为已采集下限，`null` 不代表零。工具原文及图片读取不属于此接口。
+
+`items[].status` 区分 `pending`、`running`、`completed`、`success`、`failed` 与 `unknown`；`completed` 只表示收到完成回执，不能当作成功。`items[].durationMs` 只在匹配到完成回执时返回，从调用时间起算，缺失为 `null`。
 
 `/provider-prices/public` 返回的是 Codex++ 配置价，不是上游实时报价或实际账单，也不会请求上游。`price` 是供应商默认价，未设置时为 `null`；`modelPrices` 按原始上游模型名保存逐模型价，缺项时为空对象。价格包含 `currency`、`input`、`cachedInput`、`output`，单位是每百万 Token。宿主现有配置不能区分价格字段中的未填写和明确免费，两者都可能为 `0`；通过管理器保存的全零价格会被视为未填写，不能据此断言免费或价格完整。
 

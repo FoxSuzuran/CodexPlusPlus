@@ -520,7 +520,12 @@ fn record_failure(response: &ActiveResponse, status: u16, body: &[u8]) {
             &reqwest::header::HeaderMap::new(),
             body,
         );
-        crate::gateway::pipeline::record_key_failure(&candidate.key, &candidate.upstream_model, &class);
+        crate::gateway::pipeline::record_key_failure(
+            &candidate.key,
+            &candidate.upstream_model,
+            &class,
+            gateway.plan.disable_on_auth_error,
+        );
         crate::gateway::speed::record_failure(&candidate.relay.id, &candidate.upstream_model);
     }
     if let Some(settings) = &response.ready.rotation {
@@ -914,6 +919,16 @@ pub(crate) async fn handle(
     let mut wire = "HTTP/1.1 101 Switching Protocols\r\n".to_string();
     for (name, value) in response.headers() {
         wire.push_str(&format!("{}: {}\r\n", name, value.to_str()?));
+    }
+    // 「按上报用量判断压缩」在 WS 上也要生效（#3333）：Codex 只在握手响应里读 X-Reasoning-Included，
+    // 整条连接的每个回合都按它判断上报用量是否已含推理。握手时还没选上游，只能按本地口径标记。
+    let identity = crate::protocol_proxy::codex_client_identity_headers(headers);
+    if crate::launcher::codex_reported_usage_policy(&opener, &identity) {
+        wire.push_str(crate::launcher::response_usage_headers(false, true));
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "protocol_proxy.reported_usage_compaction",
+            json!({ "source": "local_codex_policy", "transport": "websocket" }),
+        );
     }
     wire.push_str("\r\n");
     stream.write_all(wire.as_bytes()).await?;

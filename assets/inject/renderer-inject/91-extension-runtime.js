@@ -209,19 +209,60 @@
     compact: "thread/compact/start",
   };
   let codexPlusManagerAtom = null;
+  // issue #3480：切换会话时 React 会重建界面 fiber，现取 scope 可能瞬间失败；
+  // 记住上一次成功的 scope 作回退（app 本身没重建时它仍然有效）。
+  let codexPlusLastAppScope = null;
 
   function codexPlusFindAppScope() {
+    const scopeFromFiber = (fiber) => {
+      let hook = fiber?.memoizedState;
+      for (let index = 0; hook && index < 96; index += 1, hook = hook.next) {
+        const state = hook.memoizedState;
+        const scope = Array.isArray(state) ? state[0] : (state?.current ?? state);
+        if (scope && typeof scope === "object" && typeof scope.get === "function" && scope.node) return scope;
+      }
+      return null;
+    };
+    const seen = new Set();
+    const roots = [];
     const candidates = document.querySelectorAll("[data-app-action-sidebar-thread-id], [data-codex-composer-root], main, aside");
     for (const node of candidates) {
       const key = Object.getOwnPropertyNames(node).find((name) => name.startsWith("__reactFiber$"));
       let fiber = key ? node[key] : null;
-      for (let depth = 0; fiber && depth < 40; depth += 1, fiber = fiber.return) {
-        let hook = fiber.memoizedState;
-        for (let index = 0; hook && index < 64; index += 1, hook = hook.next) {
-          const scope = hook.memoizedState?.current;
-          if (scope && typeof scope.get === "function" && scope.node) return scope;
-        }
+      let top = null;
+      for (let depth = 0; fiber && depth < 128; depth += 1, fiber = fiber.return) {
+        top = fiber;
+        if (seen.has(fiber)) continue;
+        seen.add(fiber);
+        const scope = scopeFromFiber(fiber);
+        if (scope) return scope;
       }
+      if (top) {
+        while (top.return) top = top.return;
+        roots.push(top);
+      }
+    }
+    if (typeof window !== "undefined" && window.__codexRoot?._internalRoot?.current) {
+      roots.push(window.__codexRoot._internalRoot.current);
+    }
+    for (const node of [document.getElementById?.("root"), document.body, document.documentElement]) {
+      if (!node) continue;
+      const key = Object.getOwnPropertyNames(node).find((name) => name.startsWith("__reactContainer$") || name.startsWith("__reactFiber$"));
+      const fiber = key ? node[key] : null;
+      if (fiber) roots.push(fiber.stateNode?.current || fiber);
+    }
+    const visited = new Set();
+    const stack = roots.filter(Boolean);
+    for (let count = 0; stack.length && count < 4096; count += 1) {
+      const fiber = stack.pop();
+      if (!fiber || typeof fiber !== "object" || visited.has(fiber)) continue;
+      visited.add(fiber);
+      if (!seen.has(fiber)) {
+        const scope = scopeFromFiber(fiber);
+        if (scope) return scope;
+      }
+      if (fiber.sibling) stack.push(fiber.sibling);
+      if (fiber.child) stack.push(fiber.child);
     }
     return null;
   }
@@ -263,7 +304,26 @@
   }
 
   async function codexPlusAppServerClient(hostId = "local") {
-    const scope = codexPlusFindAppScope();
+    let scope = codexPlusFindAppScope();
+    if (!scope && codexPlusLastAppScope) {
+      // 界面重建后旧 scope 可能已失效：先用缓存的 manager atom 快速校验（不做全量 ESM 扫描），
+      // 校验失败立即清零缓存并走短退避重试现取新 scope，避免拿着坏缓存永久卡死（#3483 复审）。
+      try {
+        const manager = codexPlusManagerAtom ? codexPlusLastAppScope.get(codexPlusManagerAtom) : null;
+        if (manager && typeof manager.forHost === "function") scope = codexPlusLastAppScope;
+      } catch {
+        // 旧 scope 已失效，走重试。
+      }
+      if (!scope) codexPlusLastAppScope = null;
+    }
+    if (!scope) {
+      // issue #3480：切回旧会话时 fiber 链可能还在重建，短退避重试再报错。
+      for (let attempt = 0; attempt < 8 && !scope; attempt += 1) {
+        if (!codexPlusInjectionStillCurrent()) break; // 页面已重注入，旧实例不再空转
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        scope = codexPlusFindAppScope();
+      }
+    }
     if (!scope) throw new Error("Codex 界面还没准备好，稍后再试");
     const managerFrom = (atom) => {
       try {
@@ -324,6 +384,8 @@
       }
     }
     if (!manager) throw new Error("没有找到 Codex 的 app-server 连接（Codex 版本不兼容）");
+    // 只有真正拿到有效 manager 的 scope 才写入缓存，坏 scope 不会污染后续请求。
+    codexPlusLastAppScope = scope;
     return manager.forHost(hostId);
   }
 
@@ -465,6 +527,9 @@
     if (!codexPlusServices.has("themes") && typeof codexPlusThemesService === "function") codexPlusProvideService("themes", codexPlusThemesService(), "builtin");
     if (!codexPlusServices.has("sessions")) codexPlusProvideService("sessions", codexPlusSessionsService(), "builtin");
     if (!codexPlusServices.has("sessionQuery")) codexPlusProvideService("sessionQuery", codexPlusSessionQueryService(), "builtin");
+    if (!codexPlusServices.has("sessionContext")) {
+      codexPlusProvideService("sessionContext", codexSessionContextService(), "builtin");
+    }
     // 全局的多语言服务：写成 inject: ["locale"] 的拓展也能用（ctx.locale 是按实例自动撤销的同一套接口）。
     if (!codexPlusServices.has("locale")) {
       codexPlusProvideService("locale", Object.freeze({
@@ -632,6 +697,11 @@
       const next = codexPlusCurrentLocale();
       if (next === last) return;
       last = next;
+      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiIsEnglish()) {
+        document.querySelectorAll(`.${codexPlusPageClass}, .codex-plus-modal-overlay`).forEach((node) => {
+          codexPlusTranslateInjectedSubtree(node);
+        });
+      }
       codexPlusEmitExtensionEvent("locale/change", [{ locale: next }]);
     }).observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
   }

@@ -224,6 +224,7 @@
       .join("")}</div>`);
     window.addEventListener("pointerdown", codexPlusWeixinMenuPointerdown, true);
     const menu = trigger.nextElementSibling;
+    if (typeof codexPlusPositionMenuPopover === "function") codexPlusPositionMenuPopover(trigger, menu);
     (menu?.querySelector('[aria-checked="true"]') || menu?.querySelector(".codex-plus-menu-item"))?.focus({ preventScroll: true });
   }
 
@@ -587,7 +588,14 @@
           renderCodexPlusWeixinPage();
           return;
         }
-        if (await codexPlusWeixinRun("resetSession", { peerId: state.resetPeer })) {
+        const peerId = state.resetPeer;
+        const answer = await codexPlusAsk({
+          title: `重置「${peerId}」的联系人会话？`,
+          message: "这会清空该联系人当前关联的 Codex 会话上下文，下次发消息将开启新会话。",
+          options: [{ value: "reset", label: "重置会话" }],
+        });
+        if (answer?.value !== "reset") return;
+        if (await codexPlusWeixinRun("resetSession", { peerId })) {
           state.resetPeer = "";
           renderCodexPlusWeixinPage();
         }
@@ -597,9 +605,14 @@
         openCodexPlusRemoteControlPage();
         return;
       case "openManager": {
-        const result = await postJson("/manager/open", { page: "weixin" });
-        if (result?.status !== "ok") {
-          state.error = result?.message || "打开 Codex++ 管理工具失败";
+        try {
+          const result = await postJson("/manager/open", { page: "weixin" });
+          if (result?.status !== "ok") {
+            state.error = result?.message || "打开 Codex++ 管理工具失败";
+            renderCodexPlusWeixinPage();
+          }
+        } catch (error) {
+          state.error = error?.message || "打开 Codex++ 管理工具失败";
           renderCodexPlusWeixinPage();
         }
         return;

@@ -196,7 +196,7 @@ test("late session-page results cannot replace a newer page or start fallback pa
   assert.equal(requests.length, 2);
 });
 
-test("pending-link events refresh imports and theme requests without polling", async () => {
+test("pending-link events refresh imports, theme requests and extension installs without polling", async () => {
   const calls: string[] = [];
   let changed!: () => void;
   const effect = expression(node => node.type === "ArrowFunctionExpression"
@@ -206,12 +206,13 @@ test("pending-link events refresh imports and theme requests without polling", a
     listen: async (_event: string, listener: () => void) => { changed = listener; return () => calls.push("stop"); },
     refreshPendingProviderImport: () => calls.push("provider"),
     refreshPendingDreamSkinCommunity: () => calls.push("theme"),
+    refreshPendingExtensionInstall: () => calls.push("extension"),
   });
   await setImmediate();
   changed();
   stop();
   changed();
-  assert.deepEqual(calls, ["provider", "theme", "stop"]);
+  assert.deepEqual(calls, ["provider", "theme", "extension", "stop"]);
 });
 
 test("updater displays real progress, unknown totals and writing stages, then removes its listener", async () => {
@@ -316,7 +317,7 @@ test("startup requests no advertisements and a stalled overview does not delay l
   for (const name of [
     "checkUpdate", "refreshOverview", "refreshTools", "refreshSettings",
     "refreshRelay", "refreshEnvConflicts", "refreshProviderSyncTargets",
-    "refreshPendingProviderImport", "refreshPendingDreamSkinCommunity",
+    "refreshPendingProviderImport", "refreshPendingDreamSkinCommunity", "refreshPendingExtensionInstall",
   ]) {
     context[name] = () => {
       called.push(name);
@@ -331,7 +332,7 @@ test("startup requests no advertisements and a stalled overview does not delay l
   runInNewContext(code, context);
   await setImmediate();
   for (const name of ["refreshTools", "refreshSettings",
-    "refreshEnvConflicts", "refreshProviderSyncTargets", "refreshPendingProviderImport"]) {
+    "refreshEnvConflicts", "refreshProviderSyncTargets", "refreshPendingProviderImport", "refreshPendingExtensionInstall"]) {
     assert.ok(called.includes(name), `${name} must proceed with health checks pending`);
   }
   assert.doesNotMatch(source, /load_ads|refreshAds|SponsorBoard|RecommendationsScreen/);

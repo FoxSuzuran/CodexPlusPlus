@@ -85,6 +85,8 @@ export type BackendSettings = WhaleBalanceSettings & {
   sessionIndexRepairEnabled?: boolean;
   /** 「启动引导出现过」的记号（#2902）：非空即出现过，本地存储丢了时靠它不再重复弹。原来记的是已取消的使用模式。 */
   managerAgentFocus?: string;
+  /** 侧栏与首页中隐藏的 Agent（#3356）：仅影响界面显示，不删除配置或停用本地服务。 */
+  hiddenSidebarAgents?: string[];
   threadModelFollowSwitchEnabled?: boolean;
   /** 非官方登录时保留本地项目（#2947 / #3018）：启动前挪走 Codex 的账号隔离容器，切回官方登录时放回。 */
   keepProjectsWithoutAccount?: boolean;
@@ -142,8 +144,19 @@ export type BackendSettings = WhaleBalanceSettings & {
   codexAppReportedUsageCompaction: boolean;
   /** 纯 API Key 模式启动 Codex 前把 Work 视图写回 Codex，避开 Work browser access 报错。 */
   codexAppDisableWorkView: boolean;
+  /** 启动 Codex 时透传 CODEX_APP_SERVER_FORCE_CLI=1，跳过云会话连接（#3435）。 */
+  codexAppSkipCloudSession: boolean;
   codexAppPetRealMouseLook: boolean;
   codexAppActivityOverlayRight: boolean;
+  /** 协议代理内部自动重试（与 Rust `protocol_proxy_auto_retry` 对应）。 */
+  protocolProxyAutoRetry: boolean;
+  protocolProxyAutoRetryMaxAttempts: number;
+  protocolProxyAutoRetryIntervalSeconds: number;
+  /** 命中这些上游 HTTP 状态码时由代理退避重发；空数组表示不重试。与 Rust `protocol_proxy_auto_retry_status_codes` 对应。 */
+  protocolProxyAutoRetryStatusCodes: number[];
+  protocolProxyAutoRetryMode: "streaming" | "streaming-legacy" | "buffered";
+  /** 流式避震下首段可见输出后到提交的延迟（毫秒）；0 表示一出现可见输出立即提交。与 Rust `protocol_proxy_auto_retry_commit_delay_ms` 对应。 */
+  protocolProxyAutoRetryCommitDelayMs: number;
   /** 把不在当前供应商模型列表里的请求模型（Codex 后台任务的 gpt-* / codex-auto-review）改写为该供应商默认模型。与 Rust `protocol_proxy_map_unlisted_models` 对应。 */
   protocolProxyMapUnlistedModels: boolean;
   /** 本地协议代理单次请求体上限（MiB，32~512，默认 128）。与 Rust `helper_max_request_body_mib` 对应。 */
@@ -277,6 +290,8 @@ export type RelayProfile = {
   stripResponsesImageDetail?: boolean;
   /** 转发前移除 Responses `include` 里的 `output.encrypted_content`，默认关闭。 */
   stripResponsesOutputEncryptedContent?: boolean;
+  /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG，默认关闭。 */
+  imageCompress?: boolean;
   /** #2868：不向上游发送 tool_search，默认关闭。 */
   disableToolSearch?: boolean;
   /** #1433：纯 API 下让 Codex 注册原生生图工具，生图请求经本地代理发给本供应商，默认关闭。 */
@@ -376,7 +391,7 @@ export type UserScriptInventory = {
     source: string;
     kind?: "script" | "package";
     package?: {
-      id: string; version: string; description: string; engine: number; routes: string[]; hookEvents?: string[]; tools?: string[];
+      id: string; version: string; description: string; icon?: string | null; engine: number; routes: string[]; hookEvents?: string[]; tools?: string[];
       configSchema?: ExtensionConfigField[]; config?: Record<string, unknown>; backend?: boolean;
       gatewayRequest?: number; gatewayResponse?: number; gatewayError?: number; services?: string[];
       providers?: Array<{ id: string; name: string; models: string[] }>;
@@ -472,6 +487,12 @@ export type SettingsPayload = {
   user_scripts: UserScriptInventory;
 };
 
+export type WeixinMessageFailure = {
+  peerId: string;
+  failedAtMs: number;
+  reason: string;
+};
+
 export type WeixinConnectStatusResult = CommandResult<{
   state: string;
   message: string;
@@ -480,6 +501,8 @@ export type WeixinConnectStatusResult = CommandResult<{
   lastPeerId: string;
   lastMessageAtMs: number;
   processedMessages: number;
+  failedMessages?: number;
+  recentFailures?: WeixinMessageFailure[];
 }>;
 
 export type WeixinQrResult = CommandResult<{

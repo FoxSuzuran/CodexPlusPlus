@@ -7,10 +7,22 @@
 ## 查询与响应
 
 支持 `period`、`from`、`to`、`model`、`sessionId`、`turnId`、`search`。
+请求里的 `model`、`turnId` 最多各 4 KiB，`search` 最多 1 KiB（均按 UTF-8 字节）。这些是查询输入边界，不截断原会话记录。
 `startAt` / `endAt` 为成对的毫秒时间戳，使用 `[startAt,endAt)` 半开区间。
 `scopeSessionId` 仅统计明确的子智能体后代，普通 fork 不算子智能体。
 `includeSessionCursors` 和 `includeActivity` 必须显式开启；
 `activityPage` 每页至多 512 条，`activityRevision` 可避免重复传输未变活动。
+
+默认继续使用原内存读取器。`tokenSnapshot: true` 可显式选择试用独立的
+SQLite Token 断点快照，`tokenReader` 表示实际使用的 `sqlite` 或 `legacy`。
+省略此参数或设为 `false` 即可回退；活动查询仍使用原读取器。
+两种读取器各自保留增量工作状态，SQLite 读写失败或格式不受支持时
+回退原读取器，并返回 `tokenSnapshotError`，不会重置原数据库。
+同一文件移入归档或移回活动目录，且文件身份、名称、长度和写入时间不变时，
+SQLite 沿用原断点和观察；副本或实际替换仍按原规则读取。
+这一阶段沿用原归并器、展示保留期及内存预算。原始观察随断点持久保存，
+超出当前归并覆盖时 `complete` 为 false，尚不支持独立的历史日汇总、
+归档回读和工具持久化。
 
 响应为 `accountingVersion:2` 的结构化 `days`，包含模型、供应商和
 `main/subagent/unknown` 分类、会话别名及父子关系、完整性和累计水位。
@@ -25,11 +37,34 @@
 `reasoningKnown` 为 false 时不能把缺失计数当作精确的零。
 `accountingFingerprint` 和 `membershipFingerprint` 绑定事件与计数，
 不能单独证明扫描完整或分类正确。
+未按会话、轮次、模型或关键字筛选的查询，可传 `includeLegacySummary: true`
+读取当前实例用量存储目录中已有的 `daily-legacy-summary.json`。
+`legacyDays` 是独立的部分覆盖日摘要，不计入原生 `days`，也不提供逐笔指纹或分时明细。
 分段基线修正会改变受影响历史范围的计数和指纹；响应格式、计量单位不变，
 因此仍返回 `accountingVersion:2`。调用方应按新指纹替换旧结果，而非叠加。
 
 工具活动只保留已完成调用的成功、失败、退出状态及技能分类元数据，
 不返回命令、真实路径、正文和完整调用参数。默认不返回活动。
+
+`/usage/executions` 复用同一索引，分页和搜索已采集的调用元数据。
+`startAt` / `endAt` 为半开区间，可传 `scopeSessionId`、`limit`（1 至 200，默认 50）、
+`kind`（`skill`、`mcp`、`tool`）、`search`（名称、命名空间或技能名称）。
+返回 `items`（含调用 ID、会话 ID、时间、分类、状态和已证实的历时）、`summary`、
+`revision`、`nextCursor` 和 `coverage`。后续页传回同一查询的 `revision` 和游标；
+快照改变时返回 `stale`，应从第一页重查。`includeActivitySummary: true` 提供技能
+和 MCP 的分组时间轴；搜索不会改变分类总数。
+普通工具名称列表和搜索保留最近 7 天，更早调用保留身份并计入范围总数。
+Skill/MCP 名称与时间轴仍可读到最近 60 个本地日期的明细边界。
+调用状态为 `pending`（没有回执）、`running`、`completed`（已返回但未明确成功）、
+`success`、`failed` 或 `unknown`。`durationMs` 是从调用到匹配完成回执的时间差，
+没有完成证据时为 `null`；后台命令只在匹配到退出回执后更新原调用，不重复计数。
+内存索引未覆盖、调用身份冲突或请求超出保留期时返回 `partial`，已知数量是下限；
+`null` 表示当前无法确认数量，不能把缺失计数解释为零。旧读器不持久化日汇总，
+因此 `dailySummaries` 为空；更长范围的持续保留由持久索引完成。
+
+本接口不开放工具正文或图片。超长工具原文定位及归档计数需要
+持久索引；后续原文接口须有独立的权限审核，仅按已验证的本机会话调用、读取最近
+24 小时的片段，不接受任意文件路径，也不把正文/图片保存在用量索引。
 
 ## 资源与生命周期
 
@@ -82,6 +117,14 @@
 通知之后的完成日志仍最多晚一秒，请求必须在通知前开始。
 延迟组合、无标记记录和模型冲突仍占用竞争证据，不会因自身不符合补认条件而被忽略；
 只有完整计数和双向唯一性均成立时才补认，保存的证明在重读时重新验证。
+
+没有可配对的网关终态证据、供应商仍未知时，历史用量可参考同一会话的成功请求；
+在邻近请求中优先考虑相同请求模型、相符的已知用量，再选时间最近的路由。
+原生已有响应 ID、旧网关未记录该 ID 时，只考虑模型和已知用量一致的邻近旧请求，
+不会借用其他响应 ID 的路由，也不会覆盖已有网关终态证据。
+有同等竞争或请求身份已被拒绝时不分配。返回的 `providerInferred: true` 和
+`providerInferenceSource: "session-context-inferred"` 只表示推断，不写入精确证据，
+不改用量或模型。在后续查询中，有效的直接证据优先。
 
 `liveReceipts` 每批至多 128 条。查询按回执的会话及匹配时间窗读取已有请求缓存，
 无需等待历史事件再次进入待补证扫描。别名、拒绝身份和保留边界来自同一只读事务，

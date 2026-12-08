@@ -1066,9 +1066,84 @@ async fn chat_compaction_v2_request_routes_to_summary_endpoint_and_flags_respons
     assert_eq!(result.status_code, 200);
 }
 
-/// #2031：GLM 系上游只接受纯 base64，不认 `data:image/...;base64,` 前缀。
+fn chat_relay(base_url: &str) -> RelayProfile {
+    RelayProfile {
+        base_url: base_url.into(),
+        protocol: RelayProtocol::ChatCompletions,
+        ..RelayProfile::default()
+    }
+}
+
+fn first_image_url_for_relay(model: &str, image_url: &str, relay: &RelayProfile) -> String {
+    let converted = responses_to_chat_completions_for_relay(
+        json!({
+            "model": model,
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        { "type": "input_text", "text": "看图" },
+                        { "type": "input_image", "image_url": image_url }
+                    ]
+                }
+            ]
+        }),
+        relay,
+    )
+    .unwrap();
+    converted["messages"][0]["content"][1]["image_url"]["url"]
+        .as_str()
+        .expect("image part survives")
+        .to_string()
+}
+
+/// #2031：智谱官方 Chat 接口只接受纯 base64，不认 `data:image/...;base64,` 前缀。
+/// 按上游地址判断（bigmodel.cn / z.ai 及其子域），与模型名无关。
 #[test]
-fn glm_image_urls_are_stripped_to_bare_base64() {
+fn zhipu_official_upstream_image_urls_are_stripped_to_bare_base64() {
+    for base_url in [
+        "https://open.bigmodel.cn/api/paas/v4",
+        "https://open.bigmodel.cn/api/coding/paas/v4",
+        "https://api.z.ai/api/paas/v4",
+        "https://bigmodel.cn/api/paas/v4",
+    ] {
+        let relay = chat_relay(base_url);
+        for model in ["glm-5.3-flash", "GLM-5.3-Flash", "glm-4.6v"] {
+            assert_eq!(
+                first_image_url_for_relay(model, "data:image/png;base64,QUJD", &relay),
+                "QUJD",
+                "{base_url} {model}"
+            );
+        }
+    }
+}
+
+/// #3355：自建 vLLM 一类服务部署的 `GLM-*` 模型只认带前缀的 data URL，
+/// 剥成裸 base64 会被拒（“The URL must be either a HTTP, data or file URL”）。
+#[test]
+fn self_hosted_glm_image_urls_keep_data_url_prefix() {
+    for base_url in [
+        "http://10.0.0.8:8000/v1",
+        "https://llm.example.com/v1",
+        // 只是名字里带 bigmodel / z.ai，不是官方域名。
+        "https://notbigmodel.cn/v1",
+        "https://z.ai.example.com/v1",
+    ] {
+        let relay = chat_relay(base_url);
+        for model in ["GLM-5.3-Flash", "glm-5.3-flash", "zhipu-glm"] {
+            assert_eq!(
+                first_image_url_for_relay(model, "data:image/png;base64,QUJD", &relay),
+                "data:image/png;base64,QUJD",
+                "{base_url} {model}"
+            );
+        }
+    }
+}
+
+/// 不带供应商上下文的转换（如 Anthropic 桥接的第一跳）一律保留 data URL。
+#[test]
+fn glm_image_urls_without_relay_keep_data_url_prefix() {
     let converted = responses_to_chat_completions(json!({
         "model": "glm-5.3-flash",
         "input": [
@@ -1076,7 +1151,6 @@ fn glm_image_urls_are_stripped_to_bare_base64() {
                 "type": "message",
                 "role": "user",
                 "content": [
-                    { "type": "input_text", "text": "看图" },
                     { "type": "input_image", "image_url": "data:image/png;base64,QUJD" }
                 ]
             }
@@ -1084,10 +1158,10 @@ fn glm_image_urls_are_stripped_to_bare_base64() {
     }))
     .unwrap();
 
-    let url = converted["messages"][0]["content"][1]["image_url"]["url"]
+    let url = converted["messages"][0]["content"][0]["image_url"]["url"]
         .as_str()
         .expect("image part survives");
-    assert_eq!(url, "QUJD");
+    assert_eq!(url, "data:image/png;base64,QUJD");
 }
 
 /// #2991：带命名空间的 GLM（NVIDIA `z-ai/glm-5.3-flash`、OpenRouter 等聚合平台）
@@ -1137,27 +1211,14 @@ fn non_glm_image_urls_keep_data_url_prefix() {
     assert_eq!(url, "data:image/png;base64,QUJD");
 }
 
-/// 远端 https 图片既没有前缀可剥，也不该被改动。
+/// 远端 https 图片既没有前缀可剥，也不该被改动（智谱官方上游也一样）。
 #[test]
 fn remote_image_urls_are_untouched_for_glm() {
-    let converted = responses_to_chat_completions(json!({
-        "model": "glm-5.3-flash",
-        "input": [
-            {
-                "type": "message",
-                "role": "user",
-                "content": [
-                    { "type": "input_image", "image_url": "https://example.com/a.png" }
-                ]
-            }
-        ]
-    }))
-    .unwrap();
-
-    let url = converted["messages"][0]["content"][0]["image_url"]["url"]
-        .as_str()
-        .expect("image part survives");
-    assert_eq!(url, "https://example.com/a.png");
+    let relay = chat_relay("https://open.bigmodel.cn/api/paas/v4");
+    assert_eq!(
+        first_image_url_for_relay("glm-5.3-flash", "https://example.com/a.png", &relay),
+        "https://example.com/a.png"
+    );
 }
 
 fn remote_compaction_settings(base_url: &str, protocol: RelayProtocol) -> BackendSettings {
@@ -1339,6 +1400,94 @@ async fn responses_compaction_v2_falls_back_when_subscription_sharing_rejects_tr
             .unwrap()
             .contains("SHARING_SUMMARY")
     );
+}
+
+/// #3371：Kimi Code 官方 Responses 明确点名不支持 compaction_trigger。
+/// 既有降级匹配应认出这段正文，剥掉 trigger 后改发摘要压缩。
+const KIMI_COMPACTION_TRIGGER_REJECTION: &str = r#"{"error":{"code":"invalid_request_error","message":"invalid_request_error: invalid_request_error: input.8: item type \"compaction_trigger\" is not supported","type":"invalid_request_error"}}"#;
+
+async fn fallback_after_kimi_trigger_rejection(request_path: &str) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for index in 0..2 {
+            let (mut stream, _) = if index == 0 {
+                listener.accept().await.unwrap()
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .expect("fallback request should arrive")
+                    .unwrap()
+            };
+            requests.push(
+                String::from_utf8_lossy(&read_async_http_request(&mut stream).await).to_string(),
+            );
+            if index == 0 {
+                write_remote_compaction_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    KIMI_COMPACTION_TRIGGER_REJECTION,
+                )
+                .await;
+            } else {
+                write_remote_compaction_response(
+                    &mut stream,
+                    "200 OK",
+                    r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"KIMI_SUMMARY"}]}]}"#,
+                )
+                .await;
+            }
+        }
+        requests
+    });
+
+    let mut result = open_responses_proxy_request_with_settings_for_path(
+        &json!({
+            "model": "kimi-k3.1-pro",
+            "stream": true,
+            "input": [
+                { "type": "message", "role": "user", "content": "history" },
+                { "type": "compaction_trigger" }
+            ]
+        })
+        .to_string(),
+        remote_compaction_settings(&format!("http://{address}/v1"), RelayProtocol::Responses),
+        request_path,
+    )
+    .await
+    .unwrap();
+    let requests = server.await.unwrap();
+
+    assert_eq!(requests.len(), 2, "path={request_path}");
+    assert!(requests[0].contains("compaction_trigger"), "path={request_path}");
+    assert!(!requests[1].contains("compaction_trigger"), "path={request_path}");
+    assert!(
+        requests[1].contains("CONTEXT CHECKPOINT COMPACTION"),
+        "path={request_path}"
+    );
+    assert_eq!(result.status_code, 200, "path={request_path}");
+    assert!(result.compaction, "path={request_path}");
+    assert!(
+        String::from_utf8(result.read_body().await.unwrap())
+            .unwrap()
+            .contains("KIMI_SUMMARY"),
+        "path={request_path}"
+    );
+}
+
+#[tokio::test]
+async fn responses_compaction_v2_falls_back_when_kimi_rejects_trigger() {
+    fallback_after_kimi_trigger_rejection("/v1/responses").await;
+}
+
+/// #3371：部分客户端把带 compaction_trigger 的 v2 压缩打到旧版 /responses/compact。
+/// 这条路径以前当成旧版原生压缩直接把 400 交回，既有摘要降级不会触发。
+#[tokio::test]
+async fn responses_compaction_v2_falls_back_when_kimi_rejects_trigger_on_compact_path() {
+    fallback_after_kimi_trigger_rejection("/v1/responses/compact").await;
 }
 
 #[tokio::test]
@@ -5363,6 +5512,7 @@ async fn official_local_compaction_repairs_cached_tools_across_two_proxy_hops_fo
             requests
         });
         let mut settings = single_relay_proxy_settings(&format!("http://{inner_address}/v1"));
+        settings.protocol_proxy_auto_retry = false;
         settings.relay_profiles[0].local_compaction_prompt_at_end = local;
         settings.relay_profiles[0].web_search_history_compat = search;
         assert_eq!(settings.relay_profiles[0].local_compaction_prompt_at_end_enabled(), local);
@@ -8325,15 +8475,13 @@ async fn native_compaction_preserves_protocol_and_opaque_state() {
 }
 
 // ---------------------------------------------------------------------------
-// 本地代理不自己退避重发上游错误：HTTP 错误与流内过载原样交给 Codex（过载改写成
-// Codex 认得的 server_overloaded，由 Codex 自己重试）。只有 #2777 / #2917 这类
-// 「改写请求就能过」的拒收才由代理重发，见 tests/all/foreign_reasoning.rs。
+// 协议代理自动重试：上游瞬时失败在本地代理内部消化，不把失败交给 Codex。
 // ---------------------------------------------------------------------------
 
-/// 单供应商直连设置：非聚合路径下 relays 只有一个候选，不会换到别的上游。
+/// 单供应商直连设置：非聚合路径下 relays 只有一个候选，重试只会打同一个上游。
 fn single_relay_proxy_settings(base_url: &str) -> BackendSettings {
     let relay_id = format!(
-        "single-relay-{}",
+        "auto-retry-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -8343,10 +8491,10 @@ fn single_relay_proxy_settings(base_url: &str) -> BackendSettings {
         active_relay_id: relay_id.clone(),
         relay_profiles: vec![RelayProfile {
             id: relay_id,
-            name: "single relay".to_string(),
+            name: "auto retry relay".to_string(),
             protocol: RelayProtocol::Responses,
             base_url: base_url.to_string(),
-            api_key: "sk-single-relay".to_string(),
+            api_key: "sk-auto-retry".to_string(),
             relay_mode: RelayMode::PureApi,
             ..RelayProfile::default()
         }],
@@ -8357,13 +8505,6 @@ fn single_relay_proxy_settings(base_url: &str) -> BackendSettings {
 fn proxy_http_response(status: &str, body: &str) -> String {
     format!(
         "HTTP/1.1 {status}\r\ncontent-length: {}\r\ncontent-type: application/json\r\n\r\n{body}",
-        body.len()
-    )
-}
-
-fn proxy_sse_response(body: &str) -> String {
-    format!(
-        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/event-stream\r\n\r\n{body}",
         body.len()
     )
 }
@@ -8382,82 +8523,793 @@ async fn serve_scripted_responses(
 }
 
 #[tokio::test]
-async fn proxy_returns_http_errors_without_retrying() {
-    for (status, code) in [
-        ("429 Too Many Requests", 429),
-        ("503 Service Unavailable", 503),
-        ("400 Bad Request", 400),
-    ] {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        // 即便 body 文案写得像容量错误，也原样交回。
-        let responses = vec![proxy_http_response(
-            status,
-            r#"{"error":{"message":"Selected model is at capacity. Please try a different model."}}"#,
-        )];
-        let server = tokio::spawn(serve_scripted_responses(listener, responses));
+async fn proxy_auto_retry_does_not_retry_http_status_errors() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // 即便 body 文案写得像容量错误，默认（未勾选任何状态码）HTTP 非 2xx 也不重试：
+    // 只重试 200 流内 response.failed 的 server_overloaded。
+    let responses = vec![proxy_http_response(
+        "429 Too Many Requests",
+        r#"{"error":{"message":"Selected model is at capacity. Please try a different model."}}"#,
+    )];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
-        let mut result = open_responses_proxy_request_with_settings(
-            r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
-            single_relay_proxy_settings(&format!("http://{address}/v1")),
-        )
-        .await
-        .unwrap();
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 3;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
-        assert_eq!(result.status_code, code);
-        let trace = result.request_trace.clone().expect("请求日志 trace");
-        assert_eq!(trace.attempts, 1, "{status}");
-        assert_eq!(trace.auto_retries, 0, "{status}");
-        assert!(result.read_body().await.unwrap().windows(8).any(|w| w == b"capacity"));
-        assert_eq!(server.await.unwrap().len(), 1, "{status} 不重发");
-    }
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 429, "非容量流错误应原样返回");
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 1);
+    assert_eq!(trace.auto_retries, 0);
+    assert!(result.read_body().await.unwrap().windows(8).any(|w| w == b"capacity"));
+    assert_eq!(server.await.unwrap().len(), 1, "429 不应触发自动重试");
 }
 
 #[tokio::test]
-async fn proxy_forwards_in_stream_overload_once_for_codex_to_retry() {
-    for (failure, expected) in [
-        (
-            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_capacity\",\"status\":\"failed\",\"error\":{\"code\":\"server_overloaded\",\"message\":\"Selected model is at capacity. Please try a different model.\"}}}\n\n",
-            "server_overloaded",
-        ),
-        // 官方有时用 error 事件 + server_is_overloaded：这里原样交回，改写成 Codex 认得的
-        // server_overloaded 由转发时的 ResponsesSseTransformer 做（见 src 里的单元测试）。
-        (
-            "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}\n\n",
-            "server_is_overloaded",
-        ),
-    ] {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let stream = format!(
-            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_capacity\",\"status\":\"in_progress\"}}}}\n\n{failure}"
-        );
-        let server = tokio::spawn(serve_scripted_responses(
-            listener,
-            vec![proxy_sse_response(&stream)],
-        ));
+async fn proxy_auto_retry_does_not_retry_http_5xx_errors() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![proxy_http_response(
+        "503 Service Unavailable",
+        r#"{"error":{"message":"upstream unavailable"}}"#,
+    )];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
-        let mut result = open_responses_proxy_request_with_settings(
-            r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
-            single_relay_proxy_settings(&format!("http://{address}/v1")),
-        )
-        .await
-        .unwrap();
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 3;
 
-        assert_eq!(result.status_code, 200);
-        let trace = result.request_trace.clone().expect("请求日志 trace");
-        assert_eq!(trace.attempts, 1);
-        assert_eq!(trace.auto_retries, 0);
-        let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
-        assert!(body.contains(expected), "{body}");
-        assert_eq!(server.await.unwrap().len(), 1, "流内过载不由代理重发");
-    }
+    let result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 503);
+    assert_eq!(server.await.unwrap().len(), 1, "5xx 不应触发自动重试");
 }
 
 #[tokio::test]
-async fn watched_stream_failure_that_is_not_a_rejection_keeps_prefix_and_first_token_timing() {
-    // 请求里带推理明文，代理为 #2917 预读流开头；读到的失败不是那类拒收时不重发，
-    // 预读前缀原样交回，首字时间也保留（不能记成开始转发的时刻）。
+async fn proxy_auto_retry_can_be_disabled() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![proxy_http_response(
+        "429 Too Many Requests",
+        r#"{"error":{"message":"rate limited"}}"#,
+    )];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = false;
+    settings.protocol_proxy_auto_retry_max_attempts = 5;
+
+    let result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 429);
+    assert_eq!(server.await.unwrap().len(), 1, "关闭后不得自动重试");
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_does_not_retry_client_errors() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![proxy_http_response(
+        "400 Bad Request",
+        r#"{"error":{"message":"invalid request"}}"#,
+    )];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 3;
+
+    let result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 400);
+    assert_eq!(server.await.unwrap().len(), 1, "400 不应触发自动重试");
+}
+
+// ---------------------------------------------------------------------------
+// 用户勾选的 HTTP 状态码（issue #2653）：默认空列表不重试，勾选后由代理退避重发。
+// ---------------------------------------------------------------------------
+
+fn proxy_http_response_with_retry_after(status: &str, retry_after: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nretry-after: {retry_after}\r\ncontent-length: {}\r\ncontent-type: application/json\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_retries_opted_in_status_and_honors_retry_after() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![
+        proxy_http_response_with_retry_after(
+            "429 Too Many Requests",
+            "1",
+            r#"{"error":{"message":"rate limited","code":"rate_limit_exceeded"}}"#,
+        ),
+        proxy_sse_response(&success_stream()),
+    ];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 3;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    settings.protocol_proxy_auto_retry_status_codes = vec![429];
+
+    let started = Instant::now();
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 200);
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 2);
+    assert_eq!(trace.auto_retries, 1);
+    assert_eq!(trace.retry_reasons, vec!["upstream_http_status:429".to_string()]);
+    assert_eq!(trace.attempt_details.len(), 1);
+    let detail = &trace.attempt_details[0];
+    assert_eq!(detail.attempt, 1);
+    assert_eq!(detail.code.as_deref(), Some("rate_limit_exceeded"));
+    assert_eq!(detail.message.as_deref(), Some("rate limited"));
+    // Retry-After: 1 优先于 0 秒的设置间隔（地板 250ms）。
+    assert_eq!(detail.delay_ms, Some(1000));
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("resp_ok"));
+    assert!(!body.contains("rate limited"), "重试成功后不能把 429 交给 Codex");
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_is_off_by_default_even_with_status_codes_listed() {
+    // #3336：恢复后默认关闭。状态码列表里有 503 也只打上游一次，错误原样交回。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![proxy_http_response(
+        "503 Service Unavailable",
+        r#"{"error":{"message":"upstream unavailable"}}"#,
+    )];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    assert!(!settings.protocol_proxy_auto_retry, "默认关闭");
+    settings.protocol_proxy_auto_retry_status_codes = vec![503];
+
+    let result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 503);
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 1);
+    assert_eq!(trace.auto_retries, 0);
+    assert_eq!(server.await.unwrap().len(), 1, "默认关闭时不重试");
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_never_retries_quota_exhaustion() {
+    // 勾了 429，但上游说的是额度耗尽：重试也不会好，只打一次，错误体与响应头原样交回。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}"#;
+    let responses = vec![proxy_http_response_with_retry_after(
+        "429 Too Many Requests",
+        "1",
+        body,
+    )];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 3;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    settings.protocol_proxy_auto_retry_status_codes = vec![429];
+
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 429);
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.auto_retries, 0);
+    let retry_after = result
+        .response
+        .as_ref()
+        .and_then(|response| response.headers().get("retry-after"))
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    assert_eq!(retry_after.as_deref(), Some("1"), "预读错误体后响应头照旧");
+    let returned = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert_eq!(returned, body, "预读过的错误体原样交回");
+    assert_eq!(server.await.unwrap().len(), 1, "额度耗尽不重试");
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_does_not_retry_before_a_longer_retry_after() {
+    // 上游要求 2 分钟后再试，超过单次等待上限：提前重发只会再挨一次，直接交回。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![proxy_http_response_with_retry_after(
+        "503 Service Unavailable",
+        "120",
+        r#"{"error":{"message":"maintenance"}}"#,
+    )];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 3;
+    settings.protocol_proxy_auto_retry_status_codes = vec![503];
+
+    let started = Instant::now();
+    let result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 503);
+    assert!(started.elapsed() < Duration::from_secs(5), "不应等待");
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_skips_status_codes_not_opted_in() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![proxy_http_response(
+        "503 Service Unavailable",
+        r#"{"error":{"message":"upstream unavailable"}}"#,
+    )];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 3;
+    settings.protocol_proxy_auto_retry_status_codes = vec![429];
+
+    let result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 503);
+    assert_eq!(server.await.unwrap().len(), 1, "未勾选的状态码不应重试");
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_returns_last_status_body_when_budget_is_exhausted() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![
+        proxy_http_response("429 Too Many Requests", r#"{"error":{"message":"first"}}"#),
+        proxy_http_response("429 Too Many Requests", r#"{"error":{"message":"still limited"}}"#),
+    ];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 1;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    settings.protocol_proxy_auto_retry_status_codes = vec![429, 503];
+
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 429);
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 2);
+    assert_eq!(trace.auto_retries, 1);
+    // 预算用尽时最后一次的错误体必须完整交给 Codex，不能因预读而丢失。
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("still limited"), "{body}");
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// 200 流内 response.failed（官方 server_overloaded/capacity）也要先由代理重试。
+// ---------------------------------------------------------------------------
+
+fn proxy_sse_response(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/event-stream\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn capacity_failed_stream() -> String {
+    concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_capacity\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.in_progress\n",
+        "data: {\"type\":\"response.in_progress\"}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_capacity\",\"status\":\"failed\",\"error\":{\"code\":\"server_overloaded\",\"message\":\"Selected model is at capacity. Please try a different model.\"}}}\n\n",
+    )
+    .to_string()
+}
+
+fn success_stream() -> String {
+    concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ok\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\"}}\n\n",
+    )
+    .to_string()
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_recovers_from_capacity_error_inside_200_stream() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![
+        proxy_sse_response(&capacity_failed_stream()),
+        proxy_sse_response(&success_stream()),
+    ];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 3;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+
+    let started = Instant::now();
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 200);
+    assert!(result.is_stream);
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 2);
+    assert_eq!(trace.auto_retries, 1);
+    assert_eq!(
+        trace.retry_reasons,
+        vec!["upstream_stream_failed:server_overloaded".to_string()]
+    );
+    // 重试明细：第 1 次尝试因 server_overloaded 失败，记录根因与退避。
+    assert_eq!(trace.attempt_details.len(), 1);
+    let detail = &trace.attempt_details[0];
+    assert_eq!(detail.attempt, 1);
+    assert_eq!(detail.code.as_deref(), Some("server_overloaded"));
+    assert!(detail.delay_ms.is_some_and(|delay| delay >= 250));
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("resp_ok"));
+    assert!(
+        !body.contains("server_overloaded"),
+        "容量失败不能在已经重试成功的情况下泄露给 Codex"
+    );
+    assert_eq!(server.await.unwrap().len(), 2, "应在 200 流内失败后重发一次");
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "流内重试也要有最小退避"
+    );
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_does_not_retry_after_commit_with_zero_delay() {
+    // 首字提交延迟显式设为 0：正文一出现就提交，回到旧行为，之后的过载只能
+    // 交给 Codex 原生重试，代理不得再重放流。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let failed_after_output = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_partial\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_overloaded\",\"message\":\"Selected model is at capacity.\"}}}\n\n",
+    );
+    let responses = vec![proxy_sse_response(failed_after_output)];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 3;
+    settings.protocol_proxy_auto_retry_commit_delay_ms = 0;
+
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("partial"));
+    assert!(body.contains("server_overloaded"));
+    assert_eq!(server.await.unwrap().len(), 1, "已经写出输出后不能再重放流");
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_recovers_from_overload_during_tool_arguments() {
+    // 工具调用参数阶段不可见，整项缓冲到 output_item.done 才提交；中途过载
+    // 可以整体丢弃重发，Codex 不会看到被丢弃的 partial 参数。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let overloaded_tool_arguments = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_tool\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"name\":\"shell\",\"arguments\":\"\"}}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"command\\\":\"}\n\n",
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}\n\n",
+    );
+    let responses = vec![
+        proxy_sse_response(overloaded_tool_arguments),
+        proxy_sse_response(&success_stream()),
+    ];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    // 显式 0 宽限：证明工具调用参数阶段不依赖首字提交延迟也会被整项缓冲。
+    settings.protocol_proxy_auto_retry_commit_delay_ms = 0;
+
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 2);
+    assert_eq!(trace.auto_retries, 1);
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("resp_ok"));
+    assert!(
+        !body.contains("server_is_overloaded"),
+        "工具参数阶段的过载不应泄露给 Codex"
+    );
+    assert_eq!(server.await.unwrap().len(), 2, "工具参数中途过载应整轮重发");
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_recovers_from_overload_within_first_output_grace() {
+    // 首段正文已经输出，但仍处在「首字提交延迟」窗口内：代理还能丢弃重试。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let overloaded_after_first_text = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_grace\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\"}}\n\n",
+        "event: response.content_part.added\n",
+        "data: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_overloaded\",\"message\":\"Selected model is at capacity.\"}}}\n\n",
+    );
+    let responses = vec![
+        proxy_sse_response(overloaded_after_first_text),
+        proxy_sse_response(&success_stream()),
+    ];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    // 宽限设得足够长，证明重试发生在宽限内、且不依赖窗口到期。
+    settings.protocol_proxy_auto_retry_commit_delay_ms = 5_000;
+
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 2);
+    assert_eq!(trace.auto_retries, 1);
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("resp_ok"));
+    assert!(
+        !body.contains("partial"),
+        "被丢弃的首段正文不应泄露给 Codex"
+    );
+    assert!(!body.contains("server_overloaded"));
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_does_not_retry_after_commit_delay_elapsed() {
+    // 首段正文出现后，上游沉默超过提交延迟：代理在宽限到期时提交，
+    // 之后的过载只能交给 Codex 原生重试。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let first_part = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_late\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\"}}\n\n",
+        "event: response.content_part.added\n",
+        "data: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+    );
+    let second_part = concat!(
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_overloaded\",\"message\":\"Selected model is at capacity.\"}}}\n\n",
+    );
+    let total_len = first_part.len() + second_part.len();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_http_request(&mut stream).await;
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {total_len}\r\ncontent-type: text/event-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream.write_all(first_part.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        // 比提交延迟（100ms）更晚才发过载事件。
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        stream.write_all(second_part.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        vec![request]
+    });
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    settings.protocol_proxy_auto_retry_commit_delay_ms = 100;
+
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 1, "提交之后不应再重试");
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("partial"));
+    assert!(body.contains("server_overloaded"), "{body}");
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_short_reply_commits_on_completion_without_full_grace_wait() {
+    // 短回复在 response.completed 到达时立即提交，不白等满首字提交延迟。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![proxy_sse_response(&success_stream())];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    // 宽限放大到 20 秒：如果实现傻等窗口，下面的断言会因超时而失败。
+    settings.protocol_proxy_auto_retry_commit_delay_ms = 20_000;
+
+    let started = Instant::now();
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("resp_ok"));
+    assert_eq!(server.await.unwrap().len(), 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "response.completed 应立即提交，不应等满 20 秒宽限"
+    );
+}
+
+#[tokio::test]
+async fn legacy_streaming_mode_keeps_old_immediate_commit() {
+    // 旧「流式避震」行为保留为独立模式：工具调用参数一开始输出就提交，
+    // 之后的过载交给 Codex，代理不再重试。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let overloaded_tool_arguments = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_legacy\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"name\":\"shell\",\"arguments\":\"\"}}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"command\\\":\"}\n\n",
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}\n\n",
+    );
+    let responses = vec![proxy_sse_response(overloaded_tool_arguments)];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    settings.protocol_proxy_auto_retry_mode = "streaming-legacy".to_string();
+
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 1, "旧模式不应再重放已经开始输出的流");
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("server_is_overloaded"), "{body}");
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn failed_after_visible_output_keeps_first_token_timing() {
+    // 首段正文已缓冲但未提交时遇到不可重试的终态失败：不重试、把前缀交回
+    // Codex，同时保留真实的首字时间（不能记成提交时刻）。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let visible_then_permanent_failure = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_bad_after_text\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+        "event: response.failed\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_request_error\",\"message\":\"bad input\"}}}\n\n",
+    );
+    let responses = vec![proxy_sse_response(visible_then_permanent_failure)];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 3;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 1);
+    assert!(
+        trace.first_output_at_ms.is_some(),
+        "可见输出之后失败也要保留首字时间"
+    );
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("partial"));
+    assert!(body.contains("invalid_request_error"), "{body}");
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn retry_budget_exhausted_commits_without_waiting_grace() {
+    // 第一次尝试失败并重试后预算用尽：第二次尝试不再为首字白等宽限窗口。
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let first_part = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_budget\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+    );
+    // content-length 故意大于实际发送的字节，且连接保持 12 秒不结束：
+    // 宽限若生效，预读必须等满窗口；预算耗尽退回旧时机则会立即提交。
+    let declared_len = first_part.len() + 128;
+    let first_attempt_failure = capacity_failed_stream();
+    let server = tokio::spawn(async move {
+        // 第一次尝试：首字前过载，触发一次代理重试。
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        stream
+            .write_all(proxy_sse_response(&first_attempt_failure).as_bytes())
+            .await
+            .unwrap();
+        // 这个假上游每条连接只答一次：答完就关，否则上游 client 复用连接（#2761）
+        // 会把重试发到这条不再读请求的连接上。
+        drop(stream);
+        // 第二次尝试：写出首段正文后挂住连接。
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {declared_len}\r\ncontent-type: text/event-stream\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream.write_all(first_part.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(12)).await;
+    });
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 1;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    // 宽限远大于测试阈值：预算耗尽后如果不退回旧提交时机，这里会等满窗口。
+    settings.protocol_proxy_auto_retry_commit_delay_ms = 20_000;
+
+    let started = Instant::now();
+    let result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 2);
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "重试预算耗尽后不应再等首字宽限窗口"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_does_not_retry_non_capacity_stream_failures() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
     let permanent_failure = concat!(
@@ -8466,34 +9318,205 @@ async fn watched_stream_failure_that_is_not_a_rejection_keeps_prefix_and_first_t
         "event: response.failed\n",
         "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_request_error\",\"message\":\"bad input\"}}}\n\n",
     );
-    let server = tokio::spawn(serve_scripted_responses(
-        listener,
-        vec![proxy_sse_response(permanent_failure)],
-    ));
-    let request = json!({
-        "model": "gpt-6.1-sol", "stream": true,
-        "input": [
-            {"type": "message", "role": "user", "content": "hi"},
-            {"type": "reasoning", "summary": [],
-             "content": [{"type": "reasoning_text", "text": "思考"}]}
-        ]
-    });
+    let responses = vec![proxy_sse_response(permanent_failure)];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 3;
 
     let mut result = open_responses_proxy_request_with_settings(
-        &request.to_string(),
-        single_relay_proxy_settings(&format!("http://{address}/v1")),
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
     )
     .await
     .unwrap();
 
-    assert!(!result.stream_prefix.is_empty(), "预读过的前缀要交回");
-    let trace = result.request_trace.clone().expect("请求日志 trace");
-    assert_eq!(trace.attempts, 1);
-    assert!(trace.first_output_at_ms.is_some());
     let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
-    assert!(body.contains("resp_bad"), "{body}");
-    assert!(body.contains("invalid_request_error"), "{body}");
-    assert_eq!(server.await.unwrap().len(), 1);
+    assert!(body.contains("invalid_request_error"));
+    assert_eq!(server.await.unwrap().len(), 1, "非容量类流内失败不得重试");
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_can_be_disabled_for_stream_failures() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![proxy_sse_response(&capacity_failed_stream())];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = false;
+    settings.protocol_proxy_auto_retry_max_attempts = 5;
+
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("server_overloaded"));
+    assert_eq!(server.await.unwrap().len(), 1, "关闭后不得重试流内失败");
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_recovers_from_server_is_overloaded_error_event() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let overloaded = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_overloaded\",\"status\":\"in_progress\"}}\n\n",
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}\n\n",
+    );
+    let responses = vec![
+        proxy_sse_response(overloaded),
+        proxy_sse_response(&success_stream()),
+    ];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+
+    let started = Instant::now();
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 200);
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 2);
+    assert_eq!(trace.auto_retries, 1);
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("resp_ok"));
+    assert!(!body.contains("server_is_overloaded"), "重试成功后不应泄露失败事件");
+    assert_eq!(server.await.unwrap().len(), 2);
+    assert!(started.elapsed() >= Duration::from_millis(200));
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_stream_stops_after_configured_attempts() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![
+        proxy_sse_response(&capacity_failed_stream()),
+        proxy_sse_response(&capacity_failed_stream()),
+    ];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 1;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 200);
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 2);
+    assert_eq!(trace.auto_retries, 1);
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("server_overloaded"), "预算用尽后应把失败流交给 Codex");
+    assert_eq!(server.await.unwrap().len(), 2, "max attempts=1 表示只额外重试一次");
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_recovers_from_overload_during_reasoning() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let overloaded_during_reasoning = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_reasoning\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}\n\n",
+        "event: response.reasoning_summary_text.delta\n",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking...\"}\n\n",
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}\n\n",
+    );
+    let responses = vec![
+        proxy_sse_response(overloaded_during_reasoning),
+        proxy_sse_response(&success_stream()),
+    ];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+
+    let started = Instant::now();
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 2);
+    assert_eq!(trace.auto_retries, 1);
+    assert_eq!(
+        trace.retry_reasons,
+        vec!["upstream_stream_failed:server_is_overloaded".to_string()]
+    );
+    assert_eq!(trace.attempt_details.len(), 1);
+    assert_eq!(trace.attempt_details[0].attempt, 1);
+    assert_eq!(
+        trace.attempt_details[0].code.as_deref(),
+        Some("server_is_overloaded")
+    );
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("resp_ok"));
+    assert!(!body.contains("server_is_overloaded"), "推理阶段失败不应泄露给 Codex");
+    assert_eq!(server.await.unwrap().len(), 2);
+    assert!(started.elapsed() >= Duration::from_millis(200));
+}
+
+#[tokio::test]
+async fn buffered_mode_retries_overload_and_returns_complete_stream() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let responses = vec![
+        proxy_sse_response(&capacity_failed_stream()),
+        proxy_sse_response(&success_stream()),
+    ];
+    let server = tokio::spawn(serve_scripted_responses(listener, responses));
+
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry_mode = "buffered".to_string();
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.status_code, 200);
+    assert!(result.is_stream);
+    assert!(result.buffered_body.is_some(), "buffered 模式应整段收齐后再返回");
+    let trace = result.request_trace.clone().expect("请求日志 trace");
+    assert_eq!(trace.attempts, 2);
+    assert_eq!(trace.auto_retries, 1);
+    let body = String::from_utf8(result.read_body().await.unwrap()).unwrap();
+    assert!(body.contains("resp_ok"));
+    assert!(!body.contains("server_overloaded"));
+    assert_eq!(server.await.unwrap().len(), 2);
 }
 
 /// 阶段标记是进程级开关（设置「第三方模型回答完自动折叠过程」），代理请求开始时会按设置
@@ -8673,4 +9696,265 @@ data: [DONE]
     assert!(sse.contains("\"code\":\"invalid_prompt\""));
     assert!(sse.contains("I can't help with that."));
     assert!(!sse.contains("event: response.completed"));
+}
+
+/// 真实 HTTP 端到端测试（#3408）：Claude Desktop Anthropic Messages 请求（带 MCP 缺 description、
+/// required: null、array 缺 items、tool_use.input: null、thinking + output_config.effort=max、图片）
+/// 经 `anthropic_to_responses` + `gateway::pipeline::open` 走真实 TCP Socket 发给本地 mock Copilot 服务器，
+/// 抓取线上实际 HTTP 请求头与 JSON 请求体验证清洗结果，并验证 200 响应完整返回。
+#[tokio::test]
+async fn copilot_claude_desktop_anthropic_request_e2e_over_real_http() {
+    use codex_plus_core::gateway::anthropic_inbound::anthropic_to_responses;
+    use codex_plus_core::gateway::pipeline::{self, GatewayRequest, GatewayUpstream};
+    use codex_plus_core::gateway::route;
+    use codex_plus_core::gateway::store::{AgentBinding, GatewayProvider, GatewaySettings};
+    use codex_plus_core::tools::ToolId;
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = std::sync::Arc::new(tokio::sync::Mutex::new(None::<(String, Value)>));
+    let captured_server = captured.clone();
+
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let (end, length) = loop {
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                return;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buffer[..pos]).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                break (pos + 4, length);
+            }
+        };
+        while buffer.len() < end + length {
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                return;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+        let body: Value = serde_json::from_slice(&buffer[end..end + length]).unwrap();
+        *captured_server.lock().await = Some((head, body));
+
+        let resp_body = json!({
+            "id": "chatcmpl_copilot_e2e",
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": "claude-sonnet-4.5",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Copilot E2E OK" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16 }
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+
+    // 1) 模拟真实 Claude Desktop 发给 /gw/claude-desktop-local/v1/messages 的 Anthropic 请求
+    let anthropic_req = json!({
+        "model": "claude-sonnet-4.5",
+        "max_tokens": 4096,
+        "stream": false,
+        "thinking": { "type": "adaptive" },
+        "output_config": { "effort": "max" },
+        "tools": [
+            { "type": "web_search_20250305", "name": "web_search" },
+            {
+                "name": "mcp_list_files",
+                "description": null,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "paths": { "type": "array", "description": null }
+                    },
+                    "required": null
+                }
+            }
+        ],
+        "tool_choice": { "type": "tool", "name": "web_search" },
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "describe image" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } }
+                ]
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": "prior thought", "signature": "sig" },
+                    { "type": "tool_use", "id": "toolu_1", "name": "mcp_list_files", "input": null }
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_1", "content": "done" }
+                ]
+            }
+        ]
+    });
+    let responses_body = anthropic_to_responses(&anthropic_req).unwrap();
+
+    // 2) 配置一个新鲜的 Copilot 账号供应商，指向本地 mock 服务器
+    let future_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 3_600_000;
+    let copilot_provider = GatewayProvider {
+        linked_codex_relay: None,
+        owner: String::new(),
+        enabled: true,
+        source: String::new(),
+        price: None,
+        model_prices: Default::default(),
+        model_windows: Default::default(),
+        context_window: None,
+        proxy: String::new(),
+        key_rpm: None,
+        key_concurrency: None,
+        upstream_new: Vec::new(),
+        upstream_gone: Vec::new(),
+        models_checked_at_ms: 0,
+        newapi_access: None,
+        subscription_policy: None,
+        upstream_meta: Default::default(),
+        upstream_reasoning: None,
+        auto_compact: Default::default(),
+        relay: RelayProfile {
+            id: "copilot-e2e-3408".into(),
+            name: "Copilot E2E".into(),
+            relay_mode: RelayMode::PureApi,
+            protocol: RelayProtocol::ChatCompletions,
+            base_url: format!("http://{addr}"),
+            api_key: String::new(),
+            model_list: "claude-sonnet-4.5".into(),
+            auth_contents: json!({
+                "codex_plus_account": "copilot",
+                "copilot_token": "tid=mock-copilot-token",
+                "expires_at_ms": future_ms,
+                "api_base": format!("http://{addr}")
+            })
+            .to_string(),
+            ..RelayProfile::default()
+        },
+        extra: Default::default(),
+        credentials: Default::default(),
+    };
+    let mut gw = GatewaySettings {
+        providers: vec![copilot_provider],
+        auto_models: false,
+        ..GatewaySettings::default()
+    };
+    gw.bindings.insert(
+        "claude".into(),
+        AgentBinding {
+            enabled: true,
+            model: "claude-sonnet-4.5".into(),
+            ..AgentBinding::default()
+        },
+    );
+    let plan = route::resolve_plan(&gw, &ToolId::Claude, "claude-sonnet-4.5", None).unwrap();
+
+    let outcome = pipeline::open(
+        &BackendSettings::default(),
+        &plan,
+        GatewayRequest {
+            responses_body,
+            anthropic: None,
+            user_agent: None,
+            session_headers: ProxySessionHeaders {
+                session_id: None,
+                thread_id: None,
+                opencode_session: None,
+                client_identity: &[],
+            },
+            live_request_id: None,
+            auto_retry: false,
+            is_stream: false,
+            upstream_path: "/responses",
+            client: None,
+            queue_timeout: Duration::from_secs(5),
+        },
+    )
+    .await
+    .unwrap();
+
+    // 3) 断言真实 HTTP 返回 200
+    let response = match outcome.upstream {
+        GatewayUpstream::Pipeline(resp) => resp,
+        GatewayUpstream::Native(_) => panic!("期望走 Pipeline 代理链路，实际走了 Native"),
+        GatewayUpstream::Cooling(_) => panic!("期望走 Pipeline 代理链路，实际返回 Cooling"),
+    };
+    assert_eq!(response.status_code, 200);
+    let body_bytes = response
+        .response
+        .expect("应拿到真实 HTTP 响应体")
+        .bytes()
+        .await
+        .unwrap();
+    let upstream_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(upstream_json["choices"][0]["message"]["content"], "Copilot E2E OK");
+
+    // 4) 断言 mock Copilot 服务端在线路上真正收到的 HTTP 头和 JSON body 完全合规
+    let (raw_head, wire_body) = captured
+        .lock()
+        .await
+        .clone()
+        .expect("mock Copilot 服务端应收到真实 HTTP 请求");
+    assert!(
+        raw_head.starts_with("POST /chat/completions "),
+        "应打到 /chat/completions：{raw_head}"
+    );
+    assert!(
+        raw_head.to_ascii_lowercase().contains("copilot-vision-request: true"),
+        "含图片请求必须带 Copilot-Vision-Request: true：{raw_head}"
+    );
+    // claude-sonnet-4.5 不在 OpenAI reasoning_effort 白名单里，应干净省略而不发未知字段
+    assert!(wire_body.get("reasoning_effort").is_none(), "{wire_body}");
+    assert!(wire_body.get("thinking").is_none(), "{wire_body}");
+    assert!(wire_body.get("enable_thinking").is_none(), "{wire_body}");
+    assert!(wire_body.get("reasoning_split").is_none(), "{wire_body}");
+    assert!(wire_body.get("tool_choice").is_none(), "悬空的 web_search tool_choice 应被移除：{wire_body}");
+    let func = &wire_body["tools"][0]["function"];
+    assert!(func.get("description").is_none(), "null description 不应下发：{func}");
+    assert!(func.get("strict").is_none(), "不应下发 strict: false：{func}");
+    assert_eq!(func["parameters"]["required"], json!([]), "null required 应正规化为空数组：{func}");
+    assert_eq!(func["parameters"]["properties"]["paths"]["items"], json!({}));
+    assert!(func["parameters"]["properties"]["paths"].get("description").is_none(), "嵌套属性 description: null 不应下发：{func}");
+    let assistant_msg = wire_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    assert!(assistant_msg.get("reasoning_content").is_none(), "{assistant_msg}");
+    assert_eq!(assistant_msg["tool_calls"][0]["function"]["arguments"], "{}");
 }

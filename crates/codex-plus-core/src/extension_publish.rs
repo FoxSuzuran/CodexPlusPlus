@@ -46,6 +46,8 @@ pub struct CheckReport {
     pub bytes: u64,
     pub has_readme: bool,
     pub has_license: bool,
+    pub has_preview: bool,
+    pub preview: String,
     /// 之前发布过的仓库（`owner/repo`）。
     pub published_repo: Option<String>,
     /// 默认仓库名。
@@ -209,11 +211,30 @@ pub fn check(manager: &UserScriptManager, config_dir: &Path, id: &str) -> anyhow
     let has = |names: &[&str]| files.iter().any(|(file, _)| names.iter().any(|name| file.eq_ignore_ascii_case(name)));
     let has_readme = has(&["README.md", "README", "README.zh.md"]);
     let has_license = has(&["LICENSE", "LICENSE.md", "LICENSE.txt"]);
+    let preview = {
+        let direct = text("preview");
+        if !direct.is_empty() {
+            direct
+        } else {
+            manifest
+                .get("screenshots")
+                .and_then(Value::as_array)
+                .and_then(|items| items.first())
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string()
+        }
+    };
+    let has_preview = !preview.is_empty();
     if !has_readme {
         warnings.push("没有 README，发布时会按清单生成一份".into());
     }
     if !has_license {
         warnings.push("没有 LICENSE，可以在发布时选择许可证".into());
+    }
+    if !has_preview {
+        warnings.push("未设置预览图（preview / screenshots），带效果图在拓展市场更容易被发现".into());
     }
     let state = load_publish_state(config_dir);
     let published_repo = state
@@ -234,6 +255,8 @@ pub fn check(manager: &UserScriptManager, config_dir: &Path, id: &str) -> anyhow
         bytes,
         has_readme,
         has_license,
+        has_preview,
+        preview,
         suggested_repo_name: published_repo
             .as_deref()
             .and_then(|repo| repo.split('/').nth(1))
@@ -537,6 +560,21 @@ impl Publisher {
             for (key, value) in &self.git_env {
                 command.env(key, value);
             }
+            #[cfg(windows)]
+            {
+                // 空 HOME 会阻止 Git for Windows 回退到用户目录。
+                let empty_home = command
+                    .get_envs()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("HOME"))
+                    .and_then(|(_, value)| value)
+                    .map_or_else(
+                        || std::env::var_os("HOME").is_some_and(|home| home.is_empty()),
+                        std::ffi::OsStr::is_empty,
+                    );
+                if empty_home {
+                    command.env_remove("HOME");
+                }
+            }
         }
         #[cfg(windows)]
         {
@@ -727,7 +765,7 @@ impl Publisher {
         steps.run("添加 topic", || self.gh(&["repo", "edit", &repo, "--add-topic", crate::extension_discovery::TOPIC]))?;
 
         let mut state = load_publish_state(&self.config_dir);
-        state.insert(id.to_string(), json!({ "repo": repo, "version": version, "publishedAt": now_secs() }));
+        state.insert(id.to_string(), json!({ "repo": repo, "name": report.name, "version": version, "publishedAt": now_secs() }));
         crate::settings::atomic_write(&self.config_dir.join(PUBLISH_STATE), serde_json::to_string_pretty(&state)?.as_bytes())?;
         Ok((repo, version))
     }
@@ -744,7 +782,7 @@ fn now_secs() -> u64 {
 impl Publisher {
     /// 当前 gh 账号名下的拓展仓库：带 `codexpp-extension` topic 的（社区栏里能看到），
     /// 加上本机发布记录里有、但已经下架的（仓库还在，可以重新上架或删除）。
-    pub fn list_published(&self) -> anyhow::Result<Value> {
+    pub fn list_published(&self, manager: &UserScriptManager) -> anyhow::Result<Value> {
         let account = self.account()?;
         let raw = self.gh(&[
             "repo", "list", &account, "--limit", "1000", "--json",
@@ -753,36 +791,46 @@ impl Publisher {
         let repos: Vec<Value> = serde_json::from_str(&raw).context("gh repo list 返回的不是 JSON")?;
         let state = load_publish_state(&self.config_dir);
         let topic = crate::extension_discovery::TOPIC;
-        let mut entries = repos
-            .iter()
-            .filter_map(|item| {
-                let repo = item.get("nameWithOwner")?.as_str()?.to_string();
-                let listed = item
-                    .get("repositoryTopics")
-                    .and_then(Value::as_array)
-                    .is_some_and(|topics| topics.iter().any(|t| t.get("name").and_then(Value::as_str) == Some(topic)));
-                let record = state.iter().find(|(_, record)| {
-                    record.get("repo").and_then(Value::as_str).is_some_and(|r| r.eq_ignore_ascii_case(&repo))
-                });
-                if !listed && record.is_none() {
-                    return None;
-                }
-                let text = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-                Some(json!({
-                    "repo": repo,
-                    "url": text("url"),
-                    "description": text("description"),
-                    "stars": item.get("stargazerCount").and_then(Value::as_u64).unwrap_or(0),
-                    "pushedAt": text("pushedAt"),
-                    "visibility": text("visibility"),
-                    "archived": item.get("isArchived").and_then(Value::as_bool).unwrap_or(false),
-                    "listed": listed,
-                    "id": record.map(|(id, _)| id.clone()),
-                    "version": record.and_then(|(_, r)| r.get("version").cloned()),
-                    "publishedAt": record.and_then(|(_, r)| r.get("publishedAt").cloned()),
-                }))
-            })
-            .collect::<Vec<_>>();
+        let mut entries = Vec::new();
+        for item in &repos {
+            let Some(repo) = item["nameWithOwner"].as_str() else {
+                continue;
+            };
+            let listed = item["repositoryTopics"]
+                .as_array()
+                .is_some_and(|topics| topics.iter().any(|t| t["name"].as_str() == Some(topic)));
+            let record = state.iter().find(|(_, record)| {
+                record["repo"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(repo))
+            });
+            if !listed && record.is_none() {
+                continue;
+            }
+            // 旧发布记录没有名称；只读本机清单，不为列表逐个请求 GitHub。
+            // 本机清单读不出来（写坏了、是 dsh 配套包等）时退回显示 ID，不让整个列表报错。
+            let mut name = record.and_then(|(_, record)| record["name"].as_str().map(str::to_owned));
+            if let Some((id, _)) = record
+                && name.is_none()
+                && manager.has_extension_package(id)
+                && let Ok((_, manifest)) = package_dir(manager, id)
+            {
+                name = manifest["name"].as_str().map(str::to_owned);
+            }
+            let text = |key: &str| item[key].as_str().unwrap_or("");
+            entries.push(json!({
+                "repo": repo,
+                "name": name,
+                "url": text("url"),
+                "description": text("description"),
+                "stars": item["stargazerCount"].as_u64().unwrap_or(0),
+                "pushedAt": text("pushedAt"),
+                "visibility": text("visibility"),
+                "archived": item["isArchived"].as_bool().unwrap_or(false),
+                "listed": listed,
+                "id": record.map(|(id, _)| id),
+                "version": record.and_then(|(_, r)| r.get("version")),
+                "publishedAt": record.and_then(|(_, r)| r.get("publishedAt")),
+            }));
+        }
         entries.sort_by(|a, b| b["pushedAt"].as_str().cmp(&a["pushedAt"].as_str()));
         Ok(json!({ "account": account, "entries": entries }))
     }
@@ -841,6 +889,35 @@ impl Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn publisher_git_uses_user_profile_only_when_home_is_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let explicit_home = temp.path().join("explicit-home");
+        for (home, name) in [(&profile, "Profile Name"), (&explicit_home, "Explicit Name")] {
+            std::fs::create_dir(home).unwrap();
+            std::fs::write(home.join(".gitconfig"), format!("[user]\n\tname = {name}\n")).unwrap();
+        }
+        let mut publisher = Publisher {
+            gh: temp.path().join("unused-gh.exe"),
+            git: locate_tool("git").expect("Git for Windows"),
+            config_dir: temp.path().to_path_buf(),
+            remote_template: String::new(),
+            git_env: vec![
+                ("USERPROFILE".into(), profile.to_str().unwrap().into()),
+                ("HOMEDRIVE".into(), String::new()),
+                ("HOMEPATH".into(), String::new()),
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                ("HOME".into(), String::new()),
+            ],
+        };
+        let args = ["config", "--global", "--get", "user.name"];
+        assert_eq!(publisher.git(&args, temp.path()).unwrap(), "Profile Name");
+        publisher.git_env.last_mut().unwrap().1 = explicit_home.to_str().unwrap().into();
+        assert_eq!(publisher.git(&args, temp.path()).unwrap(), "Explicit Name");
+    }
 
     /// #2995：Windows 上 `gh` 实际是 `gh.exe`，按 PATHEXT 扩展名候选能找到。
     #[test]

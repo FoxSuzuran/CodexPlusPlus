@@ -547,7 +547,9 @@ pub fn build_catalog_json(
     if models.is_empty() {
         anyhow::bail!("按模型聚合至少需要一个成员模型，请先填写成员供应商的模型列表");
     }
-    Ok(serde_json::to_string_pretty(&json!({ "models": models }))?)
+    let mut catalog = json!({ "models": models });
+    crate::relay_config::fill_required_catalog_fields(&mut catalog);
+    Ok(serde_json::to_string_pretty(&catalog)?)
 }
 
 /// apply 流程只拿到活动 RelayProfile；从持久化 settings 取出成员引用，
@@ -873,14 +875,19 @@ pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Val
         return Ok(json!({ "models": [] }));
     }
     let fallback = parse_window_token(&profile.context_window);
-    // 聚合不适用供应商级 Multi-Agent 选择（#2683）：成员可能跨上游，保持钉 v1。
+    // 透传供应商级 Multi-Agent 协议选择（#3486）：旧聚合路径（build_aggregate_catalog）会在
+    // 外层统一钉 v1，而共享网关单供应商条目需要保留成员的 v1/v2 选择（模型级覆盖仍优先）。
+    let provider_multi_agent = match profile.multi_agent.trim() {
+        "v1" | "v2" => Some(profile.multi_agent.trim()),
+        _ => None,
+    };
     let catalog_json = build_model_catalog_json_with_capabilities(
         &entries,
         fallback,
         None,
         Some(false),
         false,
-        None,
+        provider_multi_agent,
     );
     let mut metadata = crate::relay_config::parse_model_metadata_map(&profile.model_metadata)?;
     // 官方池成员同步的是模型 ID，不一定有同版本的本机目录。只补已知型号的

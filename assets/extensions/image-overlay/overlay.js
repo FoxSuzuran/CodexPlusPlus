@@ -12,7 +12,7 @@
       ? Math.min(1, Math.max(0.01, configuredOpacity)) : 0.35;
     const fitMode = ["fill", "fit", "stretch", "tile", "center"].includes(config.fitMode)
       ? config.fitMode : "fit";
-    const engineVersion = 45;
+    const engineVersion = 49;
     const reuse = !!(config.enabled && source && cached?.version === engineVersion && cached.ready && cached.source === source);
     if (reuse && cached.opacity === opacity && cached.fitMode === fitMode &&
       document.getElementById(codexPlusImageOverlayId)?.getAttribute("data-codex-plus-ext") === "image-overlay") return;
@@ -91,7 +91,12 @@
       const translucent = (color, strength = "var(--codex-plus-image-material)") =>
         `color-mix(in srgb, ${color} ${strength}, transparent)`;
       const nativeOnly = ':not(:where([data-codex-plus-ext], [data-codex-plus-ext] *))';
-      const footer = '.absolute.inset-x-0:has(> [data-thread-scroll-footer] > [data-thread-composer-backdrop])';
+      const footerBody = '> [data-thread-scroll-footer] > [data-thread-composer-backdrop] [data-composer-body]';
+      const footer = `${frameSelector} .absolute.inset-x-0:has(${footerBody})${nativeOnly}`;
+      const threadSpacer = '[aria-hidden="true"][class~="h-[calc(var(--thread-scroll-padding-bottom)-var(--spacing)*4)]"]';
+      const transcript = '> :first-child > [data-thread-user-message-navigation-content]';
+      const threadScroll = `${frameSelector} [data-request-input-activity-root].relative > .thread-scroll-container.h-full` +
+        `:has(> .absolute.inset-x-0.bottom-0 ${footerBody}):has(${transcript} ~ ${threadSpacer})${nativeOnly}`;
       const dot = `${frameSelector} .messaging-root.messaging-embedded:not([data-floating])`;
       const composer = `${frameSelector} [data-composer-surface-variant="default"]:not([data-composer-drag-active])${nativeOnly}`;
       const viewer = '.codex-dialog[role="dialog"]:has([data-testid="image-preview-dismiss-area"], [data-image-preview-toolbar])';
@@ -176,8 +181,19 @@
           }
           :is(${composer}:not([data-composer-utility-bar-variant="home"]), ${composer}[data-composer-utility-bar-variant="home"] [data-composer-body]),
           ${viewer} ${viewerComposer}${nativeOnly} { backdrop-filter:none!important; }
-          ${frameSelector} ${footer}::before { background-image:none!important; }
-          ${frameSelector} ${footer}::after { background-color:transparent!important; }
+          ${footer}::before { background-image:none!important; }
+          ${footer}::after { background-color:transparent!important; }
+          /* 将原生末尾占位换成滚动视口边界。底栏仍绝对定位在外层，不受视口裁剪。 */
+          ${threadScroll} {
+            --codex-plus-thread-footer-space:max(0px, calc(var(--thread-scroll-padding-bottom, 0px) - var(--spacing, 4px) * 4));
+            border-block-end:var(--codex-plus-thread-footer-space) solid transparent;
+          }
+          ${threadScroll}:not(:has(> .absolute.inset-x-0 > [data-thread-scroll-footer]:focus-within)) {
+            scroll-padding-bottom:calc(var(--thread-scroll-padding-bottom, 0px) - var(--codex-plus-thread-footer-space));
+          }
+          ${threadScroll} ${transcript} ~ ${threadSpacer} {
+            block-size:0;
+          }
           ${frameSelector} :is([data-codex-composer-root][data-composer-placement="home"], [data-composer-utility-bar-variant="home"]) [data-composer-utility-rail].bg-background-composer-action-bar${nativeOnly} {
             background-color:${homeRailFill}!important;
           }

@@ -465,7 +465,11 @@ async fn handle_images(
         if upstream.is_success() {
             log.record_usage_json(&answer);
         } else {
-            log.entry.error = Some(String::from_utf8_lossy(&answer).chars().take(500).collect());
+            let preview: String = String::from_utf8_lossy(&answer).chars().take(460).collect();
+            log.entry.error = Some(format!(
+                "上游「{}」返回 HTTP {}：{}",
+                target.relay.name, upstream.status_code, preview
+            ));
         }
         write_http_response(stream, &status, &content_type, &answer).await?;
         log_helper_response(
@@ -551,6 +555,7 @@ pub(crate) async fn open_responses_for_agent(
             user_agent,
             session_headers,
             live_request_id,
+            auto_retry: true,
             is_stream: false,
             upstream_path: if request_path.ends_with("/responses/compact") {
                 "/responses/compact"
@@ -570,6 +575,11 @@ pub(crate) async fn open_responses_for_agent(
             let mut merged = response.request_trace.take().unwrap_or_default();
             merged.model = trace.model;
             merged.attempts = trace.attempts.max(merged.attempts);
+            // 上游真正发出的时刻在网关这层记的，内层协议代理的痕迹里没有时，带过去：
+            // 否则 Codex（Responses）请求的日志详情里没有「转发前耗时」（#3318）。
+            if merged.attempt_started_at_ms.is_none() {
+                merged.attempt_started_at_ms = trace.attempt_started_at_ms;
+            }
             if merged.relay_id.is_empty() {
                 merged.relay_id = trace.relay_id;
                 merged.relay_name = trace.relay_name;
@@ -978,6 +988,8 @@ async fn handle_claude_messages(
                 client_identity: &[],
             },
             live_request_id: Some(live_request_id.as_str()),
+            // 「请求避震」对新旧两套同时生效（只在用户打开时起作用）。
+            auto_retry: true,
             is_stream: wants_stream,
             upstream_path: "/responses",
             client: Some(&*stream),
@@ -1569,15 +1581,23 @@ async fn handle_models(
         // 通用 Agent 不知道用哪种协议来问：一份同时符合 OpenAI 与 Anthropic 格式的列表。
         ToolId::Unknown(_) => json!({
             "object": "list",
-            "data": models.iter().map(|model| json!({
-                "id": model,
-                "object": "model",
-                "type": "model",
-                "display_name": route::model_display_name(gateway, model),
-                "created": 0,
-                "created_at": "2026-01-01T00:00:00Z",
-                "owned_by": "codex-plus"
-            })).collect::<Vec<_>>(),
+            "data": models.iter().map(|model| {
+                let mut row = json!({
+                    "id": model,
+                    "object": "model",
+                    "type": "model",
+                    "display_name": route::model_display_name(gateway, model),
+                    "created": 0,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "owned_by": "codex-plus"
+                });
+                // 上游同步来的输入 / 输出模态：DSH 的模型发现只认这个字段，缺了就当纯文本
+                //（识图模型也会发不了图）。没同步过就整段不写，输出与改动前一致。
+                if let Some(architecture) = model_architecture(gateway, agent, model) {
+                    row["architecture"] = architecture;
+                }
+                row
+            }).collect::<Vec<_>>(),
             "has_more": false,
             "first_id": models.first(),
             "last_id": models.last()
@@ -1595,6 +1615,30 @@ async fn handle_models(
     write_http_response(stream, "200 OK", JSON, &serde_json::to_vec(&body)?).await?;
     stream.shutdown().await?;
     Ok(())
+}
+
+/// 模型声明过的输入 / 输出模态（从上游 `/models` 同步来的），给模型列表的 `architecture` 用。
+fn model_architecture(gateway: &GatewaySettings, agent: &ToolId, model: &str) -> Option<Value> {
+    let binding = gateway.binding(agent)?;
+    for (relay, upstream) in route::model_entry_members(gateway, binding, model) {
+        let Some(provider) = gateway
+            .providers
+            .iter()
+            .find(|provider| provider.relay.id == relay.id)
+        else {
+            continue;
+        };
+        let key = crate::model_suffix::parse_model_suffix(upstream.trim())
+            .0
+            .to_ascii_lowercase();
+        if let Some(modalities) = provider.upstream_meta.modalities.get(&key) {
+            return Some(json!({
+                "input_modalities": modalities.input,
+                "output_modalities": modalities.output,
+            }));
+        }
+    }
+    None
 }
 
 /// 暴露给 Agent 的模型：默认模型在前，然后是池里所有能用的模型和路由组，以及绑定里声明的模型。
@@ -1633,6 +1677,57 @@ mod tests {
         let mut response = String::new();
         client.read_to_string(&mut response).await.unwrap();
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn models_list_reports_upstream_modalities_when_synced() {
+        use crate::gateway::store::{GatewayProvider, SyncedModalities};
+        use crate::settings::RelayProfile;
+
+        let mut gateway = GatewaySettings::default();
+        let mut provider = GatewayProvider::new(
+            RelayProfile {
+                id: "ofox".to_string(),
+                model_list: "gpt-5.5\nglm-5.2".to_string(),
+                ..RelayProfile::default()
+            },
+            "manual",
+        );
+        provider.upstream_meta.modalities.insert(
+            "gpt-5.5".to_string(),
+            SyncedModalities {
+                input: vec!["text".to_string(), "image".to_string()],
+                output: vec!["text".to_string()],
+            },
+        );
+        gateway.providers.push(provider);
+        gateway.bindings.insert(
+            "dsh".to_string(),
+            AgentBinding {
+                enabled: true,
+                ..AgentBinding::default()
+            },
+        );
+
+        let body = models_response(&gateway, &ToolId::Unknown("dsh".to_string()), false).await;
+        let rows = body["data"].as_array().unwrap();
+        let gpt = rows
+            .iter()
+            .find(|row| row["id"] == "gpt-5.5")
+            .expect("gpt-5.5 应在模型列表里");
+        assert_eq!(
+            gpt["architecture"]["input_modalities"],
+            json!(["text", "image"])
+        );
+        assert_eq!(gpt["architecture"]["output_modalities"], json!(["text"]));
+        let glm = rows
+            .iter()
+            .find(|row| row["id"] == "glm-5.2")
+            .expect("glm-5.2 应在模型列表里");
+        assert!(
+            glm.get("architecture").is_none(),
+            "没同步过模态的模型不带 architecture"
+        );
     }
 
     #[tokio::test]

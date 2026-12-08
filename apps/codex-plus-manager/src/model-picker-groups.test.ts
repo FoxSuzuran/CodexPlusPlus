@@ -177,6 +177,9 @@ it("默认模型名称只使用后端有效配置身份，缺失时明确显示�
     },
   };
   assert.equal(resolveName(catalog), "Model B（供应商 B）");
+  const gateway = { ...catalog, model_provider: "codex-plus-gateway", effective_config_model: "provider-a/model-a", default_model: "provider-b/model-b" };
+  assert.equal(resolveName(gateway), "Model B（供应商 B）");
+  assert.equal(resolveName({ ...gateway, default_model: "" }), "未获取到默认模型");
   assert.equal(resolveName({ ...catalog, effective_config_model: "group/123" }), "group/123");
   assert.equal(resolveName({ ...catalog, effective_config_model: "" }), "未获取到默认模型");
   assert.equal(resolveName({ ...catalog, effective_config_model: null }), "未获取到默认模型");
@@ -676,7 +679,7 @@ it("重注入复用并更新已有样式，包含三栏壳、左侧图标栏、�
   assert.match(style.textContent, /--model-picker-content-width:min\(540px,calc\(100vw - 24px\)\)!important/);
   assert.match(style.textContent, /\[data-codex-plus-model-shell="true"\]\{display:grid!important/);
   assert.match(style.textContent, /\.codex-plus-model-rail\{display:flex/);
-  assert.match(style.textContent, /\.codex-plus-model-search:focus-within\{border-bottom-color:#3b82f6\}/);
+  assert.match(style.textContent, /\.codex-plus-model-search:focus-within\{border-bottom-color:var\(--color-text-link,/);
   assert.match(style.textContent, /\.codex-plus-model-reasoning\{display:flex/);
   assert.equal(attributes.get("data-codex-plus-ext"), "builtin-model-picker-groups");
   const current = style.textContent;

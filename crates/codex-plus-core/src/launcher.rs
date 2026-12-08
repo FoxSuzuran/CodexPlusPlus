@@ -985,24 +985,8 @@ where
         }
         timeline.mark("sanitize_historical_model_suffixes_done", 50);
         // issue #2081：切换时只记录了待迁移项，这里 Codex 尚未启动，再回填旧会话模型。
-        match crate::codex_sqlite::apply_pending_thread_model_migration(
-            &home,
-            settings.thread_model_follow_switch_enabled,
-        ) {
-            Ok(0) => {}
-            Ok(updated) => {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "launcher.thread_model_migration",
-                    serde_json::json!({ "updated": updated }),
-                );
-            }
-            Err(error) => {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "launcher.thread_model_migration_failed",
-                    serde_json::json!({ "error": error.to_string() }),
-                );
-            }
-        }
+        // 必须在下面的 align_live_config_model_with_goal_thread 之后执行（#3441）：
+        // 对齐要先看到待迁移记录，才能不把用户刚明确切过去的默认模型拉回旧模型。
         // issue #2632：纯 API 供应商下 Work 视图要求 ChatGPT 账号身份，发送即失败。
         // 开关打开时在 Codex 启动前把详情模式写回 Codex 视图；失败不阻断启动。
         match crate::work_view::apply_detail_mode_preference(&home, &settings) {
@@ -1047,6 +1031,26 @@ where
                         }),
                     );
                 }
+            }
+        }
+        // issue #2081：消费待迁移记录，回填旧会话模型。放在目标模型对齐之后
+        // （#3441）：对齐要先看到记录，才能不把用户刚明确切过去的默认模型拉回旧模型。
+        match crate::codex_sqlite::apply_pending_thread_model_migration(
+            &home,
+            settings.thread_model_follow_switch_enabled,
+        ) {
+            Ok(0) => {}
+            Ok(updated) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "launcher.thread_model_migration",
+                    serde_json::json!({ "updated": updated }),
+                );
+            }
+            Err(error) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "launcher.thread_model_migration_failed",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
             }
         }
         if protocol_proxy_enabled {
@@ -1127,7 +1131,7 @@ where
             timeline.mark("ensure_injection_done", 95);
             if injection_ready {
                 keep_launched_on_error = false;
-                if (settings.codex_app_native_fast_unlock || settings.codex_app_native_predictions)
+                if settings.native_model_modules_requested()
                     && let Err(error) = hooks.apply_native_module_patches_on_launch(debug_port).await
                 {
                     let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1276,6 +1280,15 @@ fn chatgpt_compat_launch_env(settings: &BackendSettings) -> Vec<(&'static str, S
             Vec::new()
         }
     }
+}
+
+/// 启动 Codex 桌面端时需要透传的额外环境变量（兼容服务 + 可选跳过云会话连接，#3435）。
+fn codex_launch_env(settings: &BackendSettings) -> Vec<(&'static str, String)> {
+    let mut env = chatgpt_compat_launch_env(settings);
+    if settings.codex_app_skip_cloud_session {
+        env.push(("CODEX_APP_SERVER_FORCE_CLI", "1".to_string()));
+    }
+    env
 }
 
 /// 兼容服务开着时追加的启动参数：信任兼容服务证书的公钥指纹。
@@ -1569,11 +1582,13 @@ impl LaunchHooks for DefaultLaunchHooks {
         // -PreventBreakaway` 让 wrapper 及其子进程都带该 AppId 的包身份，wrapper 内再带
         // 上实例自己的 CODEX_HOME / --user-data-dir / 调试端口拉起 exe。该 cmdlet 属
         // 非契约接口，失败时按下面的 fallback 退回原有按路径启动（至少不比旧行为更差）。
+        let launch_extra_env = codex_launch_env(_settings);
         if cfg!(windows) && isolated_multi_instance {
             match launch_packaged_multi_instance(
                 app_dir,
                 debug_port,
                 &launch_extra_args,
+                &launch_extra_env,
                 instance.state_dir.as_deref(),
                 instance.codex_home.as_deref(),
                 instance.sqlite_home.as_deref(),
@@ -1669,6 +1684,34 @@ impl LaunchHooks for DefaultLaunchHooks {
                         );
                     }
                 }
+                // 需要透传自定义启动环境变量（如 CODEX_APP_SERVER_FORCE_CLI=1，#3435）时，
+                // AUMID 激活无法携带环境变量，直接走包上下文 wrapper 以确保环境变量生效。
+                #[cfg(windows)]
+                if !launch_extra_env.is_empty() {
+                    let executable = crate::app_paths::build_codex_executable(app_dir);
+                    let discovered_pid = launch_packaged_main_in_package_context(
+                        app_dir,
+                        app_user_model_id,
+                        debug_port,
+                        &launch_extra_args,
+                        &launch_extra_env,
+                        true,
+                    )
+                    .await?;
+                    let process = discovered_pid.and_then(|pid| {
+                        crate::windows_integration::TrackedWindowsProcess::capture(pid, &executable)
+                            .ok()
+                            .flatten()
+                    });
+                    *self.packaged_executable.lock().await = Some(executable);
+                    *self.packaged_activation_process.lock().await = process;
+                    *self.packaged_launch_identity.lock().await = None;
+                    return Ok(CodexLaunch::PackagedActivation {
+                        app_user_model_id: app_user_model_id.clone(),
+                        arguments: arguments.clone(),
+                        process_id: discovered_pid,
+                    });
+                }
                 // 激活前留一条记录：日志停在这里就说明卡在激活调用本身（#2795）。
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "launcher.packaged_activation_begin",
@@ -1719,22 +1762,32 @@ impl LaunchHooks for DefaultLaunchHooks {
                                         "debug_port": debug_port,
                                     }),
                                 );
-                                launch_packaged_main_in_package_context(
+                                let discovered_pid = launch_packaged_main_in_package_context(
                                     app_dir,
                                     app_user_model_id,
                                     debug_port,
                                     &launch_extra_args,
+                                    &launch_extra_env,
+                                    false,
                                 )
                                 .await?;
+                                let process = discovered_pid.and_then(|pid| {
+                                    crate::windows_integration::TrackedWindowsProcess::capture(
+                                        pid,
+                                        &executable,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                });
                                 *self.packaged_executable.lock().await = Some(executable);
-                                *self.packaged_activation_process.lock().await = None;
+                                *self.packaged_activation_process.lock().await = process;
                                 *self.packaged_launch_identity.lock().await = None;
-                                // 包上下文里拉起的是 cmd.exe，拿不到应用进程 PID；
-                                // 退出等待按调试端口归属去发现实际进程。
+                                // 若能从调试端口监听表反查到实际主进程 PID（#3504），直接回填；
+                                // 否则退出等待仍按调试端口归属去发现实际进程。
                                 return Ok(CodexLaunch::PackagedActivation {
                                     app_user_model_id: app_user_model_id.clone(),
                                     arguments: arguments.clone(),
-                                    process_id: None,
+                                    process_id: discovered_pid,
                                 });
                             }
                             *self.packaged_executable.lock().await = Some(executable);
@@ -1827,8 +1880,8 @@ impl LaunchHooks for DefaultLaunchHooks {
             let mut command = build_macos_open_command(app_dir, debug_port, &launch_extra_args);
             // 兼容服务的后端地址和证书用 `open --env` 传给 Codex；必须放在 `--args` 之前，
             // 之后的内容会原样变成 Codex 的命令行参数。
-            let env_args: Vec<String> = chatgpt_compat_launch_env(_settings)
-                .into_iter()
+            let env_args: Vec<String> = launch_extra_env
+                .iter()
                 .flat_map(|(key, value)| ["--env".to_string(), format!("{key}={value}")])
                 .collect();
             if let Some(index) = command.iter().position(|part| part == "--args") {
@@ -1862,8 +1915,8 @@ impl LaunchHooks for DefaultLaunchHooks {
             .args(&command[1..])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            // 兼容服务开着时，后端地址和本地证书随进程环境带给桌面。
-            .envs(chatgpt_compat_launch_env(_settings));
+            // 兼容服务与额外启动开关的环境变量随进程环境带给桌面。
+            .envs(launch_extra_env.iter().map(|(k, v)| (*k, v.as_str())));
         if let Some(user_data_dir) = multi_instance_user_data_dir_from_args(&launch_extra_args) {
             child_command.env("CODEX_ELECTRON_USER_DATA_PATH", user_data_dir);
         } else if isolated_multi_instance {
@@ -2128,10 +2181,12 @@ impl LaunchHooks for DefaultLaunchHooks {
         // 未知」表示为 None，语义是回落到 cdp_available。
         let mut exit_grace = PackagedExitGrace::default();
         loop {
-            let target_alive = owned_launcher_target_alive(
-                launcher_owned_process_alive(launch, debug_port),
-                crate::cdp::endpoint_available(debug_port),
-            );
+            let owned_process_alive = launcher_owned_process_alive(launch, debug_port);
+            // 已附加会话与桥接共用运行时；CDP 可能发完响应后仍不关闭连接。
+            let debug_port_open =
+                tokio::task::spawn_blocking(move || crate::cdp::endpoint_available(debug_port))
+                    .await?;
+            let target_alive = owned_launcher_target_alive(owned_process_alive, debug_port_open);
             if !exit_grace.keep_waiting(Some(target_alive), false, std::time::Instant::now()) {
                 break;
             }
@@ -3303,15 +3358,7 @@ async fn handle_protocol_proxy_connection_inner(
     opener: ProxyOpener,
     hops_through_gateway: bool,
 ) -> anyhow::Result<()> {
-    let codex_usage_policy = !matches!(&opener, ProxyOpener::Gateway(agent) if *agent != crate::tools::ToolId::Codex)
-        && session_headers.client_identity.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("originator")
-                && matches!(value.as_str(), "Codex Desktop" | "codex_cli_rs" | "codex_exec")
-        })
-        && crate::builtin_takeover::load_effective_settings().is_ok_and(|settings| {
-            settings.enhancements_enabled && settings.codex_app_reported_usage_compaction
-        })
-        && !crate::extension_gateway::builtin_replaced("builtin:reported-usage-compaction");
+    let codex_usage_policy = codex_reported_usage_policy(&opener, session_headers.client_identity);
     // 直连代理只在「本地代理 → 网关」这一跳带 Codex 的身份头，让网关再转给上游（#2783）；
     // 直连普通供应商的代理路径保持原样，不额外透传。
     if matches!(opener, ProxyOpener::Legacy) && !hops_through_gateway {
@@ -5710,8 +5757,23 @@ async fn handle_chat_completions_proxy_connection(
     Ok(())
 }
 
+/// 「按上报用量判断压缩（实验）」对这个请求是否生效：原生 Codex 客户端（看 originator），
+/// 增强总开关和实验开关都开着，内置拓展没被替换；经网关的其他 Agent 不算。
+/// HTTP 和 Responses WebSocket 两条路径共用（#3333）。
+pub(crate) fn codex_reported_usage_policy(opener: &ProxyOpener, client_identity: &[(String, String)]) -> bool {
+    !matches!(opener, ProxyOpener::Gateway(agent) if *agent != crate::tools::ToolId::Codex)
+        && client_identity.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("originator")
+                && matches!(value.as_str(), "Codex Desktop" | "codex_cli_rs" | "codex_exec")
+        })
+        && crate::builtin_takeover::load_effective_settings().is_ok_and(|settings| {
+            settings.enhancements_enabled && settings.codex_app_reported_usage_compaction
+        })
+        && !crate::extension_gateway::builtin_replaced("builtin:reported-usage-compaction")
+}
+
 // 第二个标记区分用户主动选择的本地口径，不能把它记成上游原本提供的事实。
-fn response_usage_headers(upstream_reasoning_included: bool, codex_usage_policy: bool) -> &'static str {
+pub(crate) fn response_usage_headers(upstream_reasoning_included: bool, codex_usage_policy: bool) -> &'static str {
     if upstream_reasoning_included {
         "X-Reasoning-Included: true\r\n"
     } else if codex_usage_policy {
@@ -6837,6 +6899,7 @@ async fn launch_packaged_multi_instance(
     app_dir: &Path,
     debug_port: u16,
     extra_args: &[String],
+    extra_env: &[(&str, String)],
     state_dir: Option<&Path>,
     codex_home: Option<&Path>,
     sqlite_home: Option<&Path>,
@@ -6865,7 +6928,7 @@ async fn launch_packaged_multi_instance(
     // 端口选择在写脚本之前定：脚本里的端口就是实例身份的一部分，必须能让调用方
     // 知道（否则注入会打到旧端口）。
     let known_ports = [debug_port, crate::ports::find_available_loopback_port()];
-    let wrapper = crate::packaged_launch::prepare_wrapper_script_with_port(
+    let wrapper = crate::packaged_launch::prepare_wrapper_script_with_port_and_env(
         state_dir,
         &executable,
         &resolved_codex_home,
@@ -6873,6 +6936,7 @@ async fn launch_packaged_multi_instance(
         &user_data_dir,
         debug_port,
         &known_ports,
+        extra_env,
     )?;
     let actual_port = wrapper.debug_port;
     let wrapper_path = wrapper.path;
@@ -6902,10 +6966,11 @@ async fn launch_packaged_multi_instance(
         Err(error) => {
             // 包上下文不可用时退回按路径启动：打包版上它很可能仍会失败，
             // 但至少不比改动前更差，而且失败会由多开 worker 的就绪校验如实报出。
-            match crate::packaged_launch::fallback_direct_launch(
+            match crate::packaged_launch::fallback_direct_launch_with_env(
                 &executable,
                 &build_codex_arguments(actual_port, extra_args),
                 state_dir,
+                extra_env,
             ) {
                 Ok(pid) => {
                     let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -7272,13 +7337,16 @@ async fn launch_packaged_main_in_package_context(
     app_user_model_id: &str,
     debug_port: u16,
     extra_args: &[String],
-) -> anyhow::Result<()> {
+    extra_env: &[(&str, String)],
+    direct_for_env: bool,
+) -> anyhow::Result<Option<u32>> {
     let executable = crate::app_paths::build_codex_executable(app_dir);
     let arguments = build_codex_arguments(debug_port, extra_args);
-    let wrapper_path = crate::packaged_launch::prepare_main_instance_wrapper(
+    let wrapper_path = crate::packaged_launch::prepare_main_instance_wrapper_with_env(
         &crate::paths::default_app_state_dir(),
         &executable,
         &arguments,
+        extra_env,
     )?;
     // 只记变量名，不记值。
     let scrubbed_env =
@@ -7319,18 +7387,34 @@ async fn launch_packaged_main_in_package_context(
                 }),
             );
             // 带上完整错误链：issue #2747 只看到外层一句话，根因被吞掉了。
+            if direct_for_env {
+                anyhow::bail!("通过包上下文启动 Codex（以注入虚拟账号/启动环境变量）失败：{error:#}");
+            }
             anyhow::bail!("Codex 通过 AUMID 激活后立即退出，改用包上下文启动也失败：{error:#}");
         }
     };
-    // 宿主已经等过端口时只补一段短等待，总时长与原先的 30 秒上限保持一致。
+    // 宿主等完后仍保底至少 15 秒给 Electron 渲染出 app://-/ 主页面目标（#3504），
+    // 避免宿主耗时较长导致剩余 5 秒不足、误判失败而跳过整个注入流程。
     let ready_timeout = PACKAGED_CONTEXT_READY_TIMEOUT
         .saturating_sub(std::time::Duration::from_millis(activation.elapsed_ms))
-        .max(PACKAGED_CONTEXT_READY_MIN_WAIT);
+        .max(PACKAGED_CONTEXT_READY_MIN_WAIT.max(std::time::Duration::from_secs(15)));
     let ready = tokio::task::spawn_blocking(move || {
         crate::packaged_launch::wait_for_instance_ready(debug_port, ready_timeout)
     })
     .await
     .unwrap_or(false);
+    let discovered_pid = if ready {
+        tokio::task::spawn_blocking(move || {
+            crate::windows_integration::loopback_listener_process_ids(debug_port)
+                .ok()
+                .and_then(|pids| pids.into_iter().next())
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
     let codex_pids_after = codex_process_ids_for_diagnostics(&executable);
     // 宿主观察期间新出现过的进程（不在回退前的快照里）。
     let codex_pids_new_in_host = activation.seen_process_ids.as_ref().map(|seen| {
@@ -7348,6 +7432,8 @@ async fn launch_packaged_main_in_package_context(
             "wrapper_path": wrapper_path,
             "debug_port": debug_port,
             "ready": ready,
+            "discovered_pid": discovered_pid,
+            "direct_for_env": direct_for_env,
             "cmd_pid": (activation.process_id != crate::packaged_launch::UNKNOWN_PROCESS_ID)
                 .then_some(activation.process_id),
             "port_ready_in_host": activation.port_ready_in_host,
@@ -7366,8 +7452,13 @@ async fn launch_packaged_main_in_package_context(
         }),
     );
     if !ready {
+        let prefix = if direct_for_env {
+            "通过包上下文启动 Codex 后"
+        } else {
+            "Codex 通过 AUMID 激活后立即退出，改用包上下文启动后"
+        };
         anyhow::bail!(
-            "Codex 通过 AUMID 激活后立即退出，改用包上下文启动后 {} 秒内调试端口 {debug_port} 仍未就绪\
+            "{prefix} {} 秒内调试端口 {debug_port} 仍未就绪\
              （宿主内端口{}，{}，当前 Codex 进程 {} 个；详见 codex-plus.log 的 launcher.packaged_context_main_launch）",
             PACKAGED_CONTEXT_READY_TIMEOUT.as_secs(),
             match activation.port_ready_in_host {
@@ -7382,7 +7473,7 @@ async fn launch_packaged_main_in_package_context(
             codex_pids_after.len()
         );
     }
-    Ok(())
+    Ok(discovered_pid)
 }
 
 /// 从启动参数里取出实例自己的 `--user-data-dir`（多开由管理器注入）。
@@ -8592,6 +8683,39 @@ mod tests {
 
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn attached_exit_probe_leaves_session_runtime_responsive() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (arrived, observed) = tokio::sync::oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            assert_ne!(socket.read(&mut [0; 512]).unwrap(), 0);
+            arrived.send(()).unwrap();
+            wait.recv_timeout(Duration::from_millis(220)).is_ok()
+        });
+        let hooks = DefaultLaunchHooks::default();
+        let attached = CodexLaunch::Process {
+            command: Vec::new(),
+            wait_strategy: ProcessWaitStrategy::ExternalWaitCommand,
+            macos_cleanup_policy: None,
+        };
+        tokio::select! {
+            biased;
+            result = hooks.wait_for_codex_exit(&attached, port) => panic!("monitor exited: {result:?}"),
+            result = observed => result.unwrap(),
+        }
+        let released = release.send(()).is_ok();
+        assert!(peer.join().unwrap() && released, "CDP probe stalled the session runtime");
+    }
 
     #[test]
     fn packaged_activation_arguments_do_not_require_store_registration() {
@@ -9938,6 +10062,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn helper_buffered_mode_retries_overload_and_hides_error() {
+        let _log_guard = crate::request_log::request_log_test_guard();
+        let _settings_guard = crate::paths::settings_path_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let settings_path = temp.path().join("settings.json");
+        let log_path = temp.path().join("request-log.jsonl");
+        let previous_settings_path =
+            crate::paths::set_settings_path_for_tests(Some(settings_path.clone()));
+        crate::request_log::set_request_log_path_for_tests(Some(log_path.clone()));
+
+        let upstream_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let settings = serde_json::json!({
+            "relayProfilesEnabled": true,
+            "relayProfiles": [{
+                "id": "buffered-overload-relay",
+                "name": "缓冲重试供应商",
+                "baseUrl": format!("http://{upstream_addr}/v1"),
+                "upstreamBaseUrl": format!("http://{upstream_addr}/v1"),
+                "apiKey": "sk-upstream",
+                "protocol": "responses",
+                "relayMode": "pureApi"
+            }],
+            "activeRelayId": "buffered-overload-relay",
+            "protocolProxyAutoRetry": true,
+            "protocolProxyAutoRetryMode": "buffered",
+            "protocolProxyAutoRetryMaxAttempts": 2,
+            "protocolProxyAutoRetryIntervalSeconds": 0
+        });
+        std::fs::write(settings_path, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
+
+        let upstream = tokio::spawn(async move {
+            let overloaded = concat!(
+                "event: response.created\n",
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_bad\",\"status\":\"in_progress\"}}\n\n",
+                "event: error\n",
+                "data: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}}\n\n",
+            );
+            let ok = concat!(
+                "event: response.created\n",
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ok\",\"status\":\"in_progress\"}}\n\n",
+                "event: response.output_text.delta\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                "event: response.completed\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":0}}}}\n\n",
+            );
+            for body in [overloaded, ok] {
+                let (mut stream, _) = upstream_listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                let mut expected_len = None;
+                loop {
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                    if expected_len.is_none() {
+                        if let Some(header_end) = find_header_end(&request) {
+                            let headers = String::from_utf8_lossy(&request[..header_end]);
+                            let content_length = header_value_from_headers(&headers, "content-length")
+                                .unwrap()
+                                .parse::<usize>()
+                                .unwrap();
+                            expected_len = Some(header_end + 4 + content_length);
+                        }
+                    }
+                    if expected_len.is_some_and(|length| request.len() >= length) {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+
+        let helper_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let helper_addr = helper_listener.local_addr().unwrap();
+        let helper = tokio::spawn(async move {
+            let (stream, remote_addr) = helper_listener.accept().await.unwrap();
+            handle_helper_connection(stream, Some(remote_addr))
+                .await
+                .unwrap();
+        });
+        let mut client = tokio::net::TcpStream::connect(helper_addr).await.unwrap();
+        let body = br#"{"model":"gpt-6.1-sol","input":"probe","stream":true}"#;
+        let headers = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: {helper_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(headers.as_bytes()).await.unwrap();
+        client.write_all(body).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        helper.await.unwrap();
+        upstream.await.unwrap();
+
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.contains("resp_ok"), "{text}");
+        assert!(!text.contains("server_is_overloaded"), "buffered 模式不应把过载错误交给客户端");
+        let entries = crate::request_log::read_request_logs_at(&log_path, 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].success);
+        assert_eq!(entries[0].attempts, 2);
+        assert_eq!(entries[0].auto_retries, 1);
+        assert_eq!(entries[0].usage.as_ref().map(|u| u.input_tokens), Some(12));
+        assert_eq!(entries[0].final_response_id.as_deref(), Some("resp_ok"));
+        assert_eq!(entries[0].final_response_evidence.as_deref(), Some("final-response-v1"));
+
+        crate::request_log::set_request_log_path_for_tests(None);
+        crate::paths::set_settings_path_for_tests(previous_settings_path);
+    }
+
+    #[tokio::test]
     async fn helper_records_upstream_stream_error_detail_in_request_log() {
         let _log_guard = crate::request_log::request_log_test_guard();
         let _settings_guard = crate::paths::settings_path_test_guard();
@@ -10728,7 +10972,8 @@ mod proxy_stream_tests {
         .await;
         assert_eq!(failure, None);
         let usage = usage.expect("流式 Anthropic 上游应返回用量");
-        assert_eq!(usage.input_tokens, 7);
+        // #3380：Anthropic 形状的总输入含缓存读取（7 + 50）。
+        assert_eq!(usage.input_tokens, 57);
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(usage.cached_tokens, 50);
         assert!(usage.cached_tokens_known);

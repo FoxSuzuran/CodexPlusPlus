@@ -7,7 +7,12 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, Metadata};
 use std::path::Path;
 
+mod legacy_summary;
 mod structured;
+
+const MAX_QUERY_FILTER_BYTES: usize = 4 * 1024;
+const MAX_QUERY_SEARCH_BYTES: usize = 1024;
+const TOKEN_SNAPSHOT_DB: &str = "usage-token-snapshot.sqlite";
 
 pub(crate) fn storage_dir(home: &Path, settings_path: &Path) -> std::path::PathBuf {
     let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
@@ -23,7 +28,11 @@ pub(crate) fn storage_dir(home: &Path, settings_path: &Path) -> std::path::PathB
 pub fn storage_info(home: &Path, settings_path: &Path) -> anyhow::Result<Value> {
     let directory = storage_dir(home, settings_path);
     let mut bytes = 0;
-    for database in ["usage-provider-cache.sqlite", "usage-summary.sqlite"] {
+    for database in [
+        "usage-provider-cache.sqlite",
+        "usage-summary.sqlite",
+        TOKEN_SNAPSHOT_DB,
+    ] {
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let path = directory.join(format!("{database}{suffix}"));
             match fs::symlink_metadata(&path) {
@@ -57,11 +66,13 @@ fn storage_info_reports_only_current_usage_database_files() {
         ("usage-provider-cache.sqlite", 2048),
         ("usage-provider-cache.sqlite-shm", 64),
         ("usage-provider-cache.sqlite-journal", 16),
+        (TOKEN_SNAPSHOT_DB, 8192),
+        ("usage-token-snapshot.sqlite-wal", 1024),
         ("unrelated.sqlite", 1000),
     ] {
         fs::write(directory.join(name), vec![0; size]).unwrap();
     }
-    assert_eq!(storage_info(&home, &settings).unwrap()["bytes"], 6256);
+    assert_eq!(storage_info(&home, &settings).unwrap()["bytes"], 15472);
     assert_eq!(
         storage_info(&temp.path().join("other-home"), &settings).unwrap()["bytes"],
         0
@@ -85,11 +96,24 @@ pub fn query_history(codex_home: &Path, query: &Value) -> Value {
     structured::query(&home, &options, query)
 }
 
+/// 复用本机用量历史的元数据快照，不读取工具输入输出正文。
+pub fn query_executions(codex_home: &Path, query: &Value) -> Value {
+    let Ok(home) = fs::canonicalize(codex_home) else {
+        return json!({"status":"unavailable","complete":false,"message":"本机会话目录尚不可用"});
+    };
+    structured::query_executions(&home, query)
+}
+
 /// 关闭功能或更换实例时释放本进程的索引和采集器。
 pub fn clear_history(codex_home: &Path) {
     if let Ok(home) = fs::canonicalize(codex_home) {
         structured::clear(&home);
     }
+}
+
+/// 宿主启动和设置变更时同步证据采集，不依赖用量页面是否打开。
+pub fn sync_provider_capture(codex_home: &Path, settings_path: &Path) -> anyhow::Result<()> {
+    structured::sync_provider_capture(&fs::canonicalize(codex_home)?, settings_path)
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -105,7 +129,7 @@ pub(crate) struct Tokens {
     cached_known: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, serde::Deserialize)]
 struct CacheAccounting {
     input: u64,
     read: u64,
@@ -330,7 +354,7 @@ impl Tokens {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Serialize, serde::Deserialize)]
 pub(crate) struct UsageHistoryBoundary {
     pub(crate) parent: Option<String>,
     start: Option<u64>,
@@ -397,22 +421,24 @@ impl Query {
         if from.zip(to).is_some_and(|(f, t)| f > t) {
             return None;
         }
-        let text = |name: &str, limit: usize| -> Option<Option<String>> {
+        let text = |name: &str| -> Option<Option<String>> {
             if value[name].is_null() {
                 return Some(None);
             }
             let text = value[name].as_str()?;
-            (text.len() <= limit).then(|| Some(text.to_owned()).filter(|s| !s.is_empty()))
+            (text.len() <= MAX_QUERY_FILTER_BYTES)
+                .then(|| (!text.is_empty()).then(|| text.to_owned()))
         };
         let session_id = if value["sessionId"].is_null() {
             None
         } else {
             Some(normalize_session_id(value["sessionId"].as_str()?)?)
         };
-        let search = value["search"].as_str().unwrap_or("").trim().to_lowercase();
-        if search.len() > 200 {
+        let search = value["search"].as_str().unwrap_or("");
+        if search.len() > MAX_QUERY_SEARCH_BYTES {
             return None;
         }
+        let search = search.trim().to_lowercase();
         let include_session_cursors = match value.get("includeSessionCursors") {
             None => false,
             Some(value) => value.as_bool()?,
@@ -420,9 +446,9 @@ impl Query {
         Some(Self {
             from,
             to,
-            model: text("model", 256)?,
+            model: text("model")?,
             session_id,
-            turn_id: text("turnId", 200)?,
+            turn_id: text("turnId")?,
             search,
             include_session_cursors,
             include_activity: value["includeActivity"] == true,
@@ -456,6 +482,32 @@ impl Query {
                 || record
                     .date
                     .is_some_and(|d| d.to_string().contains(&self.search)))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn query_accepts_long_utf8_filters_up_to_the_request_limit() {
+    let today = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+    let identity = "\u{00e9}".repeat(MAX_QUERY_FILTER_BYTES / 2);
+    let search = "\u{00c9}".repeat(MAX_QUERY_SEARCH_BYTES / 2);
+    let query = Query::parse(
+        &json!({"model":identity,"turnId":identity,"search":search}),
+        today,
+    )
+    .unwrap();
+    assert_eq!(query.model.as_deref(), Some(identity.as_str()));
+    assert_eq!(query.turn_id.as_deref(), Some(identity.as_str()));
+    assert_eq!(query.search, search.to_lowercase());
+    for (key, too_long) in [
+        ("model", format!("{identity}x")),
+        ("turnId", format!("{identity}x")),
+        ("search", format!("{search}x")),
+    ] {
+        assert!(
+            Query::parse(&json!({(key):too_long}), today).is_none(),
+            "{key}"
+        );
     }
 }
 

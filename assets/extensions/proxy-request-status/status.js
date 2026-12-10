@@ -113,16 +113,17 @@
     style.id = codexPlusProxyStatusStyleId;
     style.dataset.codexPlusExt = codexPlusProxyStatusOwner;
     style.textContent = `
-      #${codexPlusProxyStatusId}{display:flex;align-items:center;justify-content:flex-end;gap:8px;box-sizing:border-box;width:100%;margin:0 0 6px;padding:0 12px;font-size:12px;line-height:17px;color:var(--color-token-text-secondary,rgba(205,205,215,.95));color:color-mix(in srgb,var(--color-token-text-primary,#dfdfdf) 82%,transparent);user-select:none;cursor:default}
+      #${codexPlusProxyStatusId}{display:flex;align-items:center;justify-content:flex-end;flex-wrap:nowrap;gap:8px;box-sizing:border-box;width:100%;height:17px;margin:0 0 6px;padding:0 12px;overflow:hidden;font-size:12px;line-height:17px;color:var(--color-token-text-secondary,rgba(205,205,215,.95));color:color-mix(in srgb,var(--color-token-text-primary,#dfdfdf) 82%,transparent);user-select:none;cursor:default}
       #${codexPlusProxyStatusId}[data-hidden="true"]{display:none}
       #${codexPlusProxyStatusId}[data-idle="true"]{visibility:hidden}
       #${codexPlusProxyStatusId} .codex-plus-proxy-dot{width:7px;height:7px;border-radius:50%;flex:0 0 auto;background:#f59e0b;will-change:opacity;animation:codex-plus-proxy-pulse 1.4s ease-out infinite}
       #${codexPlusProxyStatusId}[data-phase="retrying"] .codex-plus-proxy-dot{background:#f97316}
       #${codexPlusProxyStatusId}[data-phase="generating"] .codex-plus-proxy-dot{background:#22c55e}
       #${codexPlusProxyStatusId}[data-phase="waiting"] .codex-plus-proxy-dot{background:#60a5fa}
-      #${codexPlusProxyStatusId} .codex-plus-proxy-phase{font-weight:500;white-space:nowrap}
-      #${codexPlusProxyStatusId} .codex-plus-proxy-meta{opacity:.65;white-space:nowrap;font-variant-numeric:tabular-nums}
-      #${codexPlusProxyStatusId} .codex-plus-proxy-error{max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#f87171;opacity:.85}
+      #${codexPlusProxyStatusId} .codex-plus-proxy-phase{flex:0 0 auto;font-weight:500;white-space:nowrap}
+      #${codexPlusProxyStatusId} .codex-plus-proxy-meta{min-width:0;overflow:hidden;text-overflow:ellipsis;opacity:.65;white-space:nowrap;font-variant-numeric:tabular-nums}
+      #${codexPlusProxyStatusId} .codex-plus-proxy-error{flex:0 1 auto;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#f87171;opacity:.85}
+      #${codexPlusProxyStatusId} [hidden]{display:none}
       @keyframes codex-plus-proxy-pulse{0%,100%{opacity:.5}50%{opacity:1}}
     `;
     document.head?.appendChild(style);

@@ -120,6 +120,9 @@
     }
     window.__codexSessionDeleteScanPending = false;
     scan();
+    if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiIsEnglish()) {
+      codexPlusRefreshInjectedLocale();
+    }
   }
 
   function scheduleDeferredScan() {
@@ -197,6 +200,9 @@
       }
       try {
         installCodexPlusNavigationEntries();
+        if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiIsEnglish()) {
+          codexPlusRefreshInjectedLocale();
+        }
       } catch {}
     }, 300);
   }

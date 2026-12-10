@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+pub(super) mod execution_detail;
 mod executions;
 mod index_budget;
 mod live_receipts;
@@ -26,7 +27,6 @@ mod tool_receipts;
 const RETENTION_DAYS: i64 = 365;
 const MAX_ACTIVITY: usize = 12_000;
 const MAX_EVENTS: usize = 100_000;
-const MAX_FILES: usize = 4096;
 // 单行保护与文件大小无关；所有文件均可增量读取。巨大正文不传入渲染进程。
 const MAX_LINE: usize = 16 * 1024 * 1024;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
@@ -63,6 +63,40 @@ fn observed_file_identity(path: &Path, metadata: &fs::Metadata) -> io::Result<Op
         let _ = path;
         Ok(file_identity(metadata))
     }
+}
+
+fn read_evidence_document<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>> {
+    let stamp = |metadata: &fs::Metadata, identity| {
+        (metadata.len(), metadata.modified().ok(), identity)
+    };
+    let path_stamp = |metadata: &fs::Metadata| -> anyhow::Result<_> {
+        anyhow::ensure!(metadata.is_file(), "evidence type");
+        let identity = observed_file_identity(path, metadata)?
+            .ok_or_else(|| anyhow::anyhow!("evidence file identity unavailable"))?;
+        Ok(stamp(metadata, identity))
+    };
+    let metadata = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let before = path_stamp(&metadata)?;
+    let file = File::open(path)?;
+    let opened_stamp = || -> io::Result<_> {
+        Ok(stamp(
+            &file.metadata()?,
+            codex_plus_core::codex_sqlite::opened_file_identity(&file)?,
+        ))
+    };
+    anyhow::ensure!(opened_stamp()? == before, "evidence replaced");
+    let mut input = BufReader::new(&file).take(before.0);
+    let document = serde_json::from_reader(&mut input)?;
+    anyhow::ensure!(
+        input.limit() == 0
+            && opened_stamp()? == before
+            && path_stamp(&fs::symlink_metadata(path)?)? == before,
+        "evidence changed"
+    );
+    Ok(Some(document))
 }
 
 #[derive(Clone, Default, serde::Serialize, Deserialize, PartialEq, Eq)]
@@ -448,9 +482,11 @@ fn is_legacy_request_proof(version: &u8) -> bool {
 #[derive(Default)]
 struct RequestEvidenceCache {
     collision_families: HashSet<[u8; 32]>,
+    deferred_rollout_events: HashSet<[u8; 32]>,
     path: PathBuf,
     stamp: Option<(u64, Option<SystemTime>, Option<(u64, u64)>)>,
     records: Vec<RequestEvidence>,
+    context_records: Vec<RequestEvidence>,
     replay_window: Option<(i64, i64)>,
     captured_start: Option<usize>,
     captured_complete: Option<HashSet<[u8; 32]>>,
@@ -576,6 +612,7 @@ impl RequestEvidenceCache {
         if let Some(start) = self.captured_start.take() {
             self.records.truncate(start);
         }
+        self.context_records.clear();
         if self.path != path {
             // 首次绑定日志路径时保留刚恢复的事务快照；切换日志来源仍清空旧缓存。
             let verified = if self.path.as_os_str().is_empty() {
@@ -701,6 +738,7 @@ impl RequestEvidenceCache {
         if let Some(start) = self.captured_start.take() {
             self.records.truncate(start);
         }
+        self.context_records.clear();
         self.captured_complete = Some(HashSet::new());
         self.legacy_uncovered.clear();
         self.captured_coverage_error = None;
@@ -777,7 +815,8 @@ impl RequestEvidenceCache {
             let mut complete = true;
             let mut floor = 0;
             for source in sources {
-                match cache.captured_proxy(&source, since, until) {
+                // 窗口外最近的请求供后续上下文推断，精确归属仍使用原匹配窗口。
+                match cache.captured_proxy_context(&source, since, until, true) {
                     Ok(batch) => {
                         complete &= batch.complete;
                         floor = floor.max(batch.floor);
@@ -794,16 +833,23 @@ impl RequestEvidenceCache {
             // 整组别名都要覆盖匹配窗口，才能确认请求唯一。
             rows.retain(|row| row.timestamp_ms >= floor);
             for row in rows {
+                let context_only = !(since..=until).contains(&row.timestamp_ms);
                 if let Some(&index) = observed.get(&row.id)
                     && let Some(merged) = self.records[index].merge_observation(&row)
                 {
-                    if let std::borrow::Cow::Owned(merged) = merged {
+                    if !context_only
+                        && let std::borrow::Cow::Owned(merged) = merged
+                    {
                         self.records[index] = merged;
                     }
                     continue;
                 }
-                observed.insert(row.id.clone(), self.records.len());
-                self.records.push(row);
+                if context_only {
+                    self.context_records.push(row);
+                } else {
+                    observed.insert(row.id.clone(), self.records.len());
+                    self.records.push(row);
+                }
                 recovered += 1;
             }
             for (at, id) in events {
@@ -834,6 +880,7 @@ impl RequestEvidenceCache {
         let checked = cache.rejected_proxy_ids(
             self.records
                 .iter()
+                .chain(&self.context_records)
                 .chain(self.verified.values().map(|saved| &saved.request)),
         );
         self.captured_id_check_error = self.captured_coverage_error.clone();
@@ -1117,6 +1164,9 @@ impl RequestEvidenceCache {
                     continue;
                 }
             }
+            if self.deferred_rollout_events.contains(&event.id) {
+                continue;
+            }
             let mut delayed_pair = None;
             if self.captured_id_check_error.is_none()
                 && unknown_provider(&event.provider)
@@ -1141,13 +1191,33 @@ impl RequestEvidenceCache {
                     if !captured.complete || captured.floor > since {
                         return Ok(None);
                     }
+                    // 请求日志可能先于采集器看到历史回执，两边按同一终态身份合并。
+                    let live = supplier_requests
+                        .get(&*native.id)
+                        .and_then(|request| current.get(&request.id))
+                        .map(|&index| &self.records[index])
+                        .filter(|row| {
+                            RequestSessionAliases::identity(&row.thread_id) == event.session
+                                && (since..=until).contains(&row.timestamp_ms)
+                        });
                     let mut claims = captured
                         .rows
-                        .into_iter()
+                        .iter()
+                        .chain(live)
                         .filter(|row| row.final_response_id.as_deref() == Some(&*native.id));
                     let Some(request) = claims.next() else {
                         return Ok(None);
                     };
+                    let mut request = std::borrow::Cow::Borrowed(request);
+                    for claim in claims {
+                        match request.merge_observation(claim) {
+                            None => return Ok(None),
+                            Some(std::borrow::Cow::Owned(merged)) => {
+                                request = std::borrow::Cow::Owned(merged);
+                            }
+                            Some(std::borrow::Cow::Borrowed(_)) => {}
+                        }
+                    }
                     if !request.valid_capture()
                         || !matches!(
                             request.final_response_evidence.as_deref(),
@@ -1162,7 +1232,6 @@ impl RequestEvidenceCache {
                                     }))
                         })
                         || blocked.contains(&request.id)
-                        || claims.any(|other| request.merge_observation(&other).is_none())
                         || self
                             .records
                             .iter()
@@ -1172,11 +1241,13 @@ impl RequestEvidenceCache {
                                     || row.final_response_id.as_deref() == Some(&*native.id)
                             })
                             .any(|row| request.merge_observation(row).is_none())
-                        || !cache.rejected_proxy_ids_read_only([&request])?.is_empty()
+                        || !cache
+                            .rejected_proxy_ids_read_only([request.as_ref()])?
+                            .is_empty()
                     {
                         return Ok(None);
                     }
-                    Ok(Some(request))
+                    Ok(Some(request.into_owned()))
                 })();
                 match proof {
                     // 只有此前保存的同一请求可以按完整回执重新核对原计量。
@@ -1615,6 +1686,7 @@ impl RequestEvidenceCache {
         let gateway_response_ids: HashSet<_> = self
             .records
             .iter()
+            .chain(&self.context_records)
             .chain(self.verified.values().map(|saved| &saved.request))
             .filter_map(|request| request.final_response_id.as_deref())
             .collect();
@@ -1627,7 +1699,7 @@ impl RequestEvidenceCache {
                 .map(str::to_owned)
                 .collect::<HashSet<_>>()
         };
-        for request in &self.records {
+        for request in self.records.iter().chain(&self.context_records) {
             if !seen.insert(&request.id) {
                 rejected.insert(request.id.clone());
             }
@@ -1652,6 +1724,7 @@ impl RequestEvidenceCache {
                 || event.count_uncertain
                 || event.count_incomplete
                 || event.count_pending
+                || self.deferred_rollout_events.contains(&event.id)
                 || self.collision_families.contains(&event.original_id)
                 || self
                     .verified
@@ -2155,6 +2228,8 @@ struct FileState {
     execution_running: BTreeSet<(u64, usize)>,
     execution_polls: HashMap<String, (String, i64, u64)>,
     execution_poll_bytes: usize,
+    execution_detail_bytes: usize,
+    execution_header: Option<execution_detail::Position>,
     execution_charge: usize,
     skip_executions: bool,
     execution_truncated: bool,
@@ -2172,6 +2247,7 @@ struct FileState {
 #[derive(Default)]
 struct Index {
     use_token_snapshot: bool,
+    historical_days: Option<(NaiveDate, NaiveDate)>,
     token_runtime: Option<token_checkpoint::Runtime>,
     supplier_evidence: supplier_evidence::Cache,
     collision_families: HashSet<[u8; 32]>,
@@ -2199,6 +2275,7 @@ struct Snapshot {
     events: Vec<UsageEvent>,
     tools: Vec<ToolRecord>,
     execution_calls: Vec<executions::Observation>,
+    execution_sources: Vec<execution_detail::Source>,
     execution_truncated: bool,
     sessions: HashSet<String>,
     aliases: BTreeMap<String, String>,
@@ -2225,6 +2302,7 @@ struct Snapshot {
 
 struct Cache {
     settings_path: PathBuf,
+    historical_days: Option<(NaiveDate, NaiveDate)>,
     index: Option<Index>,
     snapshot: Arc<Snapshot>,
     active: bool,
@@ -2314,22 +2392,30 @@ pub(super) fn clear(home: &Path) {
     drop(homes);
 }
 
-fn read_history_enabled(settings: &Path) -> anyhow::Result<bool> {
-    #[derive(Deserialize)]
-    struct Settings {
-        #[serde(rename = "usageHistoryEnabled", default)]
-        enabled: bool,
-    }
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct UsagePermissions {
+    usage_history_enabled: bool,
+    usage_execution_detail_enabled: bool,
+}
+
+fn read_usage_permissions(settings: &Path) -> anyhow::Result<UsagePermissions> {
     let file = match File::open(settings) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(UsagePermissions::default());
+        }
         Err(error) => return Err(error.into()),
     };
     anyhow::ensure!(
         file.metadata()?.is_file(),
         "usage settings path is not a file"
     );
-    Ok(serde_json::from_reader::<_, Settings>(BufReader::new(file))?.enabled)
+    Ok(serde_json::from_reader(BufReader::new(file))?)
+}
+
+fn read_history_enabled(settings: &Path) -> anyhow::Result<bool> {
+    Ok(read_usage_permissions(settings)?.usage_history_enabled)
 }
 
 fn require_history_enabled(settings: &Path) -> Result<(), Value> {
@@ -2406,21 +2492,35 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
             Some(id)
         }
     };
+    let bounds = request["startAt"].as_i64().zip(request["endAt"].as_i64());
+    let mut from = options.from;
+    let mut to = options.to;
     if !request["startAt"].is_null() || !request["endAt"].is_null() {
-        if request["startAt"]
-            .as_i64()
-            .zip(request["endAt"].as_i64())
-            .is_none_or(|(start, end)| start >= end)
-        {
+        let Some((start, end)) = bounds.filter(|(start, end)| start < end) else {
             return json!({"status":"unavailable","complete":false,"message":"用量时间范围无效"});
-        }
+        };
+        let Some((first, last)) =
+            DateTime::from_timestamp_millis(start).zip(DateTime::from_timestamp_millis(end - 1))
+        else {
+            return json!({"status":"unavailable","complete":false,"message":"用量时间范围无效"});
+        };
+        let first = first.with_timezone(&Local).date_naive();
+        let last = last.with_timezone(&Local).date_naive();
+        from = Some(from.map_or(first, |day| day.max(first)));
+        to = Some(to.map_or(last, |day| day.min(last)));
     }
     let storage = provider_cache::storage_dir(home, &settings);
     let use_token_snapshot = request["tokenSnapshot"] == true && !options.include_activity;
+    let today = Local::now().date_naive();
+    let historical_days = from
+        .filter(|day| use_token_snapshot && *day < today - Days::days(RETENTION_DAYS - 1))
+        .map(|day| (day, to.unwrap_or(today)))
+        .filter(|(from, to)| from <= to);
     let (snapshot, processing, live_attributions) = match cached_snapshot(
         home,
         settings,
         use_token_snapshot,
+        historical_days,
         Some(&request["liveReceipts"]),
     ) {
         Ok(result) => result,
@@ -2431,8 +2531,12 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
         processing,
         request["activityPage"].as_u64().unwrap_or(1).clamp(1, 24) as usize,
         request["activityRevision"].as_i64(),
-        request["startAt"].as_i64().zip(request["endAt"].as_i64()),
+        bounds,
     );
+    if historical_days.is_some() && !snapshot.token_reader {
+        response["status"] = json!("partial");
+        response["complete"] = json!(false);
+    }
     super::legacy_summary::attach(&mut response, &storage, options, request);
     response["tokenReader"] = json!(if snapshot.token_reader {
         "sqlite"
@@ -2443,11 +2547,7 @@ fn query_with_settings(home: &Path, options: &Query, request: &Value, settings: 
         response["tokenSnapshotError"] = json!(error);
     }
     if let Some(session) = scope_session {
-        response["scopedUsage"] = snapshot.scoped_usage(
-            &session,
-            options,
-            request["startAt"].as_i64().zip(request["endAt"].as_i64()),
-        );
+        response["scopedUsage"] = snapshot.scoped_usage(&session, options, bounds);
     }
     response["liveAttributions"] = live_attributions;
     if request["includeActivity"] != true {
@@ -2480,7 +2580,7 @@ fn query_executions_with_settings(home: &Path, request: &Value, settings: PathBu
             return json!({"status":"unavailable","complete":false,"message":error.to_string()});
         }
     };
-    match cached_snapshot(home, settings, false, None) {
+    match cached_snapshot(home, settings, false, None, None) {
         Ok((snapshot, processing, _)) => {
             let now = if snapshot.ready {
                 snapshot.updated_at
@@ -2498,6 +2598,7 @@ fn cached_snapshot(
     home: &Path,
     settings: PathBuf,
     use_token_snapshot: bool,
+    historical_days: Option<(NaiveDate, NaiveDate)>,
     live_receipts: Option<&Value>,
 ) -> Result<(Arc<Snapshot>, bool, Value), Value> {
     let Ok(mut homes) = homes().lock() else {
@@ -2537,6 +2638,7 @@ fn cached_snapshot(
         let storage_dir = provider_cache::storage_dir(home, &settings);
         let cache = Arc::new(Mutex::new(Cache {
             settings_path: settings.clone(),
+            historical_days: None,
             index: Some(Index {
                 use_token_snapshot,
                 settings_path: Some(settings.clone()),
@@ -2568,29 +2670,45 @@ fn cached_snapshot(
         drop(state);
         drop(homes);
         clear(home);
-        return cached_snapshot(home, settings, use_token_snapshot, live_receipts);
+        return cached_snapshot(
+            home,
+            settings,
+            use_token_snapshot,
+            historical_days,
+            live_receipts,
+        );
     }
     state.touched = Instant::now();
     if let Err(error) = ensure_provider_capture(home, &state.settings_path) {
         return Err(json!({"status":"unavailable","complete":false,"message":error.to_string()}));
     }
+    let scope_changed = state.historical_days != historical_days;
+    if scope_changed && state.active {
+        return Ok((Arc::new(Snapshot::default()), true, Value::Null));
+    }
     if !state.active
-        && state
-            .refreshed
-            .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL)
+        && (scope_changed
+            || state
+                .refreshed
+                .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL))
     {
-        let mut index = state.index.take().unwrap_or_else(|| Index {
-            use_token_snapshot,
-            settings_path: Some(state.settings_path.clone()),
-            storage_dir: Some(provider_cache::storage_dir(home, &state.settings_path)),
-            ..Index::default()
-        });
-        state.active = true;
         let shared = cache.clone();
         let home = home.to_owned();
         match std::thread::Builder::new()
             .name("rollout-history".into())
             .spawn(move || {
+                let mut index = {
+                    let Ok(mut state) = shared.lock() else {
+                        return;
+                    };
+                    state.index.take().unwrap_or_else(|| Index {
+                        use_token_snapshot,
+                        settings_path: Some(state.settings_path.clone()),
+                        storage_dir: Some(provider_cache::storage_dir(&home, &state.settings_path)),
+                        ..Index::default()
+                    })
+                };
+                index.historical_days = historical_days;
                 let snapshot =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| index.update(&home)));
                 if let Ok(mut state) = shared.lock() {
@@ -2602,10 +2720,15 @@ fn cached_snapshot(
                     state.refreshed = Some(Instant::now());
                 }
             }) {
-            Ok(worker) => state.worker = Some(worker),
+            Ok(worker) => {
+                if scope_changed {
+                    state.historical_days = historical_days;
+                    state.snapshot = Arc::new(Snapshot::default());
+                }
+                state.active = true;
+                state.worker = Some(worker);
+            }
             Err(error) => {
-                state.active = false;
-                state.refreshed = Some(Instant::now());
                 return Err(
                     json!({"status":"unavailable","complete":false,"message":error.to_string()}),
                 );
@@ -2669,10 +2792,6 @@ fn discover(home: &Path, cold_start: bool, errors: &mut usize) -> Vec<PathBuf> {
                     pending.push(entry.path());
                 }
             } else if kind.is_file() && log_file(&entry.path()) {
-                if files.len() >= MAX_FILES {
-                    *errors += 1;
-                    continue;
-                }
                 match fs::canonicalize(entry.path()) {
                     Ok(path) if path.starts_with(home) => {
                         // 修改时间只用于冷启动排序；读取时仍校验路径和文件身份。
@@ -2695,6 +2814,24 @@ fn discover(home: &Path, cold_start: bool, errors: &mut usize) -> Vec<PathBuf> {
     files.into_iter().map(|(_, path)| path).collect()
 }
 
+#[cfg(test)]
+#[test]
+fn discovery_preserves_sources_after_the_old_file_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(root.path()).unwrap();
+    for directory in ["sessions", "archived_sessions"] {
+        let directory = home.join(directory);
+        fs::create_dir(&directory).unwrap();
+        for index in 0..2050 {
+            File::create(directory.join(format!("rollout-{index}.jsonl"))).unwrap();
+        }
+    }
+    let mut errors = 0;
+    let sources = discover(&home, true, &mut errors);
+    assert_eq!(sources.len(), 4100);
+    assert_eq!(errors, 0);
+}
+
 impl Index {
     fn supplement_legacy_evidence(&mut self, settings: &Path, snapshot: &mut Snapshot) {
         // 每轮只读重建补证；不写入请求缓存，删除文件即可撤销，改写身份本轮索引内不再信任。
@@ -2706,26 +2843,9 @@ impl Index {
                 records: Vec<LegacyProviderEvidence>,
             }
             let path = settings.with_file_name("usage-provider-evidence.json");
-            let metadata = match fs::symlink_metadata(&path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Ok(json!({"status":"absent"}));
-                }
-                other => other?,
+            let Some(document) = read_evidence_document::<Document>(&path)? else {
+                return Ok(json!({"status":"absent"}));
             };
-            anyhow::ensure!(metadata.is_file(), "evidence type");
-            let stamp = |m: &fs::Metadata| (m.len(), m.modified().ok(), file_identity(m));
-            let file = File::open(&path)?;
-            anyhow::ensure!(
-                stamp(&file.metadata()?) == stamp(&metadata),
-                "evidence replaced"
-            );
-            let mut input = BufReader::new(file).take(metadata.len());
-            let document: Document = serde_json::from_reader(&mut input)?;
-            anyhow::ensure!(
-                input.limit() == 0
-                    && stamp(&fs::symlink_metadata(&path)?) == stamp(&metadata),
-                "evidence changed"
-            );
             anyhow::ensure!(document.version == 1, "evidence version");
             let mut records = HashMap::new();
             let mut invalid = 0usize;
@@ -2800,6 +2920,13 @@ impl Index {
                 (0usize, 0usize, 0usize, 0usize);
             let mut sources = BTreeMap::<String, usize>::new();
             for event in &mut snapshot.events {
+                if self
+                    .request_evidence
+                    .deferred_rollout_events
+                    .contains(&event.id)
+                {
+                    continue;
+                }
                 let id: String = event.id.iter().map(|byte| format!("{byte:02x}")).collect();
                 let direct = records.get(&id).and_then(Option::as_ref);
                 // 只兼容明确复制头形成的旧身份，两端唯一且完整签名一致；不借父供应商推断。
@@ -2933,6 +3060,9 @@ impl Index {
     fn update_with_request_log(&mut self, home: &Path, request_log: &Path) -> Snapshot {
         let started = Instant::now();
         let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
+        let (projection_start, projection_end) = self
+            .historical_days
+            .map_or((cutoff, None), |(from, to)| (from, Some(to)));
         let mut snapshot = Snapshot::default();
         let mut cache_available = true;
         let mut cache_opened = false;
@@ -2997,7 +3127,7 @@ impl Index {
         snapshot.provider_names = self.provider_names.clone();
         let mut seen = HashMap::new();
         let mut tools = BTreeMap::new();
-        let mut incomplete_native_sessions = HashSet::new();
+        let mut incomplete_rollout_sessions = HashSet::new();
         if self.use_token_snapshot && self.token_runtime.is_none() {
             match token_checkpoint::Runtime::open(home, self.storage_dir.as_deref().unwrap_or(home)) {
                 Ok(runtime) => {
@@ -3009,10 +3139,15 @@ impl Index {
         }
         if let Some(runtime) = &mut self.token_runtime {
             let paths = discover(home, self.files.is_empty(), &mut snapshot.errors);
-            match runtime.refresh(paths, cutoff, &mut self.files, &mut snapshot) {
+            match runtime.refresh(
+                paths,
+                (projection_start, projection_end),
+                &mut self.files,
+                &mut snapshot,
+            ) {
                 Ok(incomplete) => {
                     snapshot.token_reader = true;
-                    incomplete_native_sessions = incomplete;
+                    incomplete_rollout_sessions = incomplete;
                 }
                 Err(error) => {
                     // SQLite 失败时明确回到原始文件，不混合两种来源的半成品。
@@ -3044,7 +3179,7 @@ impl Index {
                 budget.replace(previous_usage, index_budget::Usage::default());
                 let read = state.read_with_budget(&path, cutoff, &mut budget);
                 if !matches!(&read, Ok(true)) || state.issues != 0 {
-                    state.mark_incomplete_scope(&path, &mut incomplete_native_sessions);
+                    state.mark_incomplete_scope(&path, &mut incomplete_rollout_sessions);
                 }
                 match read {
                     Err(_) => {
@@ -3162,7 +3297,13 @@ impl Index {
                 }
             }
             for event in &state.events {
-                if event.date < cutoff {
+                if event.date
+                    < if snapshot.token_reader {
+                        projection_start
+                    } else {
+                        cutoff
+                    }
+                {
                     continue;
                 }
                 if let Some(&position) = seen.get(&event.id) {
@@ -3200,9 +3341,20 @@ impl Index {
                     tools.insert((tool.call.session.clone(), tool.id.clone()), tool.clone());
                 }
             }
-            snapshot
-                .execution_calls
-                .extend(state.execution_calls.iter().cloned());
+            let start = snapshot.execution_calls.len();
+            snapshot.execution_calls.extend_from_slice(&state.execution_calls);
+            if state.execution_detail_bytes != 0
+                && let Some(stamp) = state.stamp
+                && let Some(header) = state.execution_header
+            {
+                snapshot.execution_sources.push(execution_detail::Source {
+                    calls: start..snapshot.execution_calls.len(),
+                    path: path.clone(),
+                    stamp,
+                    header,
+                    committed_end: state.offset,
+                });
+            }
         }
         // 真正有独立头部的会话不是另一个会话的别名。
         for state in self
@@ -3524,12 +3676,28 @@ impl Index {
                 || event.context_conflicts.any()
         });
         self.request_evidence.refresh(request_log);
+        let aliases = RequestSessionAliases::new(&snapshot.aliases);
+        self.request_evidence.deferred_rollout_events.clear();
+        if snapshot.token_reader && !incomplete_rollout_sessions.is_empty() {
+            // 关联源有缺口时暂停补证，不改变可读副本的计量，也不写拒绝。
+            let gaps: HashSet<_> = incomplete_rollout_sessions
+                .iter()
+                .filter_map(|session| aliases.resolve(session))
+                .collect();
+            self.request_evidence
+                .deferred_rollout_events
+                .extend(snapshot.events.iter().filter_map(|event| {
+                    aliases
+                        .resolve(&event.session)
+                        .is_some_and(|session| gaps.contains(&session))
+                        .then_some(event.id)
+                }));
+        }
         let captured = self.request_evidence.supplement_captured(
             &snapshot.events,
             &snapshot.aliases,
             &self.provider_cache,
         );
-        let aliases = RequestSessionAliases::new(&snapshot.aliases);
         let mut observations =
             HashMap::<String, (&SessionModelObservation, bool, bool, bool)>::new();
         let mut unavailable_session_models = HashSet::new();
@@ -3633,11 +3801,15 @@ impl Index {
             } else if scan_complete {
                 native_endpoints::ScanCoverage::Complete
             } else {
-                native_endpoints::ScanCoverage::Partial(&incomplete_native_sessions)
+                native_endpoints::ScanCoverage::Partial(&incomplete_rollout_sessions)
             },
         );
         self.supplement_legacy_evidence(&settings, &mut snapshot);
-        self.supplier_evidence.supplement(&settings, &mut snapshot);
+        self.supplier_evidence.supplement(
+            &settings,
+            &mut snapshot,
+            &self.request_evidence.deferred_rollout_events,
+        );
         let writes = self
             .provider_cache
             .save(&self.request_evidence.verified, &current_aliases);
@@ -4190,19 +4362,21 @@ impl FileState {
                 .timestamp
                 .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
             {
+                let position = execution_detail::Position::at_end(self.offset, line.len());
+                let recent = at.with_timezone(&Local).date_naive() >= executions::retention_start(now);
+                let at = at.timestamp_millis();
                 if item.is_output() || item.is_poll() {
-                    executions::accept_receipt(self, &item, at.timestamp_millis(), now);
-                } else if at.with_timezone(&Local).date_naive() >= executions::retention_start(now)
-                {
+                    executions::accept_receipt(self, &item, at, now, position);
+                } else if recent {
                     if !self.skip_executions
                         && let Some(call) = executions::Observation::capture(
                             &item,
                             &self.session,
-                            at.timestamp_millis(),
+                            at,
                             now,
                         )
                     {
-                        executions::push(self, call);
+                        executions::push(self, call.with_position(position, now));
                     } else {
                         self.execution_truncated = true;
                     }
@@ -4360,6 +4534,10 @@ impl FileState {
                     self.invalid_counts = true;
                     self.issues += 1;
                     return;
+                }
+                if self.execution_header.is_none() {
+                    self.execution_header =
+                        execution_detail::Position::at_end(self.offset, line.len());
                 }
                 self.session = id;
                 self.role = role.into();

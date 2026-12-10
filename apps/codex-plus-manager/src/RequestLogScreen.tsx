@@ -219,6 +219,18 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expa
         {running ? (
           <span className="request-log-status running" role="cell">
             {t("运行中")}
+            <button
+              className="cx-link-button"
+              onClick={(event) => {
+                event.stopPropagation();
+                void invoke<{ status: string; message: string }>("cancel_request_log_live", { id: entry.id });
+              }}
+              style={{ marginLeft: 6, fontSize: 11 }}
+              title={t("主动中断这条正在等待或流式中的请求")}
+              type="button"
+            >
+              {t("取消")}
+            </button>
           </span>
         ) : (
           <span
@@ -240,6 +252,9 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expa
         </span>
         <span className="request-log-ellipsis" role="cell" title={entry.upstreamModel ? `${model} → ${upstream}` : model}>
           {isImageRequest(entry) ? <em className="request-log-kind">{t("生图")}</em> : null}
+          {entry.usage?.serviceTier === "priority" || entry.usage?.serviceTier === "fast" ? (
+            <em className="request-log-kind" title={t("实际按 Fast（priority）档位返回")}>Fast</em>
+          ) : null}
           {model || "-"}
           {entry.upstreamModel && entry.upstreamModel !== entry.model ? (
             <small> → {upstream}</small>
@@ -506,6 +521,16 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
     }
   };
 
+  // 报问题要附日志片段：直接在文件管理器里显示日志文件（#3567）。
+  const revealLog = async (kind: "request" | "diagnostic") => {
+    try {
+      const result = await invoke<{ status: Status; message: string }>("reveal_log_file", { kind });
+      if (result.status !== "ok") setError(t(result.message));
+    } catch (cause) {
+      setError(t(errorText(cause)));
+    }
+  };
+
   const sessions = useMemo(() => {
     const found = new Map<string, { id: string; title: string; count: number }>();
     for (const entry of entries) {
@@ -645,6 +670,8 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
           </button>
         )}
         <Menu>
+          <MenuItem onClick={() => void revealLog("request")}>{t("显示请求日志文件")}</MenuItem>
+          <MenuItem onClick={() => void revealLog("diagnostic")}>{t("显示诊断日志文件")}</MenuItem>
           <MenuItem danger disabled={clearing || entries.length === 0} onClick={() => void clearLogs()}>{t("清空日志")}</MenuItem>
         </Menu>
       </CxToolbar>

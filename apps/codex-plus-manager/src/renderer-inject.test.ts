@@ -2189,7 +2189,7 @@ function marketplacePatchRuntime(renderer: string, patchSucceeds: boolean): Mark
 }
 
 /** 取出共用的 module loader，用假时钟驱动它的失败冷却。 */
-function moduleLoaderRuntime(renderer: string) {
+function moduleLoaderRuntime(renderer: string, rspackRuntime: unknown = null) {
   const start = renderer.indexOf("  // issue #1960：失败必须被记住。");
   const end = renderer.indexOf("\n  async function loadOptionalCodexAppModule(", start);
   assert.ok(start >= 0 && end > start, "loadCodexAppModule not found in renderer-inject.js");
@@ -2205,6 +2205,8 @@ function moduleLoaderRuntime(renderer: string) {
     "codexAppAssetUrl",
     "codexAppAssetUrlFromScriptText",
     "Date",
+    "codexRspackRuntime",
+    "codexRspackModuleBag",
     `${source}\nreturn loadCodexAppModule;`,
   );
   const load = factory(
@@ -2219,6 +2221,8 @@ function moduleLoaderRuntime(renderer: string) {
       return "";
     },
     { now: () => clock },
+    async () => rspackRuntime,
+    (runtime: { bag: unknown }) => runtime.bag,
   ) as (namePart: string) => Promise<unknown>;
 
   const attempt = async (namePart = "vscode-api-") => {
@@ -2228,7 +2232,7 @@ function moduleLoaderRuntime(renderer: string) {
       /* 预期失败 */
     }
   };
-  return { attempt, sweeps: () => sweeps, advance: (ms: number) => { clock += ms; } };
+  return { attempt, load, sweeps: () => sweeps, advance: (ms: number) => { clock += ms; } };
 }
 
 describe("renderer injection codex app module loader", () => {
@@ -2265,6 +2269,17 @@ describe("renderer injection codex app module loader", () => {
 
     // 两个前缀各自试了一次；第三次命中 vscode-api- 自己的冷却。
     assert.equal(loader.sweeps(), 2);
+  });
+
+  // Codex 26.1201 换成 rspack：前缀全部落空时改用运行时模块缓存拼成的模块袋，
+  // 不再扫 asset 文本，也不记失败（异步分块加载后要能看到新模块）。
+  it("falls back to the rspack module bag without sweeping assets or recording failures", async () => {
+    const bag = { "TL6G:O1": { dispatchMessage() {}, subscribe() {} } };
+    const loader = moduleLoaderRuntime(await rendererSource, { bag });
+
+    for (let i = 0; i < 5; i += 1) assert.equal(await loader.load("app-shared-"), bag);
+    assert.equal(await loader.load("setting-storage-"), bag);
+    assert.equal(loader.sweeps(), 0);
   });
 });
 
@@ -3197,7 +3212,7 @@ describe("拓展接口层", () => {
     }
     assert.ok(routes.includes("/usage/history"), "只读用量历史应开放给拓展");
     assert.ok(routes.includes("/usage/executions"), "工具分类元数据应开放给拓展");
-    assert.ok(!routes.includes("/usage/execution-detail"), "工具原文须独立授权，不能随元数据开放");
+    assert.ok(routes.includes("/usage/execution-detail"), "独立授权的工具原文应开放给拓展");
     assert.ok(routes.includes("/usage/archive"), "固定 schema 的独立消费者封存应开放给拓展");
     assert.ok(routes.includes("/diagnostics/log"), "诊断上报应保持开放");
     assert.ok(routes.includes("/cdp/targets"), "CDP 页面列表应开放给拓展");
@@ -3220,11 +3235,10 @@ describe("拓展接口层", () => {
     const routeType = declarations.match(/type CodexPlusExtensionRoute\s*=([\s\S]*?);/);
     assert.ok(routeType, "找不到公开路由类型");
     const declared = Array.from(routeType[1].matchAll(/"([^"]+)"/g), ([, route]) => route);
-    for (const route of ["/usage/history", "/usage/archive", "/usage/executions"]) {
+    for (const route of ["/usage/history", "/usage/archive", "/usage/executions", "/usage/execution-detail"]) {
       assert.ok(routes.includes(route), `${route} 未开放`);
       assert.ok(declared.includes(route), `${route} 缺少公开类型`);
     }
-    assert.ok(!declared.includes("/usage/execution-detail"), "未开放的原文接口不应声明为公开类型");
   });
 
   it("接口对象在 IIFE 收尾前挂载", async () => {
@@ -3843,22 +3857,30 @@ describe("Codex++ 设置页按设置项清单生成", () => {
     const page = await settingsCatalogRuntime(async (path) => {
       if (path === "/settings/catalog") return catalog;
       requests.push(path);
-      if (requests.length === 1) return { status: "ok", bytes: 1572864, directory: "example/usage-history" };
+      if (requests.length === 1) return { status: "ok", bytes: 1572864, indexBytes: 1048576, directory: "example/usage-history" };
       throw new Error("storage unavailable");
     });
     await page.load();
     assert.match(page.sections(), /data-codex-plus-usage-storage/);
+    assert.match(page.sections(), /data-usage-index-bytes/);
     assert.equal(requests.length, 0);
-    const bytes = { textContent: "" }, directory = { textContent: "" };
+    const bytes = { textContent: "" }, index = { textContent: "" }, directory = { textContent: "" };
+    const nodes = new Map([
+      ["[data-usage-storage-bytes]", bytes],
+      ["[data-usage-index-bytes]", index],
+      ["[data-usage-storage-directory]", directory],
+    ]);
     const details = {
       dataset: {},
-      querySelector: (selector: string) => selector === "[data-usage-storage-bytes]" ? bytes : directory,
+      querySelector: (selector: string) => nodes.get(selector),
     };
     await page.loadUsageStorage(details);
     assert.equal(bytes.textContent, `${(1.5).toLocaleString()} MiB`);
+    assert.equal(index.textContent, "（索引 1 MiB）");
     assert.equal(directory.textContent, "example/usage-history");
     await page.loadUsageStorage(details);
     assert.equal(bytes.textContent, "读取失败");
+    assert.equal(index.textContent, "");
     assert.equal(directory.textContent, "storage unavailable");
     assert.deepEqual(details.dataset, {});
     assert.deepEqual(requests, ["/settings/usage-history-storage", "/settings/usage-history-storage"]);
@@ -5126,7 +5148,7 @@ describe("图标栏按钮的悬浮提示", () => {
     return new Function("document", `${text.slice(start, end)}\nreturn codexPlusNativeTooltipClass;`)({ styleSheets: [] }) as (sheets: unknown[]) => string;
   }
 
-  it("按独有的变体规则找出原生提示样式类，规则嵌在分组里也能找到", async () => {
+  it("按独有的变体规则找出原生提示样式类，兼容旧版 _Tooltip_ 与新版 Tooltip- 及无引号属性", async () => {
     const find = await finder();
     const sheets = [
       { get cssRules(): never { throw new Error("跨域样式表不可读"); } },
@@ -5136,6 +5158,16 @@ describe("图标栏按钮的悬浮提示", () => {
       ] }] },
     ];
     assert.equal(find(sheets), "_Tooltip_11i4f_2");
+
+    // 新版 Codex（rspack，#3573）类名去掉前导下划线并用短横线连接，且属性选择器无引号。
+    const findRspack = await finder();
+    const rspackSheets = [
+      { cssRules: [
+        { selectorText: ".Tooltip-BvnB3t" },
+        { selectorText: ".Tooltip-BvnB3t[data-side=bottom][data-default-side-offset=true]" },
+      ] },
+    ];
+    assert.equal(findRspack(rspackSheets), "Tooltip-BvnB3t");
   });
 
   it("找不到时返回空串（走兜底样式），且不缓存失败结果", async () => {
@@ -5146,7 +5178,7 @@ describe("图标栏按钮的悬浮提示", () => {
     assert.equal(find([]), "_Tooltip_ab_9");
   });
 
-  it("按钮不用 title（会弹系统提示），改挂自绘提示；兜底样式与提升层级齐全", async () => {
+  it("按钮不用 title（会弹系统提示），改挂自绘提示；兜底样式复用原生 tooltip 令牌与提升层级齐全", async () => {
     const text = await source();
     const create = text.slice(text.indexOf("  function createCodexPlusRailButton("), text.indexOf("  const codexPlusRailTooltipDelayMs"));
     assert.doesNotMatch(create, /setAttribute\("title"/);
@@ -5154,6 +5186,8 @@ describe("图标栏按钮的悬浮提示", () => {
     assert.match(text, /markCodexPlusExtensionNode\(wrapper, "builtin-rail-tooltip"\)/, "提示节点必须带拓展标记，否则触发扫描自喂循环");
     const style = await readFile(new URL("../../../assets/inject/renderer-inject/10-style.js", import.meta.url), "utf8");
     assert.match(style, /\.codex-plus-rail-tooltip-fallback \{/);
+    assert.match(style, /--tooltip-background-color/);
+    assert.match(style, /--tooltip-text-color/);
   });
 });
 
@@ -5672,5 +5706,86 @@ describe("app-server 连接 scope 缓存回退", () => {
     assert.equal(env.waits.length, 1);
     assert.equal(env.state().last, freshScope); // 坏 scope 不会留在缓存里
     assert.notEqual(env.state().last, staleScope);
+  });
+
+  it("扫不到 manager 原子时回退复用已登记的原生客户端（#3577）", async () => {
+    const source = await readFile(
+      new URL("../../../assets/inject/renderer-inject/91-extension-runtime.js", import.meta.url), "utf8",
+    );
+    const body = source.slice(source.indexOf("  const codexPlusAppServerModuleHints"),
+      source.indexOf("  function installCodexThreadContextObserver"))
+      .replaceAll("await import(url)", "await importModule(url)");
+    const nativeClient = { hostId: "local", disposed: false, sendRequest: async () => ({ ok: true }) };
+    const win = {
+      __codexPlusNativeHostClients: new Map([
+        ["local", { hostId: "local", getterBound: false, ref: { deref: () => nativeClient } }],
+      ]),
+    };
+    const scope = { get: () => null };
+    const getClient = new Function(
+      "window", "codexPlusFindAppScope", "codexPlusInjectionStillCurrent", "document", "importModule",
+      "loadOptionalCodexAppModule", "codexAppAssetCandidateUrls", "sendCodexPlusDiagnostic",
+      "codexRspackRuntime", "codexRspackModulesWithSource", "setTimeout",
+      `let codexPlusLastAppScope = null;
+       let codexPlusManagerAtom = null;
+       ${body}
+       return codexPlusAppServerClient;`,
+    )(
+      win,
+      () => scope,
+      () => true,
+      { scripts: [] },
+      async () => ({}),
+      async () => null,
+      () => [],
+      () => {},
+      async () => null,
+      () => [],
+      (fn: () => void) => { fn(); return 0; },
+    ) as (hostId?: string) => Promise<unknown>;
+    assert.equal(await getClient("local"), nativeClient);
+  });
+});
+
+describe("Codex 侧注入设置项英文词表覆盖（#3335）", () => {
+  it("enhancement-settings.json 中全部分组、设置项、内置拓展与行内输入均提供英文文案字段", async () => {
+    const catalog = JSON.parse(await readFile(settingsCatalogUrl, "utf8")) as {
+      groups?: Array<{ id: string; title?: string; titleEn?: string; description?: string; descriptionEn?: string }>;
+      items?: Array<{
+        key: string;
+        title?: string;
+        titleEn?: string;
+        description?: string;
+        descriptionEn?: string;
+        descriptionWhenEnhancementsOn?: string;
+        descriptionWhenEnhancementsOnEn?: string;
+        codexInputs?: Array<{ id: string; label?: string; labelEn?: string; hint?: string; hintEn?: string }>;
+      }>;
+      builtins?: Array<{ id: string; title?: string; titleEn?: string; description?: string; descriptionEn?: string }>;
+    };
+    const hasCjk = (value: string) => /[\u4e00-\u9fff]/.test(value);
+    const missing: string[] = [];
+    const check = (who: string, zh?: string, en?: string) => {
+      if (!zh || !hasCjk(zh)) return;
+      if (!en || !en.trim() || hasCjk(en)) missing.push(`${who}: ${zh}`);
+    };
+    for (const group of catalog.groups ?? []) {
+      check(`group:${group.id}.title`, group.title, group.titleEn);
+      check(`group:${group.id}.description`, group.description, group.descriptionEn);
+    }
+    for (const item of catalog.items ?? []) {
+      check(`item:${item.key}.title`, item.title, item.titleEn);
+      check(`item:${item.key}.description`, item.description, item.descriptionEn);
+      check(`item:${item.key}.descriptionWhenEnhancementsOn`, item.descriptionWhenEnhancementsOn, item.descriptionWhenEnhancementsOnEn);
+      for (const input of item.codexInputs ?? []) {
+        check(`input:${input.id}.label`, input.label, input.labelEn);
+        check(`input:${input.id}.hint`, input.hint, input.hintEn);
+      }
+    }
+    for (const builtin of catalog.builtins ?? []) {
+      check(`builtin:${builtin.id}.title`, builtin.title, builtin.titleEn);
+      check(`builtin:${builtin.id}.description`, builtin.description, builtin.descriptionEn);
+    }
+    assert.deepEqual(missing, [], `以下 enhancement-settings.json 条目缺少英文文案：\n${missing.join("\n")}`);
   });
 });

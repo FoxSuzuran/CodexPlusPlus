@@ -7,7 +7,9 @@ const root = path.resolve(__dirname, "..");
 const source = fs.readFileSync(path.join(root, "assets/inject/renderer-inject.js"), "utf8");
 function functions(script) {
   const selector = script.match(/^  const scanRelevantBaseSelector = \[[^]*?^  \]\.join\(", "\);$/m)?.[0] ?? "";
+  const virtualized = ["isVirtualizedTurnMutation"].filter(name => script.includes(`function ${name}(`));
   return [selector, ...["isExtensionUiNode", "scanRelevantSelector", "nodeSelfOrAncestorMatchesScanRelevance",
+    ...virtualized,
     "isScanRelevantNode", "isChatContentMutation", "shouldScheduleScan",
     "nodeOrAncestorLooksLikeCodexUserBubble", "nodeLooksLikeCodexUserBubble"].map(name => {
     const match = script.match(new RegExp(`^  function ${name}\\([^]*?^  \\}`, "m"));

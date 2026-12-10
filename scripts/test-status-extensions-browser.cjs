@@ -105,7 +105,8 @@ async function main() {
               "proxy clears stale metadata and errors");
             runtime.api.state.requests = [];
             runtime.api.render();
-            check(node.dataset.hidden === "true", "proxy hides on idle");
+            check(node.dataset.idle === "true" && node.dataset.hidden === "false",
+              "proxy reserves the same line between requests");
             runtime.api.state.requests = [{ threadId, phase: "waiting" }];
             runtime.api.render();
             check(node.dataset.hidden === "false" && node.dataset.phase === "waiting",
@@ -174,10 +175,58 @@ async function main() {
         amounts: [first.textContent, second.textContent, third.textContent].map(value => value.match(/\d+/)?.[0]) };
     }, fs.readFileSync(path.join(root, "assets/extensions/usage-statusline/statusline.js"), "utf8"));
     assert.deepEqual(turnBadges, { steadyWrites: 0, firstReused: true, secondReused: true, amounts: ["120", "240", "360"] });
+    await page.setContent(`<html lang="zh"><body><main data-app-shell-active-page="true">
+      ${Array.from({ length: 600 }, (_, i) => `<section data-content-search-turn-key="turn-${i}">
+        <div class="turn-action-controls"><span data-assistant-message-sent-time>12:00</span></div>
+      </section>`).join("")}
+      <div data-codex-composer-root data-composer-placement="thread">
+        <div data-above-composer-conversation-id="12345678-1234-1234-1234-123456789abc"></div>
+        <div data-composer-surface-variant="default"><textarea></textarea></div>
+      </div>
+    </main></body></html>`);
+    const usagePolling = await page.evaluate(script => {
+      const source = new Function("window", "clearTimeout", `${script}
+        return { tick: codexPlusUsageTick, host: codexPlusUsageHost, state: codexPlusUsageState };
+      `);
+      const { tick, host, state } = source({ setTimeout: () => 1 }, () => {});
+      const id = "12345678-1234-1234-1234-123456789abc";
+      const events = [{ t: new Date().toISOString(), turn_id: "turn-599", input_tokens: 80, output_tokens: 20 }];
+      host.call = async route => route === "/thread-usage-live"
+        ? { status: "ok", events }
+        : { status: "ok", entries: [] };
+      state.threadId = id;
+      state.running = true;
+      const main = document.querySelector("main");
+      const query = main.querySelectorAll.bind(main);
+      let scans = 0;
+      main.querySelectorAll = selector => {
+        if (selector === ".turn-action-controls") scans++;
+        return query(selector);
+      };
+      const badge = () => main.querySelector('[data-content-search-turn-key="turn-599"] [data-codex-plus-turn-usage]');
+      return (async () => {
+        await tick();
+        const first = badge();
+        const saved = state.turnUsage.get(id);
+        scans = 0;
+        for (let i = 0; i < 8; i++) await tick();
+        const unchanged = { scans, reusedCache: state.turnUsage.get(id) === saved };
+        events[0].output_tokens = 40;
+        await tick();
+        const updatedLabel = badge().textContent;
+        const host = first.parentElement;
+        const rebuilt = host.cloneNode(false);
+        rebuilt.innerHTML = "<span data-assistant-message-sent-time>12:00</span>";
+        host.replaceWith(rebuilt);
+        await tick();
+        return { ...unchanged, updatedLabel, rebuiltLabel: badge().textContent, attached: rebuilt.contains(badge()) };
+      })();
+    }, fs.readFileSync(path.join(root, "assets/extensions/usage-statusline/statusline.js"), "utf8"));
+    assert.deepEqual(usagePolling, { scans: 8, reusedCache: true, updatedLabel: "120 tokens", rebuiltLabel: "120 tokens", attached: true });
     assert.deepEqual(pageErrors, []);
     fs.writeFileSync(path.join(root, "target/temp/v220-status-extensions-browser-result.json"),
-      JSON.stringify({ ...result, turnBadges, browser: browser.version(), pageErrors }, null, 2) + "\n");
-    console.log(JSON.stringify({ ...result, turnBadges }));
+      JSON.stringify({ ...result, turnBadges, usagePolling, browser: browser.version(), pageErrors }, null, 2) + "\n");
+    console.log(JSON.stringify({ ...result, turnBadges, usagePolling }));
   } finally {
     await browser.close();
   }

@@ -801,10 +801,6 @@
       codexPlusUsageBuild(node);
       codexPlusUsageState.lastFingerprint = "";
     }
-    const parts = Object.fromEntries(["speed", "ttft", "cache", "context"].map((key) => [
-      key, { value: node.querySelector(`[data-usage="${key}"] .codex-plus-usage-value`) },
-    ]));
-    parts.ring = node.querySelector('[data-usage="context"] circle:last-child');
     const text = codexPlusUsageText();
     const format = (value) => (value === null || value === undefined || Number.isNaN(value) ? "--" : value);
     const speedDisplay = codexPlusUsageSpeedDisplay(snapshot);
@@ -829,7 +825,7 @@
     const cacheCounts = snapshot?.cacheCounts ? formatCounts(snapshot.cacheCounts.cached, snapshot.cacheCounts.input) : "";
     const contextCounts = snapshot?.contextTokens != null && contextWindow > 0 ? formatCounts(snapshot.contextTokens, contextWindow) : "";
     // 指纹一样就不写 DOM：每秒一次无意义赋值会让 Codex 的 MutationObserver 空转。
-    const fingerprint = [speed, speedDisplay.source, firstToken, callTps, outputThroughput, cache, context, stale, cacheCounts, contextCounts].join("|");
+    const fingerprint = [text.aria, speed, speedDisplay.source, firstToken, callTps, outputThroughput, cache, context, stale, cacheCounts, contextCounts].join("|");
     if (fingerprint === codexPlusUsageState.lastFingerprint) return;
     codexPlusUsageState.lastFingerprint = fingerprint;
 
@@ -837,12 +833,13 @@
       ["speed", text.speed(speed, speedDisplay.source)], ["ttft", text.ttft(firstToken === "--" ? "—" : firstToken)],
       ["cache", text.cache(cache)], ["context", text.context(context)],
     ]) {
-      const label = parts[part].value;
+      const label = node.querySelector(`[data-usage="${part}"] .codex-plus-usage-value`);
       if (label.textContent !== value) label.textContent = value;
     }
-    if (parts.ring) {
+    const ring = node.querySelector('[data-usage="context"] circle:last-child');
+    if (ring) {
       const filled = snapshot?.context == null ? 0 : Math.min(1, snapshot.context / 100) * codexPlusUsageRingCircumference;
-      parts.ring.setAttribute("stroke-dasharray", `${filled.toFixed(2)} ${codexPlusUsageRingCircumference}`);
+      ring.setAttribute("stroke-dasharray", `${filled.toFixed(2)} ${codexPlusUsageRingCircumference}`);
     }
     node.dataset.stale = String(stale);
     node.setAttribute("title", [
@@ -926,13 +923,14 @@
     const id = codexPlusUsageValidThreadId(threadId);
     if (!id) return null;
     const current = codexPlusUsageState.turnUsage.get(id);
-    const byTurn = new Map(current?.byTurn instanceof Map ? current.byTurn : []);
-    let changed = false;
+    let byTurn = null;
     for (const [turnId, value] of codexPlusUsageLiveTurnUsage(events)) {
+      const previous = current?.byTurn.get(turnId)?.usage;
+      if (previous && Object.keys(value.usage).every((key) => value.usage[key] === previous[key])) continue;
+      byTurn ??= new Map(current?.byTurn);
       byTurn.set(turnId, value);
-      changed = true;
     }
-    if (!changed) return current || null;
+    if (!byTurn) return current || null;
     const bundle = {
       byTurn,
       loadedAt: Number(current?.loadedAt || 0),
@@ -1044,7 +1042,7 @@
   }
 
   /** 挂载与取数分开：切换时先恢复栏位，网络请求只更新数值。 */
-  function codexPlusUsageSyncPlacement() {
+  function codexPlusUsageSyncPlacement(renderTurnUsage = true) {
     if (document.hidden) return null;
     const enabled = codexPlusUsageEnabled();
     const found = enabled ? codexPlusUsageComposerCard() : null;
@@ -1068,7 +1066,7 @@
     codexPlusUsageShow(node);
     const snapshot = codexPlusUsageState.cache.get(threadId)?.snapshot ?? null;
     codexPlusUsageRender(snapshot);
-    codexPlusUsageRenderTurnUsage(threadId);
+    if (changed || renderTurnUsage) codexPlusUsageRenderTurnUsage(threadId);
     if (changed) void codexPlusUsageRefreshTurnUsage(threadId);
     return { card, threadId, changed, snapshot };
   }
@@ -1195,7 +1193,8 @@
       codexPlusUsageSchedule(codexPlusUsageIdleIntervalMs);
       return;
     }
-    const placement = codexPlusUsageSyncPlacement();
+    // 同一会话的消息角标在轮询返回后补挂，避免一次读数前后各遍历一次消息。
+    const placement = codexPlusUsageSyncPlacement(false);
     if (!placement) {
       codexPlusUsageSchedule(codexPlusUsageIdleIntervalMs);
       return;

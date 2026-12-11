@@ -293,7 +293,7 @@
     // 新 turn 开始时清除该会话残留的恢复定时器与恢复锁，防止短回合后残留定时器拽回旧位置。
     const markTurnActive = (params) => markThreadScrollTurnActive(codexEventThreadKey(params));
     ctx.on("codex/turn/started", (params) => {
-      const key = codexEventThreadKey(params);
+      const key = codexEventThreadKey(params) || currentThreadScrollSessionId();
       clearThreadScrollRestoreForTurnStart(key);
       markThreadScrollTurnActive(key);
     });

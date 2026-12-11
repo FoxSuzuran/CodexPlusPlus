@@ -1048,6 +1048,34 @@ test("starting a new turn clears leftover restore timers of a short previous tur
   assert.equal(scroller.scrollTop, 500, "turn/completed must not yank the page back to the old position");
 });
 
+test("a background turn does not cancel queued foreground navigation", () => {
+  const { context, scroller, timers, flushTimers } = fixture(reading);
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  context.syncThreadScrollState();
+  flushTimers();
+  scroller.scrollTop = 500;
+  context.scheduleThreadScrollSyncAttempts(true, sessionId);
+  const queued = timers.size;
+  assert.ok(queued > 0);
+  context.clearThreadScrollRestoreForTurnStart("thread-98765432");
+  assert.equal(timers.size, queued);
+  context.clearThreadScrollRestoreForTurnStart(sessionId);
+  assert.equal(timers.size, 0);
+});
+
+test("restoring an active turn skips scroller and saved-entry reads", () => {
+  const { context, flushTimers } = fixture(reading);
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  context.syncThreadScrollState();
+  flushTimers();
+  context.markThreadScrollTurnActive(sessionId);
+  context.currentThreadScroller = () => assert.fail("streaming must skip layout");
+  context.readThreadScrollEntries = () => assert.fail("streaming must skip saved entries");
+  context.restoreThreadScrollPosition(sessionId);
+});
+
 test("shouldBlockThreadScrollIntoView lets native scrollIntoView follow streaming output", () => {
   const { context, scroller, flushTimers } = fixture(reading);
   context.codexPlusBackendSettingsLoaded = true;

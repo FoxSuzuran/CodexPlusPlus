@@ -1231,11 +1231,13 @@
   function clearThreadScrollRestoreTimers() {
     (window.__codexThreadScrollRestoreTimers || []).forEach((timer) => clearTimeout(timer));
     window.__codexThreadScrollRestoreTimers = [];
+    window.__codexThreadScrollRestoreTimersKey = "";
   }
 
   function clearThreadScrollSyncTimers() {
     (window.__codexThreadScrollSyncTimers || []).forEach((timer) => clearTimeout(timer));
     window.__codexThreadScrollSyncTimers = [];
+    window.__codexThreadScrollSyncTimersKey = "";
   }
 
   function clearThreadScrollRestoreLock() {
@@ -1301,8 +1303,10 @@
     if (threadScrollRuntime().restoreLock?.sessionId === k) clearThreadScrollRestoreLock();
     // captureThreadScrollNavigation 排队的 syncTimers 带 forceRestore，会在新 turn 中途重建恢复锁；
     // 递增版本号让未触发的定时器失效，并直接清掉排队队列。
-    window.__codexThreadScrollSyncRevision = (window.__codexThreadScrollSyncRevision || 0) + 1;
-    clearThreadScrollSyncTimers();
+    if (window.__codexThreadScrollSyncTimersKey === k) {
+      window.__codexThreadScrollSyncRevision = (window.__codexThreadScrollSyncRevision || 0) + 1;
+      clearThreadScrollSyncTimers();
+    }
   }
 
   function threadScrollRestoreCancelledForSession(sessionId = threadScrollRuntime().activeSessionId) {
@@ -1620,14 +1624,13 @@
     const key = validThreadScrollSessionKey(sessionId);
     if (!threadScrollRestoreEnabled() || !key || runtime.activeSessionId !== key
         || userScrollIntentActive() || threadScrollRestoreCancelledForSession(key)) return;
+    // 回答期间交给原生滚动，连容器几何与历史位置都无需读取。
+    if (threadScrollTurnActive(key)) return;
     scroller = scroller === undefined ? currentThreadScroller() : scroller;
     if (currentThreadScrollSessionId(scroller) !== key) return;
     const lock = activeThreadScrollRestoreLock(key);
     const entry = lock || readThreadScrollEntries()[key];
     if (!validThreadScrollEntry(entry)) return;
-    // 模型正在回答期间对该会话彻底放手（含 atBottom 旧格式记录）：
-    // 无论记录是否“在底部”，插件都不与原生流式输出滚动抢控制权（issue #3611）。
-    if (threadScrollTurnActive(key)) return;
     if (!scroller) return;
     bindThreadScrollListener(scroller);
     const targetTop = threadScrollTargetTop(scroller, entry);
@@ -1750,12 +1753,13 @@
     }
   }
 
-  function scheduleThreadScrollSyncAttempts(forceRestore = true) {
+  function scheduleThreadScrollSyncAttempts(forceRestore = true, targetSessionId = "") {
     const currentKey = currentThreadScrollSessionId() || validThreadScrollSessionKey(threadScrollRuntime().activeSessionId);
     if (userScrollIntentActive() || threadScrollRestoreCancelledForSession(currentKey)) return;
     clearThreadScrollSyncTimers();
     const syncRevision = (window.__codexThreadScrollSyncRevision || 0) + 1;
     window.__codexThreadScrollSyncRevision = syncRevision;
+    window.__codexThreadScrollSyncTimersKey = validThreadScrollSessionKey(targetSessionId) || currentKey;
     window.__codexThreadScrollSyncTimers = codexThreadScrollRestoreDelaysMs.map((delay) => setTimeout(() => {
       if (window.__codexThreadScrollSyncRevision !== syncRevision) return;
       scheduleThreadScrollSync(forceRestore);
@@ -1778,7 +1782,7 @@
       runtime.pendingNavigation = { fromSessionId: runtime.activeSessionId, targetSessionId: targetKey, at: Date.now() };
       prepareThreadScrollRestoreLock(targetKey);
     }
-    scheduleThreadScrollSyncAttempts(true);
+    scheduleThreadScrollSyncAttempts(true, targetKey);
   }
 
   function editableThreadScrollTarget(element) {

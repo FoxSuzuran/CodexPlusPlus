@@ -1,8 +1,10 @@
 --- a/market-bennett-ui-improvements.js
 +++ b/market-bennett-ui-improvements.js
-@@ -3710,22 +3710,18 @@
+@@ -3709,24 +3709,20 @@
+     const guestPending = new WeakSet();
      const guestListeners = new Map();
-
+-
++
      const textOf = (node) => String(node?.innerText || node?.textContent || "").replace(/\s+/g, " ").trim();
 -    const visibleBox = (node) => {
 -      if (!(node instanceof HTMLElement)) return false;
@@ -26,7 +28,9 @@
        const bannerLike = rect.width >= 300 && rect.height >= 30 && rect.height <= 240 && quotaRe.test(text) && resetRe.test(text);
        const cardLike = rect.width >= 160 && rect.width <= 560 && rect.height >= 70 && rect.height <= 340 && usageCardRe.test(text) && hasAction(node, text);
        const dialogLike = node.matches(quotaDialogSelector) && quotaRe.test(text) && (resetRe.test(text) || actionRe.test(text));
-@@ -3799,18 +3795,16 @@
+       return (bannerLike || cardLike || dialogLike) && (hasAction(node, text) || dialogLike);
+@@ -3798,20 +3794,18 @@
+         "[class*='modal' i]",
          "aside:has(h3):has(button)",
        ].join(",");
        const textOf = (node) => String(node?.innerText || node?.textContent || "").replace(/\s+/g, " ").trim();
@@ -49,7 +53,9 @@
          const bannerLike = rect.width >= 300 && rect.height >= 30 && rect.height <= 240 && quotaRe.test(text) && resetRe.test(text);
          const cardLike = rect.width >= 160 && rect.width <= 560 && rect.height >= 70 && rect.height <= 340 && usageCardRe.test(text) && hasAction(node, text);
          const dialogLike = node.matches(quotaDialogSelector) && quotaRe.test(text) && (resetRe.test(text) || actionRe.test(text));
-@@ -3879,6 +3873,7 @@
+         return (bannerLike || cardLike || dialogLike) && (hasAction(node, text) || dialogLike);
+@@ -3878,8 +3872,9 @@
+       document.querySelectorAll(`[${HIDDEN_ATTR}="true"]`).forEach((node) => node.removeAttribute(HIDDEN_ATTR));
        document.getElementById("codex-plus-hide-usage-alert-style")?.remove();
      };
      const scanGuests = (guests = guestListeners.keys()) => {
@@ -57,7 +63,9 @@
        for (const guest of guests) {
          if (typeof guest.executeJavaScript !== "function" || guestPending.has(guest)) continue;
          guestPending.add(guest);
-@@ -3903,7 +3898,7 @@
+         try {
+@@ -3902,35 +3897,49 @@
+       target.setAttribute(HIDDEN_ATTR, "true");
        hidden.add(target);
      };
      const scan = (root = document.body) => {
@@ -66,7 +74,8 @@
        for (const node of [root, ...root.querySelectorAll(quotaSurfaceSelector)]) {
          if (!node.hasAttribute(HIDDEN_ATTR) && shouldHide(node)) hide(node);
        }
-@@ -3912,14 +3907,26 @@
+       const guests = [...root.querySelectorAll("webview")];
+       if (root.matches("webview")) guests.push(root);
        for (const guest of guests) attachGuest(guest);
        scanGuests(guests);
      };
@@ -99,15 +108,17 @@
      };
      const style = document.createElement("style");
      style.id = STYLE_ID;
-@@ -3927,9 +3934,11 @@
+     style.textContent = `[${HIDDEN_ATTR}="true"] { display: none !important; visibility: hidden !important; pointer-events: none !important; }`;
      document.documentElement.appendChild(style);
      observer = new MutationObserver(schedule);
      observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
 +    document.addEventListener("visibilitychange", onVisibilityChange);
      scan();
-
+-
++
      return () => {
 +      document.removeEventListener("visibilitychange", onVisibilityChange);
        if (timer) window.clearTimeout(timer);
        observer?.disconnect();
        pendingRoots.clear();
+       for (const [guest, listener] of guestListeners) {

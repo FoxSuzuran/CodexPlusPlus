@@ -567,14 +567,24 @@ pub async fn handle_bridge_request(
         // Codex 页面里的「远程控制」页（46-remote-control-page.js）。不在拓展路由白名单里：能开关服务、管理设备。
         // 启停要等监听线程就绪，放到阻塞线程池里跑。
         "/remote-control" => {
-            let payload = payload.clone();
-            tokio::task::spawn_blocking(move || crate::remote_control::bridge_route(&payload))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result)
+            if let Some(handler) = host_route(path) {
+                handler(payload.clone()).await
+            } else {
+                let payload = payload.clone();
+                tokio::task::spawn_blocking(move || crate::remote_control::bridge_route(&payload))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result)
+            }
         }
         // 同一页里的「钉钉与飞书通知」。不在拓展路由白名单里：能改机器人 Webhook、开关推送。
-        "/remote-control/robots" => crate::remote_control::robots_bridge_route(&payload).await,
+        "/remote-control/robots" => {
+            if let Some(handler) = host_route(path) {
+                handler(payload.clone()).await
+            } else {
+                crate::remote_control::robots_bridge_route(&payload).await
+            }
+        }
         // Codex 页面里的「微信连接」页（45-weixin-connect-page.js）。不在拓展路由白名单里：能扫码登录、启停连接、改微信设置。
         // 扫码会话和运行中的连接都在管理器进程内存里，由管理器启动时登记成宿主路由（与它的 Tauri 命令共用实现）；
         // bridge 不在管理器进程里时没有登记，照实提示，而不是报「未知路径」。
@@ -824,20 +834,14 @@ pub async fn handle_bridge_request(
                 )
             }
         },
-        "/usage/execution-detail" => match ctx.settings.get_settings().await {
-            Ok(settings)
-                if settings.usage_history_enabled && settings.usage_execution_detail_enabled =>
-            {
+        "/usage/execution-detail" => match ctx.settings.usage_history_enabled().await {
+            Ok(true) => {
                 if !ctx.settings.extension_route_declared(path) {
                     return json!({"status":"unavailable","reason":"extension-route-not-declared"});
                 }
                 ctx.data.usage_execution_detail(payload.clone()).await
             }
-            Ok(settings) if settings.usage_history_enabled => Ok(json!({
-                "status":"unavailable","enabled":false,"permission":"execution-detail",
-                "message":"请在「设置 → 拓展权限」开启「工具调用原文与图片」",
-            })),
-            Ok(_) => {
+            Ok(false) => {
                 ctx.data.clear_usage_history().await;
                 Ok(json!({
                     "status":"unavailable","enabled":false,"permission":"history",

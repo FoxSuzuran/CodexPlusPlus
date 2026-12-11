@@ -103,6 +103,10 @@ export type BackendSettings = WhaleBalanceSettings & {
   updateAutoDownload?: boolean;
   /** 更新提示里「跳过此版本」记下的版本（#1272）。 */
   updateSkippedVersion?: string;
+  /** 更新通道（#3461）：空串 / stable 只接收正式稳定版；beta 接收预发布尝鲜版。 */
+  updateChannel?: string;
+  /** 可选的安装包下载源前缀或 {url} 模板（#3567）；校验和始终对照 GitHub 官方 SHA256SUMS.txt。 */
+  updateDownloadMirror?: string;
   ccsDbPath: string;
   providerSyncSavedProviders: string[];
   providerSyncManualProviders: string[];
@@ -293,6 +297,8 @@ export type RelayProfile = {
   stripResponsesOutputEncryptedContent?: boolean;
   /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG，默认关闭。 */
   imageCompress?: boolean;
+  zstdRequestCompression?: boolean;
+  compactionModel?: string;
   /** #2868：不向上游发送 tool_search，默认关闭。 */
   disableToolSearch?: boolean;
   /** #1433：纯 API 下让 Codex 注册原生生图工具，生图请求经本地代理发给本供应商，默认关闭。 */
@@ -830,6 +836,10 @@ export type UpdateResult = CommandResult<{
   releaseSummary?: string;
   assetName?: string | null;
   assetUrl?: string | null;
+  assetSha256?: string | null;
+  checksumsUrl?: string | null;
+  prerelease?: boolean;
+  channel?: string;
   updateAvailable?: boolean;
   /** 安装包已经在后台下好（「有可用更新时自动下载」），点「安装」直接安装。 */
   downloaded?: boolean;

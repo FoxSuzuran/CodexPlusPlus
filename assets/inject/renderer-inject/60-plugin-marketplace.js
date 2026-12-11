@@ -1222,6 +1222,7 @@
         resumeSessionId: "",
         userScrollIntentUntil: 0,
         userCancelledRestoreSessionId: "",
+        turnActive: Object.create(null),
       };
     }
     return window.__codexThreadScrollRuntime;
@@ -1260,6 +1261,48 @@
 
   function userScrollIntentActive() {
     return finiteNonNegativeNumber(threadScrollRuntime().userScrollIntentUntil) > Date.now();
+  }
+
+  function codexEventThreadKey(params) {
+    const raw = params?.threadId ?? params?.conversationId ?? params?.thread_id ?? params?.conversation_id;
+    return typeof raw === "string" || typeof raw === "number" ? validThreadScrollSessionKey(String(raw)) : "";
+  }
+
+  function markThreadScrollTurnActive(key) {
+    const k = validThreadScrollSessionKey(key) || currentThreadScrollSessionId();
+    if (!k) return;
+    const runtime = threadScrollRuntime();
+    runtime.turnActive = runtime.turnActive || Object.create(null);
+    runtime.turnActive[k] = Date.now() + codexThreadScrollStreamGraceMs;
+  }
+
+  function clearThreadScrollTurnActive(key) {
+    const k = validThreadScrollSessionKey(key) || currentThreadScrollSessionId();
+    if (!k) return;
+    const runtime = threadScrollRuntime();
+    if (runtime.turnActive) runtime.turnActive[k] = 0;
+  }
+
+  function threadScrollTurnActive(key) {
+    const k = validThreadScrollSessionKey(key) || currentThreadScrollSessionId();
+    const expiry = k ? threadScrollRuntime().turnActive?.[k] : 0;
+    return finiteNonNegativeNumber(expiry) > Date.now();
+  }
+
+  // 新 turn 开始时清掉该会话残留的恢复定时器与恢复锁：短回合内结束的上一轮回复
+  // 可能还挂着未触发的延迟恢复，若不清会在新 turn 中途把页面拽回旧位置。
+  function clearThreadScrollRestoreForTurnStart(key) {
+    const k = validThreadScrollSessionKey(key);
+    if (!k) return;
+    if (window.__codexThreadScrollRestoreTimersKey === k) {
+      window.__codexThreadScrollRestoreRevision = (window.__codexThreadScrollRestoreRevision || 0) + 1;
+      clearThreadScrollRestoreTimers();
+    }
+    if (threadScrollRuntime().restoreLock?.sessionId === k) clearThreadScrollRestoreLock();
+    // captureThreadScrollNavigation 排队的 syncTimers 带 forceRestore，会在新 turn 中途重建恢复锁；
+    // 递增版本号让未触发的定时器失效，并直接清掉排队队列。
+    window.__codexThreadScrollSyncRevision = (window.__codexThreadScrollSyncRevision || 0) + 1;
+    clearThreadScrollSyncTimers();
   }
 
   function threadScrollRestoreCancelledForSession(sessionId = threadScrollRuntime().activeSessionId) {
@@ -1383,6 +1426,9 @@
     const runtime = threadScrollRuntime();
     const lock = currentThreadScrollRestoreLock();
     if (!lock || !threadScrollRestoreEnabled()) return false;
+    // 模型回答期间放行原生“跟随输出滚到底部”，避免恢复定位与流式输出互相拉扯（issue #3611）。
+    // 用 lock.sessionId 查询，避免切会话瞬间 DOM 未切换时查到旧会话的 turn 状态。
+    if (threadScrollTurnActive(lock.sessionId)) return false;
     const guardScroller = threadScrollGuardScroller(scroller);
     if (runtime.applyingRestore || !guardScroller) return false;
     const targetTop = threadScrollTargetTop(guardScroller, lock);
@@ -1413,6 +1459,9 @@
     const runtime = threadScrollRuntime();
     const lock = currentThreadScrollRestoreLock();
     if (runtime.applyingRestore || !lock || !element) return false;
+    // 模型回答期间不拦截原生的 scrollIntoView（流式输出依赖它跟随新内容，issue #3611）。
+    // 用 lock.sessionId 查询，避免切会话瞬间 DOM 未切换时查到旧会话的 turn 状态。
+    if (threadScrollTurnActive(lock.sessionId)) return false;
     const activeScroller = threadScrollGuardScroller(runtime.activeScroller) || threadScrollGuardScroller(currentThreadScroller());
     if (!activeScroller || element === activeScroller || !activeScroller.contains?.(element)) return false;
     if (threadScrollIsReversed(activeScroller) && shouldBlockThreadScrollAutobottom(activeScroller, 0)) return true;
@@ -1576,6 +1625,9 @@
     const lock = activeThreadScrollRestoreLock(key);
     const entry = lock || readThreadScrollEntries()[key];
     if (!validThreadScrollEntry(entry)) return;
+    // 模型正在回答期间对该会话彻底放手（含 atBottom 旧格式记录）：
+    // 无论记录是否“在底部”，插件都不与原生流式输出滚动抢控制权（issue #3611）。
+    if (threadScrollTurnActive(key)) return;
     if (!scroller) return;
     bindThreadScrollListener(scroller);
     const targetTop = threadScrollTargetTop(scroller, entry);
@@ -1601,6 +1653,12 @@
       clearThreadScrollRestoreTimers();
       return;
     }
+    // 模型回答期间直接清锁返回，避免延迟同步在流式输出中途重建 3.2s 恢复锁（issue #3611）。
+    if (threadScrollTurnActive(key)) {
+      clearThreadScrollRestoreTimers();
+      clearThreadScrollRestoreLock();
+      return;
+    }
     const lock = activeThreadScrollRestoreLock(key);
     // 路由的多次补扫共用一个恢复窗口，避免每次再展开七个计时器并延长锁定。
     if (lock && lock.restoreRevision === window.__codexThreadScrollRestoreRevision
@@ -1615,6 +1673,7 @@
     const restoreRevision = (window.__codexThreadScrollRestoreRevision || 0) + 1;
     window.__codexThreadScrollRestoreRevision = restoreRevision;
     nextLock.restoreRevision = restoreRevision;
+    window.__codexThreadScrollRestoreTimersKey = key;
     window.__codexThreadScrollRestoreTimers = codexThreadScrollRestoreDelaysMs.map((delay) => setTimeout(() => {
       if (window.__codexThreadScrollRestoreRevision !== restoreRevision) return;
       restoreThreadScrollPosition(key);

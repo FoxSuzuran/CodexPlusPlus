@@ -5,7 +5,8 @@ import vm from "node:vm";
 import ts from "typescript";
 
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
-const polling = read("use-polling.ts").replace(/^import .*;$/m, "").replace(/^export /gm, "");
+const polling = ["window-visibility.ts", "use-polling.ts"].map(name =>
+  read(name).replace(/^import .*;$/gm, "").replace(/^export /gm, "")).join("\n");
 const log = read("RequestLogScreen.tsx");
 const logStart = log.indexOf("  const latestLoad = useRef(0);");
 const logCode = log.slice(logStart, log.indexOf("\n  const clearLogs =", logStart));
@@ -30,6 +31,8 @@ function harness(code: string) {
     document, filterRef, filterArgs: filterRef.current, range: "all", agentScope: "all", modelFilter: "", autoRefresh: true,
     USAGE_REFRESH_MS: 30_000, REQUEST_LOG_POLL_MS: 2000, REQUEST_LOG_LIMIT: 100, entries: [],
     t: (text: string) => text, errorText: String,
+    isTauri: () => false,
+    useCallback: (callback: unknown) => callback,
     reuseRequestLogEntries: (_previous: unknown, next: unknown) => next,
     useRef: (current: unknown) => ({ current }),
     useState: (initial: unknown) => [initial, (next: (previous: unknown) => unknown) => updates.push(["setSummary", next(initial)])],
@@ -54,6 +57,7 @@ test("request log polling pauses while hidden and coalesces a slow foreground re
   page.requests[0].resolve({ status: "ok", entries: [] });
   await flush();
   page.document.visibilityState = "hidden";
+  page.visible();
   for (let i = 0; i < 20; i++) await page.tick();
   assert.equal(page.requests.length, 1);
   page.document.visibilityState = "visible";
@@ -66,7 +70,11 @@ test("request log polling pauses while hidden and coalesces a slow foreground re
   page.requests[1].resolve({ status: "ok", entries: ["late"] });
   await flush();
   assert.equal(page.updates.length, updates);
-  assert.equal(page.listeners.size, 0);
+  page.document.visibilityState = "hidden";
+  page.visible();
+  page.document.visibilityState = "visible";
+  page.visible();
+  assert.equal(page.requests.length, 2, "unmounted page does not resume polling");
 });
 
 test("request log filter changes supersede an older read and its error", async () => {
@@ -88,6 +96,7 @@ test("request log filter changes supersede an older read and its error", async (
 test("today usage polling pauses while hidden and ignores responses after unmount", async () => {
   const page = harness(usageCode);
   page.document.visibilityState = "hidden";
+  page.visible();
   assert.equal(page.requests.length, 1);
   page.requests[0].resolve({ status: "ok", totals: {} });
   await flush();
@@ -102,5 +111,9 @@ test("today usage polling pauses while hidden and ignores responses after unmoun
   page.requests[1].resolve({ status: "ok", totals: {} });
   await flush();
   assert.equal(page.updates.length, updates);
-  assert.equal(page.listeners.size, 0);
+  page.document.visibilityState = "hidden";
+  page.visible();
+  page.document.visibilityState = "visible";
+  page.visible();
+  assert.equal(page.requests.length, 2, "unmounted page does not resume polling");
 });

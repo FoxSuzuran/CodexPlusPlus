@@ -8,8 +8,9 @@ const source = readFileSync(new URL("./AgentCollaborationPage.tsx", import.meta.
 const start = source.indexOf("  const refresh = useCallback");
 const poll = source.indexOf("  usePolling(refresh,");
 assert.ok(start >= 0 && poll > start);
-const shared = readFileSync(new URL("./use-polling.ts", import.meta.url), "utf8")
-  .replace(/^import .*;$/m, "").replace(/^export /gm, "");
+const shared = ["window-visibility.ts", "use-polling.ts"].map(name =>
+  readFileSync(new URL(`./${name}`, import.meta.url), "utf8")
+    .replace(/^import .*;$/gm, "").replace(/^export /gm, "")).join("\n");
 const callbacks = shared + "\n" + source.slice(start, source.indexOf("\n  useEffect", start))
   + source.slice(poll, source.indexOf("\n", poll));
 const compiled = ts.transpileModule(callbacks, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -29,7 +30,7 @@ function harness() {
     removeEventListener: (event: string) => listeners.delete(event),
   };
   vm.runInNewContext(compiled, {
-    document, mounted, lifecycle,
+    document, mounted, lifecycle, isTauri: () => false,
     requestSequence: { current: 0 }, readInFlight: { current: false }, busyRef: { current: false },
     useCallback: (callback: unknown) => callback,
     useRef: (current: unknown) => ({ current }),
@@ -77,6 +78,10 @@ test("hidden collaboration polling pauses and visibility restoration requests on
   page.requests[1].resolve({ tasks: [] });
   await flush();
   assert.equal(page.snapshots.length, 1, "late responses cannot update an unmounted page");
-  assert.equal(page.listeners.size, 0);
+  page.document.visibilityState = "hidden";
+  page.event("visibilitychange");
+  page.document.visibilityState = "visible";
+  page.event("visibilitychange");
+  assert.equal(page.requests.length, 2);
   assert.equal(page.timers.size, 0);
 });

@@ -158,7 +158,7 @@ function runtime(initial = catalog({ "group/stable": "Before rename" }), include
     setInterval: includeBuiltins ? () => ++timerId : setInterval,
     clearInterval: includeBuiltins ? () => {} : clearInterval,
     requestAnimationFrame: () => 0, cancelAnimationFrame() {},
-    queueMicrotask, Promise, URL, JSON,
+    queueMicrotask, Promise, URL, JSON, AbortController,
     addEventListener() {}, removeEventListener() {},
     document: {
       scripts: [], documentElement: root, body: new Element("body"), head, activeElement: null,

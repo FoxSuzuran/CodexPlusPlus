@@ -1,0 +1,530 @@
+--- a/market-codex-daily-token-usage.js
++++ b/market-codex-daily-token-usage.js
+@@ -11,7 +11,7 @@
+   "use strict";
+ 
+   const VERSION = "1.4.19";
+-  const CAPTURE_REVISION = "native-cumulative-v1";
++  const CAPTURE_REVISION = "host-daily-v2";
+   const API_KEY = "__codexDailyTokenUsage";
+   const SOURCE_API_KEY = "__codexTokenUsage";
+   const STORAGE_KEY = "__codexDailyTokenUsageV1";
+@@ -757,6 +757,7 @@
+   }
+ 
+   function savePriceConfig() {
++    daySnapshotCache.clear();
+     try {
+       localStorage.setItem(PRICE_STORAGE_KEY, JSON.stringify(priceConfig));
+       return true;
+@@ -1302,7 +1303,12 @@
+ 
+   function buildDaySnapshot(dateKey = getDateKey(Date.now())) {
+     const day = state.days[dateKey] || {};
+-    const turnEntries = Object.entries(day.turns || {});
++    let unconfirmedTokens = 0;
++    const turnEntries = Object.entries(day.turns || {}).filter(([, turn]) => {
++      if (!turn.unconfirmed) return true;
++      unconfirmedTokens += toCount(turn.total);
++      return false;
++    });
+     const turns = turnEntries.map(([, turn]) => turn);
+     const summary = turns.reduce(
+       (summary, turn) => {
+@@ -1372,6 +1378,7 @@
+         toolLinkedEstimated: false,
+       }
+     );
++    summary.unconfirmedTokens = unconfirmedTokens;
+     summary.models = Object.values(summary.modelsByName)
+       .map((modelSummary) => {
+         const priceInfo = getModelPriceInfo(modelSummary.model);
+@@ -2443,7 +2450,7 @@
+           const wait = queued.length === HISTORY_READ_CONCURRENCY ? queued[0].promise : Promise.resolve();
+           const sync = { candidate };
+           sync.promise = wait.then(() => destroyed ? [] : readThreadSessionUsages({ id: threadId })).then((usages) => {
+-            if (destroyed || sourceMode === "external") return;
++            if (destroyed || sourceMode === "external" || hostContext) return;
+             let changed = false;
+             for (const usage of usages) changed = upsertHistorySessionUsage(usage) || changed;
+             if (nativeUsageByThread.has(threadId)) changed = rememberCapturedUsage(sync.candidate, source, url) || changed;
+@@ -2591,7 +2598,7 @@
+     return "";
+   }
+ 
+-  function domToolEventFromElement(element, descriptor, rootNode, conversationKey) {
++  function domToolEventFromElement(element, descriptor, turnElement, siblingIndex, conversationKey) {
+     if (!element || !descriptor) return null;
+     const name = normalizeToolName(
+       elementAttribute(element, "data-tool-name") ||
+@@ -2608,19 +2615,15 @@
+         elementAttribute(element, "data-plugin-namespace")
+     );
+     const explicitKind = elementAttribute(element, "data-mcp-tool-name") ? "mcp" : descriptor.kind;
+-    const turnElement = closestElement(element, "[data-turn-key]");
+     const turnKey = normalizeConversationKey(elementAttribute(turnElement, "data-turn-key"));
+-    const scope = turnElement || rootNode;
+-    const siblingIndex = Math.max(0, safeQueryAll(scope, descriptor.selector).indexOf(element));
+-    const fallbackText = normalizeToolName(
+-      element.textContent || element.parentElement?.textContent || element.parentNode?.textContent || ""
+-    );
+-    const fallbackKey = `${conversationKey}:visible:${testId}:${siblingIndex}:${shortHash(fallbackText)}`;
++    const identity = turnKey ? `${conversationKey}:${turnKey}:${testId}:${siblingIndex}`
++      : `${conversationKey}:visible:${testId}:${siblingIndex}:${shortHash(normalizeToolName(
++          element.textContent || element.parentElement?.textContent || element.parentNode?.textContent || ""))}`;
+     return {
+       kind: classifyToolKind(name, namespace, explicitKind),
+       name,
+       namespace,
+-      id: `dom:${turnKey ? `${conversationKey}:${turnKey}:${testId}:${siblingIndex}` : fallbackKey}`,
++      id: `dom:${identity}`,
+       source: "dom-tool-card",
+       timestamp: Date.now(),
+       turnKey,
+@@ -2633,10 +2636,15 @@
+     const events = [];
+     let conversationKey = "";
+     for (const descriptor of DOM_TOOL_DESCRIPTORS) {
+-      for (const element of safeQueryAll(scope, descriptor.selector)) {
++      const positions = new Map();
++      const elements = safeQueryAll(scope, descriptor.selector);
++      for (const [index, element] of elements.entries()) {
++        const turn = closestElement(element, "[data-turn-key]");
++        const siblingIndex = turn ? (positions.get(turn) || 0) : index;
++        if (turn) positions.set(turn, siblingIndex + 1);
+         if (closestElement(element, INACTIVE_PAGE_SELECTOR)) continue;
+         conversationKey ||= currentConversationIdFromDom(scope) || "conversation";
+-        const event = domToolEventFromElement(element, descriptor, scope, conversationKey);
++        const event = domToolEventFromElement(element, descriptor, turn, siblingIndex, conversationKey);
+         if (event) events.push(event);
+       }
+     }
+@@ -2658,7 +2666,7 @@
+   }
+ 
+   function processCapturePayload(payload, source, url = "") {
+-    if (destroyed) return false;
++    if (destroyed || hostContext) return false;
+     const previousCache = captureJsonCache;
+     captureJsonCache = new Map();
+     try {
+@@ -2709,6 +2717,13 @@
+   }
+ 
+   function captureMessage(payload, source) {
++    if (hostContext && sourceMode !== "external") {
++      if (payload?.method === "thread/tokenUsage/updated") {
++        const id = hostThreadId(extractConversationKey(payload));
++        if (id) hostDirty.add(id);
++      }
++      return;
++    }
+     if (shouldProcessStandalonePayload()) processCapturePayload(payload, source);
+     else processModelPayload(payload);
+   }
+@@ -2850,6 +2865,9 @@
+ 
+   function historyBackfillSuffix() {
+     if (historyBackfillInFlight) return " · 历史回填中";
++    if (historyBackfillLastError) return " · 等待本机用量，保留已有统计";
++    if (historyBackfillLastResult?.complete === false) return hostContext && !hostDaily ? " · 旧版仅含可读分段" : " · 部分会话待补齐";
++    if (sourceMode === "host") return "";
+     if (historyBackfillLastResult?.sessions) {
+       return ` · 已回填 ${historyBackfillLastResult.sessions} 个 session`;
+     }
+@@ -3597,10 +3615,266 @@
+     });
+   }
+ 
++  // 请求列表只保留会话 ID、更新时间和模型。正文与工具详情留在宿主。
++  const hostVersions = new Map();
++  const hostDirty = new Set();
++  let hostContext = null;
++  let hostDaily = false;
++  let hostNextList = 0;
++  let hostNextActive = 0;
++  let hostRetryAfter = 0;
++  let hostUpdate = null;
++  const hostPending = new Set();
++  let hostReconciliation = null;
++  let listTruncated = false;
++
++  function hostThreadId(value) {
++    const id = normalizeConversationKey(value).replace(/^local:/, "");
++    return id && !id.includes(":") ? id : "";
++  }
++
++  function connectUsageHost() {
++    if (hostContext || typeof window.codexPlus?.extension !== "function" || typeof window.codexPlus?.call !== "function") return hostContext;
++    try {
++      hostContext = window.codexPlus.extension(ctx => {
++        for (const method of ["thread/tokenUsage/updated", "turn/completed", "thread/started"]) {
++          ctx.on?.(`codex/${method}`, params => {
++            const id = hostThreadId(extractConversationKey(params));
++            if (id && !destroyed && (!params?.hostId || params.hostId === "local")) hostDirty.add(id);
++          });
++        }
++      }, { id: "daily-token-usage-reader" });
++    } catch { return null; }
++    return hostContext;
++  }
++
++  async function hostSessionList() {
++    listTruncated = false;
++    const query = hostContext?.get?.("sessionQuery");
++    const sessions = hostContext?.get?.("sessions");
++    const fallback = typeof sessions?.list === "function" ? options => sessions.list(options)
++      : typeof window.__codexPlusSessionsCall === "function" ? options => window.__codexPlusSessionsCall("list", options) : null;
++    const minimum = parseDateKey(getMinimumDateKey());
++    minimum.setHours(0, 0, 0, 0);
++    const threads = new Map();
++    const list = async (legacy) => {
++      for (const archived of [false, true]) {
++        let cursor = null;
++        for (let offset = 0; offset < HISTORY_THREAD_SCAN_LIMIT && !destroyed; offset += HISTORY_THREAD_PAGE_LIMIT) {
++          const options = { archived, limit: HISTORY_THREAD_PAGE_LIMIT };
++          const page = legacy
++            ? await fallback({ ...options, cursor })
++            : await query.listSessions({ ...options, offset });
++          const items = threadListItems(page);
++          let older = false;
++          for (const item of items) {
++            const id = hostThreadId(threadIdentity(item));
++            const updatedAt = threadUpdatedAt(item);
++            if (updatedAt && updatedAt < minimum.getTime()) { older = true; continue; }
++            if (id && !threads.has(id)) threads.set(id, { id, updatedAt, model: extractDirectModel(item) });
++          }
++          cursor = threadListCursor(page);
++          if (older || items.length < HISTORY_THREAD_PAGE_LIMIT || (legacy && !cursor)) break;
++          if (offset + HISTORY_THREAD_PAGE_LIMIT >= HISTORY_THREAD_SCAN_LIMIT) listTruncated = true;
++        }
++      }
++    };
++    if (typeof query?.listSessions === "function") {
++      try { await list(false); } catch {
++        if (!fallback) throw new Error("本机会话列表暂不可用");
++        listTruncated = true;
++      }
++    }
++    // 旧宿主可能只列出早已停止更新的副本。
++    if (!threads.size && fallback) {
++      listTruncated = true;
++      await list(true);
++    }
++    return threads;
++  }
++
++  function legacyHostRows(history, model) {
++    const byDay = new Map();
++    let previous = 0;
++    for (const item of history) {
++      const timestamp = parseTimestamp(item.observed_at);
++      const usage = normalizeCaptureUsage(item.usage);
++      const cumulative = toCount(item.usage?.contextUsed);
++      if (!timestamp || !usage || !cumulative || cumulative === previous) continue;
++      previous = cumulative;
++      const dateKey = getDateKey(timestamp);
++      if (dateKey < getMinimumDateKey() || dateKey > getDateKey(Date.now())) continue;
++      const group = byDay.get(dateKey) || { dateKey, timestamp, model, calls: 0,
++        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedInputTokens: 0, reasoningOutputTokens: 0 } };
++      group.timestamp = Math.max(group.timestamp, timestamp);
++      group.calls++;
++      group.usage.inputTokens += usage.input;
++      group.usage.outputTokens += usage.output;
++      group.usage.totalTokens += usage.input + usage.output;
++      group.usage.cachedInputTokens += usage.cached;
++      group.usage.reasoningOutputTokens += usage.reasoning;
++      byDay.set(dateKey, group);
++    }
++    return Array.from(byDay.values());
++  }
++
++  function applyHostRows(id, rows, legacy) {
++    const groups = new Map();
++    for (const row of rows) {
++      const usage = normalizeCaptureUsage(row?.usage);
++      const at = parseTimestamp(row?.timestamp);
++      const model = normalizeModelName(row?.model) || UNKNOWN_MODEL;
++      if (!usage || !at || getDateKey(at) !== row.dateKey || row.dateKey < getMinimumDateKey() ||
++          row.dateKey > getDateKey(Date.now()) || usage.total !== usage.input + usage.output || !toCount(row.calls)) {
++        throw new Error("用量记录不完整");
++      }
++      const group = groups.get(row.dateKey) || {};
++      const key = `daily:${id}:${model}`;
++      if (group[key]) throw new Error("用量分组重复");
++      group[key] = { ...usage, updatedAt: at, calls: toCount(row.calls), model, modelConfidence: "observed",
++        source: legacy ? "history:session-jsonl:legacy" : "history:session-jsonl:daily", conversationKey: id };
++      groups.set(row.dateKey, group);
++    }
++    let changed = false;
++    for (const [dateKey, next] of groups) {
++      const day = state.days[dateKey] ||= { turns: {}, updatedAt: 0 };
++      const existing = Object.entries(day.turns).filter(([, t]) => hostThreadId(t.conversationKey) === id);
++      // 旧版只返回最后一段，不能据此减掉此前已确认的分段或覆盖新版明细。
++      if (legacy && (existing.some(([, t]) => t.source === "history:session-jsonl:daily") ||
++          existing.reduce((sum, [, t]) => sum + t.total, 0) >= Object.values(next)[0].total)) continue;
++      if (existing.length === Object.keys(next).length && existing.every(([key, t]) =>
++          next[key] && Object.keys(next[key]).every(k => next[key][k] === t[k]))) continue;
++      for (const [key] of existing) delete day.turns[key];
++      Object.assign(day.turns, next);
++      day.updatedAt = Math.max(day.updatedAt || 0, ...Object.values(next).map(t => t.updatedAt));
++      invalidateDay(dateKey);
++      changed = true;
++    }
++    return changed;
++  }
++
++  // 旧采集器有时按观测时刻记到另一天。只在整批成功后把缺少原始记录的旧条目单列。
++  function separateUnconfirmedUsage() {
++    let changed = false;
++    for (const [dateKey, day] of Object.entries(state.days)) {
++      let touched = false;
++      for (const turn of Object.values(day.turns || {})) {
++        if (turn.unconfirmed || !hostThreadId(turn.conversationKey) || turn.source === "history:session-jsonl:daily") continue;
++        if (!isHistoryUsageTurn(turn) && !String(turn.source).startsWith("capture:")) continue;
++        turn.unconfirmed = true;
++        touched = true;
++      }
++      if (touched) { invalidateDay(dateKey); changed = true; }
++    }
++    return changed;
++  }
++
++  async function readHostThread({ id, model, updatedAt }) {
++    const response = await window.codexPlus.call("/thread-usage-history", { session_id: id, daily: true });
++    if (destroyed || sourceMode === "external") return null;
++    if (response?.status !== "ok" || hostThreadId(response.session_id) !== id) {
++      if (response?.status === "pending" && response.bytesRead > 0) hostDirty.add(id);
++      return null;
++    }
++    const legacy = response.dailyVersion == null && Array.isArray(response.history);
++    if (!legacy && (response.dailyVersion !== 1 || response.complete !== true || !Array.isArray(response.rows))) return null;
++    if (!legacy && !response.rows.length && Object.values(state.days).some(day =>
++        Object.values(day.turns || {}).some(t => !t.unconfirmed && hostThreadId(t.conversationKey) === id))) return null;
++    const rows = legacy ? legacyHostRows(response.history, model) : response.rows;
++    const changed = applyHostRows(id, rows, legacy);
++    if (updatedAt) hostVersions.set(id, updatedAt);
++    if (!legacy) hostDaily = true;
++    return { changed, legacy, calls: rows.reduce((n, row) => n + row.calls, 0) };
++  }
++
++  async function updateFromHost(full) {
++    if (hostUpdate) {
++      if (!full) return hostUpdate;
++      await hostUpdate;
++      if (destroyed) return null;
++    }
++    hostUpdate = (async () => {
++      const now = Date.now();
++      const listDue = full || now >= hostNextList;
++      if (full) hostReconciliation = null;
++      const threads = listDue ? await hostSessionList() : new Map();
++      if (destroyed || sourceMode === "external") return null;
++      if (listDue) {
++        hostNextList = now + 60000;
++        for (const key of hostVersions.keys()) if (!threads.has(key)) hostVersions.delete(key);
++        for (const key of hostPending) if (!threads.has(key)) {
++          hostPending.delete(key);
++          hostReconciliation = null;
++        }
++        if (listTruncated || !threads.size) hostReconciliation = null;
++        else if (full) hostReconciliation = new Map();
++      }
++      const current = window.codexPlus.currentSession?.();
++      const active = !current?.remote && hostThreadId(current?.id);
++      if (active && (full || now >= hostNextActive)) hostDirty.add(active);
++      for (const id of hostDirty) if (!threads.has(id)) threads.set(id, { id });
++      const tasks = Array.from(threads.values()).filter(t => full || hostDirty.has(t.id) || !t.updatedAt || hostVersions.get(t.id) !== t.updatedAt);
++      if (active) tasks.sort((a, b) => Number(b.id === active) - Number(a.id === active));
++      if (!tasks.length) { hostNextActive = now + 5000; return null; }
++      for (const task of tasks) hostDirty.delete(task.id);
++      const results = await mapLimit(tasks, HISTORY_READ_CONCURRENCY, async thread => {
++        if (destroyed) return null;
++        let result;
++        try { result = await readHostThread(thread); } catch { result = null; }
++        if (result && !result.legacy) {
++          hostPending.delete(thread.id);
++          hostReconciliation?.set(thread.id, result.calls);
++        } else {
++          hostPending.add(thread.id);
++          if (result?.legacy) hostReconciliation = null;
++        }
++        return result;
++      });
++      if (destroyed || sourceMode === "external") return null;
++      hostRetryAfter = full ? 0 : Date.now() + (hostDaily ? 3100 : 15000);
++      hostNextActive = Date.now() + (hostDaily ? 5000 : 30000);
++      const successful = results.filter(Boolean);
++      const complete = !listTruncated && !hostPending.size && successful.length === tasks.length;
++      // 大会话可能跨多次读取，最后一批本身可能没有用量。按整轮结果核对旧记录。
++      const reconciled = complete && hostReconciliation ? [...hostReconciliation.values()] : null;
++      if (complete) hostReconciliation = null;
++      const separated = reconciled?.some(calls => calls > 0) && separateUnconfirmedUsage();
++      const changed = separated || successful.some(r => r.changed);
++      if (changed) { pruneState(); saveState(); }
++      if (successful.length) {
++        sourceMode = "host";
++        if (captureInstalled) restoreStandaloneCapture();
++      }
++      const counts = reconciled || successful.map(r => r.calls);
++      const result = { threads: reconciled?.length ?? tasks.length, filesRead: counts.length,
++        sessions: counts.filter(Boolean).length, complete,
++        tokenCountEvents: counts.reduce((n, calls) => n + calls, 0), changed };
++      historyBackfillLastError = successful.length ? "" : "等待本机会话记录";
++      if (!full) {
++        const statusChanged = historyBackfillLastResult?.complete !== complete;
++        if (historyBackfillLastResult && !reconciled) historyBackfillLastResult.complete = result.complete;
++        else historyBackfillLastResult = result;
++        if (changed || statusChanged) render({ animate: changed });
++      }
++      return result;
++    })();
++    try { return await hostUpdate; } finally { hostUpdate = null; }
++  }
++
++  function pollHostUsage() {
++    if (!hostContext || destroyed || historyBackfillInFlight || hostUpdate || document.visibilityState === "hidden" || sourceMode === "external") return;
++    const now = Date.now();
++    if (!historyBackfillLastAt || now < hostRetryAfter || (now < hostNextActive && now < hostNextList && !hostDirty.size)) return;
++    updateFromHost(false).catch(() => {
++      hostNextList = hostNextActive = hostRetryAfter = Date.now() + 30000;
++      historyBackfillLastError = "本机统计暂不可用";
++    });
++  }
++
+   async function runHistoryBackfill({ force = false } = {}) {
+     const now = Date.now();
+-    if (destroyed || historyBackfillInFlight) return historyBackfillLastResult;
+-    if (!force && historyBackfillLastAt && now - historyBackfillLastAt < HISTORY_BACKFILL_INTERVAL_MS) {
++    if (destroyed || historyBackfillInFlight || sourceMode === "external") return historyBackfillLastResult;
++    if (!force && !hostContext && historyBackfillLastAt && now - historyBackfillLastAt < HISTORY_BACKFILL_INTERVAL_MS) {
+       return historyBackfillLastResult;
+     }
+ 
+@@ -3608,6 +3882,14 @@
+     historyBackfillLastError = "";
+     render({ animate: false });
+     try {
++      if (connectUsageHost()) {
++        const result = await updateFromHost(true);
++        if (destroyed || sourceMode === "external") return null;
++        historyBackfillLastAt = Date.now();
++        historyBackfillLastResult = result;
++        if (!result?.filesRead) historyBackfillLastError = "等待本机会话记录";
++        return result;
++      }
+       const threads = await listRecentSessionThreads();
+       const threadReadResults = await mapLimit(threads, HISTORY_READ_CONCURRENCY, async (thread) => {
+         try {
+@@ -3617,6 +3899,7 @@
+         }
+       });
+ 
++      if (destroyed || sourceMode === "external") return null;
+       let changed = false;
+       let sessions = 0;
+       let filesRead = 0;
+@@ -3707,9 +3990,18 @@
+   }
+ 
+   function syncFromSource() {
++    if (hostContext && sourceMode === "host") return false;
+     let changed = false;
+     const externalTurns = readExternalTurns();
+ 
++    if (hostContext && !externalTurns.length) {
++      if (sourceMode === "external" && ++externalEmptyCount >= EXTERNAL_EMPTY_LIMIT) {
++        sourceMode = "waiting";
++        hostNextList = hostNextActive = 0;
++        scheduleHistoryBackfill(1000);
++      }
++      return false;
++    }
+     if (externalTurns.length > 0) {
+       sourceMode = "external";
+       externalEmptyCount = 0;
+@@ -5475,6 +5767,10 @@
+ 
+   function sourceStatusText(snapshot) {
+     const suffix = historyBackfillSuffix();
++    if (sourceMode === "host") {
++      const extra = snapshot.unconfirmedTokens ? ` · 旧记录 ${formatExact(snapshot.unconfirmedTokens)} Token 待核对，未计入` : "";
++      return `${snapshot.calls} 次调用 · 本机记录${suffix}${extra}`;
++    }
+     if (sourceMode === "external") {
+       return `${snapshot.turns} 个 turn · 复用 Codex Token Usage${suffix}`;
+     }
+@@ -5591,7 +5887,7 @@
+   }
+ 
+   function renderPanel(snapshot, todayKey) {
+-    const connected = sourceMode === "external" || sourceMode === "standalone";
++    const connected = sourceMode === "host" || sourceMode === "external" || sourceMode === "standalone";
+     panel?.classList.toggle("is-connected", connected);
+     panel.querySelector(".codex-daily-title").textContent =
+       selectedDateKey === todayKey ? "今日 Token 用量" : "Token 用量";
+@@ -5627,7 +5923,7 @@
+     const totalChanged = lastRenderedTotal >= 0 && todaySnapshot.total !== lastRenderedTotal;
+     lastRenderedTotal = todaySnapshot.total;
+ 
+-    const connected = sourceMode === "external" || sourceMode === "standalone";
++    const connected = sourceMode === "host" || sourceMode === "external" || sourceMode === "standalone";
+     root.classList.toggle("is-connected", connected);
+     const total = root.querySelector(".codex-daily-total");
+     const text = formatCompact(todaySnapshot.total);
+@@ -5671,9 +5967,8 @@
+       saveState();
+     }
+ 
+-    const sourceChanged = syncFromSource();
+-    const domToolChanged = processDomToolCalls();
+-    const changed = sourceChanged || domToolChanged;
++    const changed = syncFromSource();
++    pollHostUsage();
+     const signature = renderStateSignature(currentDateKey, selectedDateKey);
+     if (signature !== lastRenderSignature) {
+       render({ animate: changed });
+@@ -5692,6 +5987,9 @@
+ 
+   function destroy(options = {}) {
+     destroyed = true;
++    hostContext?.dispose?.();
++    hostContext = null;
++    document.removeEventListener("visibilitychange", onVisibilityChange);
+     for (const cancel of Array.from(nativeHistoryRequests)) cancel();
+     if (pollTimer) window.clearInterval(pollTimer);
+     if (midnightTimer) window.clearTimeout(midnightTimer);
+@@ -5820,6 +6118,7 @@
+   };
+ 
+   window[API_KEY] = api;
++  if (window.__codexPlusUserScripts?.currentKey) window.__codexPlusUserScripts.registerCleanup?.(() => destroy());
+   installModelCapture();
+ 
+   function changesChromeLayout(record) {
+@@ -5843,13 +6142,24 @@
+     const target = record.target;
+     if (target.closest?.(INACTIVE_PAGE_SELECTOR)) return false;
+     if (record.attributeName === "data-app-shell-active-page" || record.attributeName === "data-above-composer-conversation-id") return true;
+-    if (target.closest?.(DOM_TOOL_SELECTOR)) return true;
++    if (record.attributeName === "data-testid") return !!target.matches?.(DOM_TOOL_SELECTOR);
++    if (record.type === "attributes" || target.closest?.(DOM_TOOL_SELECTOR)) return false;
+     return Array.prototype.some.call(record.addedNodes, (node) =>
+       node.matches?.(DOM_TOOL_SELECTOR) || node.querySelector?.(DOM_TOOL_SELECTOR));
+   }
+ 
++  function onVisibilityChange() {
++    if (document.visibilityState === "hidden") return;
++    hostNextActive = 0;
++    scheduleDomToolScan(0);
++    pollHostUsage();
++  }
++
+   function start() {
+     if (destroyed) return;
++    connectUsageHost();
++    document.addEventListener("visibilitychange", onVisibilityChange);
++    scheduleDomToolScan(0);
+     installStyle();
+     createRoot();
+     mountRoot();

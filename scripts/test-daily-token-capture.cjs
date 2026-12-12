@@ -80,6 +80,218 @@ function historyRows(api, threadId, rows) {
   ].map(JSON.stringify).join("\n"));
 }
 
+function dailyBridge(f, list, read) {
+  const listeners = new Map();
+  f.window.codexPlus = {
+    extension(apply) {
+      const ctx = {
+        get: name => name === "sessionQuery" ? { listSessions: async opts => opts.archived ? [] : list } : null,
+        on: (name, handler) => listeners.set(name, handler),
+        dispose: () => listeners.clear(),
+      };
+      apply(ctx);
+      return ctx;
+    },
+    call: async (route, request) => {
+      assert.equal(route, "/thread-usage-history");
+      assert.equal(request.daily, true);
+      return read(request.session_id);
+    },
+  };
+  return listeners;
+}
+
+const now = () => new Date().toISOString();
+const nativeRow = (f, input, model = "main", timestamp = now()) => ({
+  dateKey: f.api.__test.getDateKey(Date.parse(timestamp)), timestamp, model, calls: 1,
+  usage: { inputTokens: input, outputTokens: 10, totalTokens: input + 10,
+    cachedInputTokens: input / 2, reasoningOutputTokens: 5 },
+});
+const answer = (id, rows) => ({ status: "ok", dailyVersion: 1, complete: true, session_id: id, rows });
+
+test("daily host reconciles only covered sessions, replacing stale higher totals and live duplicates", async () => {
+  const f = fixture();
+  const list = ["a", "b", "a"].map(id => ({ id, updatedAt: Date.now() }));
+  const calls = [];
+  const rows = [nativeRow(f, 80), nativeRow(f, 50, "other")];
+  const listeners = dailyBridge(f, list, id => {
+    calls.push(id);
+    return id === "b" ? { status: "failed", dailyVersion: 1 } : answer(id, rows);
+  });
+  for (const id of ["a","b"]) {
+    for (const r of historyRows(f.api, id, [[now(), 300]])) f.api.__test.upsertHistorySessionUsage(r);
+  }
+  f.emit("message", nativeUsage("a", 330));
+  await f.api.runHistoryBackfill();
+  assert.equal(f.api.getSnapshot().total, 450);
+  assert.equal(f.api.getSnapshot().cached, 165);
+  assert.equal(f.api.getSnapshot().reasoning, 60);
+  assert.equal(f.api.getHistoryBackfillStatus().lastResult.complete, false);
+  assert.deepEqual(calls.sort(), ["a","b"]);
+  f.emit("message", nativeUsage("a", 390));
+  await f.api.runHistoryBackfill();
+  assert.equal(f.api.getSnapshot().total, 450);
+  rows.pop();
+  await f.api.runHistoryBackfill();
+  assert.equal(f.api.getSnapshot().total, 390);
+  assert.equal(f.api.getSnapshot().calls, 2);
+  assert.ok(listeners.size);
+  f.api.destroy();
+  assert.equal(listeners.size, 0);
+});
+
+test("a partial or malformed daily snapshot preserves the previous whole thread", async () => {
+  const f = fixture(), list = [{ id: "a", updatedAt: Date.now() }];
+  let reply = answer("a", [nativeRow(f, 100)]);
+  dailyBridge(f, list, () => reply);
+  await f.api.runHistoryBackfill();
+  assert.equal(f.api.getSnapshot().total, 110);
+  for (reply of [{ ...answer("a", [nativeRow(f, 20)]), complete: false },
+    answer("b", [nativeRow(f, 80)]), answer("a", [{ ...nativeRow(f, 30), timestamp: "invalid" }]),
+    { status: "pending", dailyVersion: 1 }, answer("a", [])]) {
+    await f.api.runHistoryBackfill();
+    assert.equal(f.api.getSnapshot().total, 110);
+  }
+});
+
+test("only a complete catalog separates unconfirmed legacy captures, including old dates", async () => {
+  const f = fixture(), list = [{ id: "a", updatedAt: Date.now() }];
+  const prior = new Date();
+  prior.setDate(prior.getDate() - 1);
+  const day = f.api.__test.getDateKey(prior.getTime());
+  for (const row of historyRows(f.api, "missing", [[now(), 300]])) f.api.__test.upsertHistorySessionUsage(row);
+  for (const row of historyRows(f.api, "a", [[prior.toISOString(), 90]])) f.api.__test.upsertHistorySessionUsage(row);
+  const listeners = dailyBridge(f, list, id => answer(id, [nativeRow(f, 20)]));
+  await f.api.runHistoryBackfill();
+  assert.equal(f.api.getSnapshot().total, 30);
+  assert.equal(f.api.getSnapshot().unconfirmedTokens, 300);
+  assert.equal(f.api.getSnapshot(day).total, 0);
+  assert.equal(f.api.getSnapshot(day).unconfirmedTokens, 90);
+  assert.equal(turns(f.api).length, 3);
+  listeners.get("codex/turn/completed")({threadId:"missing"});
+  f.api.refresh();
+  await f.flush();
+  assert.equal(f.api.getSnapshot().total, 60);
+  assert.equal(f.api.getSnapshot().unconfirmedTokens, 0);
+});
+
+test("the last pending segment completes reconciliation without waiting for another catalog scan", async () => {
+  const f = fixture();
+  const list = ["a", "b"].map(id => ({ id, updatedAt: Date.now() }));
+  let reads = 0;
+  dailyBridge(f, list, id => {
+    if (id === "a") return answer(id, [nativeRow(f, 20)]);
+    if (++reads === 1) return { status: "pending", dailyVersion: 1, bytesRead: 128 };
+    return answer(id, []);
+  });
+  for (const row of historyRows(f.api, "missing", [[now(), 300]])) f.api.__test.upsertHistorySessionUsage(row);
+  await f.api.runHistoryBackfill();
+  assert.equal(f.api.getHistoryBackfillStatus().lastResult.complete, false);
+  assert.equal(f.api.getSnapshot().total, 330);
+  f.api.refresh();
+  await f.flush();
+  assert.equal(reads, 2);
+  assert.equal(f.api.getHistoryBackfillStatus().lastResult.complete, true);
+  assert.equal(f.api.getSnapshot().unconfirmedTokens, 300);
+  assert.equal(f.api.getSnapshot().total, 30);
+});
+
+test("legacy host recovers after stale catalog, observes local midnight and ignores duplicate totals", async () => {
+  const f = fixture(), first = new Date();
+  first.setDate(first.getDate() - 1);
+  const prior = first.toISOString();
+  const item = (time, before, input) => ({ observed_at: time, usage: { inputTokens: input, outputTokens: 10,
+    cachedTokens: input / 2, totalTokens: input + 10, contextUsed: before + input + 10 } });
+  const rows = [item(prior, 900, 90), item(now(), 1000, 40), item(now(), 1000, 40)];
+  dailyBridge(f, [], id => ({ status: "ok", session_id: id, history: rows }));
+  f.window.__codexPlusSessionsCall = async (method, opts) => {
+    assert.equal(method, "list");
+    return { data: opts.archived ? [] : [{ id: "legacy", model: "m", updatedAt: Date.now() }] };
+  };
+  await f.api.runHistoryBackfill();
+  assert.equal(f.api.getSnapshot().total, 50);
+  assert.equal(f.api.getSnapshot().calls, 1);
+  assert.equal(f.api.getSnapshot(f.api.__test.getDateKey(+first)).total, 100);
+  assert.equal(f.api.getHistoryBackfillStatus().lastResult.complete, false);
+});
+
+test("destroying a pending daily read prevents a late update", async () => {
+  const f = fixture();
+  let resolve;
+  dailyBridge(f, [{ id: "test", updatedAt: Date.now() }], () => new Promise(done => { resolve = done; }));
+  const pending = f.api.runHistoryBackfill();
+  await f.flush();
+  f.api.destroy();
+  resolve(answer("test", [nativeRow(f, 80)]));
+  await pending;
+  assert.equal(f.api.getSnapshot().total, 0);
+});
+
+test("idle refresh does not rescan tool cards", () => {
+  const f = fixture();
+  let scans = 0;
+  f.context.document.querySelectorAll = selector => {
+    if (selector.includes("exec-shell-body")) scans++;
+    return [];
+  };
+  for (let n = 0; n < 60; n++) f.api.refresh();
+  assert.equal(scans, 0);
+});
+
+test("changing or clearing a price recalculates cached days without changing tokens", async () => {
+  const f = fixture(), prior = new Date();
+  prior.setDate(prior.getDate() - 1);
+  const rows = [nativeRow(f, 100, "my-model"), nativeRow(f, 200, "my-model", prior.toISOString())];
+  dailyBridge(f, [{ id: "a", updatedAt: Date.now() }], id => answer(id, rows));
+  await f.api.runHistoryBackfill();
+  const yesterday = rows[1].dateKey;
+  assert.equal(f.api.getSnapshot().cost, 0);
+  assert.equal(f.api.getSnapshot(yesterday).cost, 0);
+  f.api.setModelPrice("my-model", { input: 2, cachedInput: 1, output: 4, reasoning: 2 });
+  assert.equal(f.api.getSnapshot().cost, 180 / 1e6);
+  assert.equal(f.api.getSnapshot(yesterday).cost, 330 / 1e6);
+  f.api.clearModelPrice("my-model");
+  assert.equal(f.api.getSnapshot().cost, 0);
+  assert.equal(f.api.getSnapshot().total, 110);
+});
+
+test("100 tool cards in one turn use one lookup and keep independent identities", () => {
+  const f = fixture(), turn = { getAttribute: () => "turn" };
+  const cards = Array.from({ length: 100 }, () => ({
+    closest: selector => selector === "[data-turn-key]" ? turn : null,
+    getAttribute: name => name === "data-testid" ? "exec-shell-body" : null,
+  }));
+  let queries = 0;
+  turn.querySelectorAll = f.context.document.querySelectorAll = () => { queries++; return cards; };
+  const events = f.api.__test.extractDomToolCallEvents();
+  assert.equal(new Set(events.map(event => event.id)).size, 100);
+  assert.equal(queries, 1);
+});
+
+test("host notifications are coalesced and a background session can finish while the active one is idle", async () => {
+  const f = fixture(), reads = [], sessions = ["a", "b"].map(id => ({ id, updatedAt: Date.now() }));
+  let input = 10;
+  const listeners = dailyBridge(f, sessions, id => {
+    reads.push(id);
+    return answer(id, [nativeRow(f, id === "a" ? 50 : input)]);
+  });
+  f.window.codexPlus.currentSession = () => ({ id: "local:a" });
+  await f.api.runHistoryBackfill();
+  assert.equal(f.api.getSnapshot().total, 80);
+  input = 80;
+  for (let i = 0; i < 40; i++) listeners.get("codex/thread/tokenUsage/updated")({ threadId: "local:b" });
+  f.context.document.visibilityState = "hidden";
+  f.api.refresh();
+  await f.flush();
+  assert.equal(reads.length, 2);
+  f.context.document.visibilityState = "visible";
+  f.api.refresh();
+  f.api.refresh();
+  await f.flush();
+  assert.deepEqual(reads, ["a", "b", "b"]);
+  assert.equal(f.api.getSnapshot().total, 150);
+});
+
 test("native app-server notifications decode tokenUsage.total, not tokenUsage.last", () => {
   const f = fixture(), payload = nativeUsage("native", 90);
   const candidates = f.api.__test.findUsageCandidates(payload);

@@ -3717,6 +3717,12 @@
     [/^\$ (.+)\n\n以 ! 开头的消息会在当前会话的工作目录里直接运行：不经沙箱，以你的身份拥有完整权限。命令和输出会加入会话上下文。$/, "$$ $1\n\nMessages starting with ! run directly in the current session's working directory without sandboxing, with your full permissions. Both the command and its output are added to the conversation context."],
     [/^没能运行：(.+)$/, "Could not run: $1"],
     [/^退出码 (-?\d+)$/, "Exit code $1"],
+    [/^保存会话保留策略失败：(.+)$/, "Couldn't save session retention policy: $1"],
+    [/^读取会话保留状态失败：(.+)$/, "Couldn't load session retention status: $1"],
+    [/^检查撤销记录失败：(.+)$/, "Couldn't inspect undo record: $1"],
+    [/^无法读取撤销记录：(.+)$/, "Couldn't load undo record: $1"],
+    [/^会话撤销后台任务失败：(.+)$/, "Background undo task failed: $1"],
+    [/^恢复会话失败：(.+)$/, "Couldn't restore session: $1"],
     [/^已把「(.+)」加进「(.+)」，这家现在有 (\d+) 个账号。$/, "Added \"$1\" to \"$2\"; it now has $3 accounts."],
     [/^「(.+)」不是同一种账号，不能加进去；要单独用请在列表里添加$/, "\"$1\" is a different kind of account; add it from the list to use it on its own"],
     [/^「(.+)」已从 (.+) 更新到 (.+)。$/, "Updated \"$1\" from $2 to $3."],
@@ -6367,6 +6373,15 @@
       .codex-plus-settings .codex-plus-width-input,
       .codex-plus-settings .codex-plus-service-input { height: 28px; padding: 0 10px; }
       .codex-plus-settings .codex-plus-width-input { width: 60px; min-width: 48px; }
+      .codex-plus-settings .codex-plus-width-input[name="usageHistoryStorageMiB"] {
+        width: 96px;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        appearance: textfield;
+      }
+      .codex-plus-settings .codex-plus-width-input[name="usageHistoryStorageMiB"]::-webkit-inner-spin-button { appearance: none; }
+      .codex-plus-settings .codex-plus-usage-unit { width: 52px; padding-inline: 6px; }
+      .codex-plus-settings .codex-plus-usage-unit:disabled { opacity: .55; cursor: default; }
       .codex-plus-settings .codex-plus-daily-project-controls .codex-plus-daily-project-path { width: 220px; min-width: 140px; text-align: left; }
       .codex-plus-settings .codex-plus-action-button,
       .codex-plus-settings .codex-plus-issue-button { white-space: normal; overflow-wrap: anywhere; }
@@ -12078,6 +12093,16 @@
    * 值没变就不写属性，避免无谓的 DOM 变更触发扫描。
    */
   function syncCodexPlusBackendToggleButtons() {
+    document.querySelectorAll("[data-codex-plus-usage-policy]").forEach((input) => {
+      const saving = input.dataset.saving === "true";
+      const disabled = codexPlusBackendSettings.usageHistoryEnabled !== true || saving;
+      if (input.disabled !== disabled) input.disabled = disabled;
+      const unit = input.parentElement.querySelector("[data-codex-plus-usage-unit]");
+      if (unit && unit.disabled !== disabled) unit.disabled = disabled;
+      const stored = codexPlusBackendSettings[input.name];
+      const value = stored == null ? input.defaultValue : usagePolicyDisplay(stored, Number(input.dataset.usageScale));
+      if (!saving && document.activeElement !== input && input.value !== value) input.value = value;
+    });
     document.querySelectorAll(".codex-plus-toggle[data-codex-backend-setting]").forEach((button) => {
       const key = button.getAttribute("data-codex-backend-setting");
       const enabled = String(!!codexPlusBackendSettings[key]);
@@ -13988,6 +14013,9 @@
   // 没有设置项的内置拓展（清单顶层 builtins）经 /user-scripts/set-script-enabled 启停。
   // 这里不写任何一份设置文案：拿不到清单时只显示原因与重试，绝不退回写死的副本。
   let codexPlusSettingsCatalog = null;
+  const usageCapacityMinMiB = 64;
+  const usageCapacityMaxMiB = 65536;
+  let usageCapacityScale = null;
   // idle / loading / failed / ok。idle 与 loading 渲染相同的“正在读取”。
   let codexPlusSettingsCatalogStatus = { status: "idle", message: "" };
   let codexPlusSettingsCatalogRequest = null;
@@ -14405,20 +14433,20 @@
 
   async function loadCodexPlusUsageStorage(details) {
     const size = details.querySelector("[data-usage-storage-bytes]");
-    const index = details.querySelector("[data-usage-index-bytes]");
     const path = details.querySelector("[data-usage-storage-directory]");
     details.dataset.loading = "true";
     try {
       const result = await postJson("/settings/usage-history-storage", {});
-      if (result.status !== "ok" || !Number.isSafeInteger(result.bytes) || !Number.isSafeInteger(result.indexBytes)
-        || result.indexBytes < 0 || result.bytes < result.indexBytes || typeof result.directory !== "string") {
+      if (result.status !== "ok" || !Number.isSafeInteger(result.bytes)
+        || result.bytes < 0 || typeof result.directory !== "string") {
         throw new Error(result.message || _codexPlusSettingsL("未取得用量库存储信息", "Failed to fetch usage DB storage info"));
       }
-      const formatBytes = (bytes) => bytes < 1024 ** 2
-        ? `${bytes.toLocaleString()} B`
-        : `${(bytes / 1024 ** 2).toLocaleString(undefined, { maximumFractionDigits: 2 })} MiB`;
+      const formatBytes = (bytes) => {
+        const scale = bytes >= 1024 ** 3 ? 1024 ** 3 : bytes >= 1024 ** 2 ? 1024 ** 2 : 1;
+        const unit = scale === 1 ? "B" : scale === 1024 ** 2 ? "MiB" : "GiB";
+        return `${(bytes / scale).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${unit}`;
+      };
       size.textContent = formatBytes(result.bytes);
-      index.textContent = _codexPlusSettingsL(`（索引 ${formatBytes(result.indexBytes)}）`, ` (index: ${formatBytes(result.indexBytes)})`);
       const shortDir = result.directory
         .replace(/^\/Users\/[^/]+(?=\/|$)/, "~")
         .replace(/^\/home\/[^/]+(?=\/|$)/, "~")
@@ -14427,21 +14455,26 @@
       path.title = result.directory;
     } catch (error) {
       size.textContent = _codexPlusSettingsL("读取失败", "Failed to load");
-      index.textContent = "";
       path.textContent = error.message;
     } finally {
       delete details.dataset.loading;
     }
   }
 
+  function usagePolicyDisplay(value, scale) {
+    // 四位小数足以无损往返整数 MiB，避免单位切换改写设置。
+    return scale === 1 ? String(value) : String(Number((value / scale).toFixed(4)));
+  }
+
   function renderCodexPlusSettingsCatalogRow(item, options = {}) {
     const title = escapeHtml(_codexPlusSettingsL(item.title, item.titleEn || ""));
+    const catalogInputs = Array.isArray(item.codexInputs) ? item.codexInputs : [];
     let control = "";
     if (item.control === "bool") {
       const localKey = codexPlusLocalSettingKey(item.key);
       const binding = localKey ? `data-codex-plus-setting="${escapeHtml(localKey)}"` : `data-codex-backend-setting="${escapeHtml(item.key)}"`;
       const toggle = `<button type="button" class="codex-plus-toggle" ${binding} role="switch" aria-checked="false" aria-label="${title}"><span></span></button>`;
-      const inputs = (Array.isArray(item.codexInputs) ? item.codexInputs : []).map(renderCodexPlusSettingsCatalogInput).join("");
+      const inputs = catalogInputs.map(renderCodexPlusSettingsCatalogInput).join("");
       control = inputs ? `<div class="codex-plus-width-control">${inputs}${toggle}</div>` : toggle;
     }
     // 不认识的控件类型宁可不显示，也不显示一个点了不生效的行。
@@ -14455,10 +14488,29 @@
     const storage = item.key === "usageHistoryEnabled" ? `
                 <div class="codex-plus-row" data-codex-plus-usage-storage>
                   <div role="status">
-                    <div class="codex-plus-row-title">${escapeHtml(_codexPlusSettingsL("用量库占用", "Usage DB size"))} <span data-usage-storage-bytes>${escapeHtml(_codexPlusSettingsL("正在读取", "Loading"))}</span><span data-usage-index-bytes></span></div>
+                    <div class="codex-plus-row-title">${escapeHtml(_codexPlusSettingsL("用量库占用", "Usage DB size"))} <span data-usage-storage-bytes>${escapeHtml(_codexPlusSettingsL("正在读取", "Loading"))}</span></div>
                     <div class="codex-plus-row-description">${escapeHtml(_codexPlusSettingsL("保存目录", "Save directory"))} <span data-usage-storage-directory></span></div>
                   </div>
-                </div>` : "";
+                </div>${catalogInputs.map(({ id, label, labelEn, hint, hintEn }) => {
+      const capacity = id === "usageHistoryStorageMiB";
+      const value = codexPlusBackendSettings[id] ?? (capacity ? 4096 : 60);
+      const scale = capacity ? usageCapacityScale ?? (value >= 1024 ? 1024 : 1) : 1;
+      const disabled = codexPlusBackendSettings.usageHistoryEnabled !== true ? " disabled" : "";
+      const unitLabel = escapeHtml(_codexPlusSettingsL("切换容量单位（MiB / GiB）", "Switch capacity unit (MiB / GiB)"));
+      return `
+                <div class="codex-plus-row">
+                  <div>
+                    <label class="codex-plus-row-title" for="codex-plus-${id}">${escapeHtml(_codexPlusSettingsL(label, labelEn))}</label>
+                    <div class="codex-plus-row-description" id="codex-plus-${id}-help">${escapeHtml(_codexPlusSettingsL(hint, hintEn))}</div>
+                  </div>
+                  <div class="codex-plus-inline-number">
+                    <input id="codex-plus-${id}" name="${id}" class="codex-plus-width-input" data-codex-plus-usage-policy data-usage-scale="${scale}" type="number" inputmode="${scale === 1 ? "numeric" : "decimal"}" required min="${capacity ? usageCapacityMinMiB / scale : 1}" max="${capacity ? usageCapacityMaxMiB / scale : 365}" step="${scale === 1 ? "1" : "any"}" value="${usagePolicyDisplay(value, scale)}" aria-describedby="codex-plus-${id}-help"${disabled}>
+                    ${capacity
+                      ? `<button type="button" class="codex-plus-action-button codex-plus-usage-unit" data-codex-plus-usage-unit title="${unitLabel}" aria-label="${unitLabel}"${disabled}>${scale === 1 ? "MiB" : "GiB"}</button>`
+                      : `<span class="codex-plus-inline-number-unit">${_codexPlusSettingsL("天", "d")}</span>`}
+                  </div>
+                </div>`;
+    }).join("")}` : "";
     return `
                 <div class="codex-plus-row" data-codex-plus-setting-row="${escapeHtml(item.key)}"${builtin}${param}>
                   <div><div class="codex-plus-row-title">${renderCodexPlusSettingsCatalogTitle(item, rawDescription)}</div><div class="codex-plus-row-description"${descriptionData}>${description}</div>${item.key === "codexAppNativeFastUnlock" ? '<div class="codex-plus-row-description" data-codex-plus-native-fast-status="true" role="status" hidden></div>' : ""}</div>
@@ -14713,6 +14765,33 @@
     }, true);
     overlay.addEventListener("change", (event) => {
       const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+      const policy = target?.closest("[data-codex-plus-usage-policy]");
+      if (policy) {
+        if (policy.disabled) return;
+        const key = policy.name;
+        const scale = Number(policy.dataset.usageScale);
+        const previous = codexPlusBackendSettings[key] ?? Math.round(Number(policy.defaultValue) * scale);
+        if (!policy.reportValidity()) {
+          policy.value = usagePolicyDisplay(previous, scale);
+          return;
+        }
+        const value = Math.round(policy.valueAsNumber * scale);
+        if (previous === value) return;
+        policy.dataset.saving = "true";
+        syncCodexPlusBackendToggleButtons();
+        void postJson("/settings/set", { [key]: value }).then((saved) => {
+          if (saved[key] !== value) throw new Error(saved.message || _codexPlusSettingsL("设置未保存", "Setting was not saved"));
+          codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: value };
+          emitCodexPlusSettingsChanged(key, value, true);
+        }).catch((error) => {
+          policy.value = usagePolicyDisplay(previous, scale);
+          showToast(_codexPlusSettingsL(`保存用量设置失败：${error.message}`, `Could not save usage setting: ${error.message}`), { type: "error" });
+        }).finally(() => {
+          delete policy.dataset.saving;
+          syncCodexPlusBackendToggleButtons();
+        });
+        return;
+      }
       if (typeof handleCodexPlusExtensionConfigChange === "function" && handleCodexPlusExtensionConfigChange(target)) return;
       if (typeof handleCodexPlusServiceSettingsChange === "function" && handleCodexPlusServiceSettingsChange(target)) return;
       const widthInput = target?.closest("[data-codex-plus-conversation-view-width]");
@@ -14734,6 +14813,21 @@
     }, true);
     overlay.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+      const usageUnit = target?.closest("[data-codex-plus-usage-unit]");
+      if (usageUnit) {
+        const policy = usageUnit.parentElement.querySelector("[data-codex-plus-usage-policy]");
+        const scale = Number(policy.dataset.usageScale);
+        const value = codexPlusBackendSettings[policy.name] ?? Math.round(Number(policy.defaultValue) * scale);
+        const next = usageCapacityScale = scale === 1 ? 1024 : 1;
+        policy.dataset.usageScale = String(next);
+        policy.min = String(usageCapacityMinMiB / next);
+        policy.max = String(usageCapacityMaxMiB / next);
+        policy.step = next === 1 ? "1" : "any";
+        policy.inputMode = next === 1 ? "numeric" : "decimal";
+        policy.defaultValue = policy.value = usagePolicyDisplay(value, next);
+        usageUnit.textContent = next === 1 ? "MiB" : "GiB";
+        return;
+      }
       // 拓展注册的菜单项。放在最前面是因为它的判定完全基于自己的 data 属性，
       // 与下面那些内置分支不会重叠；万一将来重叠，也应当由拓展优先拿到。
       if (handleCodexPlusExtensionMenuClick(target)) return;
@@ -32781,6 +32875,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
             xhigh: "极高",
             max: "Max",
             ultra: "Ultra",
+            persistent: "Persistent",
           },
         }
       : {
@@ -32816,6 +32911,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
             xhigh: "Extra High",
             max: "Max",
             ultra: "Ultra",
+            persistent: "Persistent",
           },
         };
   }
@@ -34312,6 +34408,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (text === "high" || text === "高") return "high";
     if (text === "max" || text === "maximum" || text === "最大") return "max";
     if (text === "ultra" || text === "极致") return "ultra";
+    if (text === "persistent" || text === "循环思考" || text === "持续" || text === "持续思考" || text === "持久") return "persistent";
     return "";
   }
 
@@ -51228,18 +51325,102 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return button;
   }
 
-  function dailyUiApplyPlan(root) {
+  const dailyUiPlanLabelPattern = /^(?:Plan|Plan mode|计划|计划模式|规划|方案|計劃|計畫|規劃)$/i;
+  const dailyUiPlanRetryDelaysMs = [350, 500, 800, 1200, 1800];
+  const dailyUiPlanPending = new WeakMap();
+
+  function dailyUiDispatchHostMessage(data) {
+    // Codex 宿主消息桥校验 source === window 与同源 origin，缺少时会被静默丢弃。
+    window.dispatchEvent(new MessageEvent("message", {
+      data,
+      source: window,
+      origin: window.location?.origin || "",
+    }));
+  }
+
+  function dailyUiHasActivePlan(root) {
+    return [...root.querySelectorAll("button[aria-label]")].some((button) =>
+      dailyUiPlanLabelPattern.test((button.getAttribute("aria-label") || "").trim()));
+  }
+
+  function dailyUiClearPendingPlan(root, markSeen = false) {
+    const state = dailyUiPlanPending.get(root);
+    if (state) {
+      if (state.timer) clearTimeout(state.timer);
+      state.cleanup?.();
+      dailyUiPlanPending.delete(root);
+    }
+    if (markSeen && root) root.dataset.codexPlusDailyDraftSeen = "true";
+  }
+
+  function dailyUiApplyPlan(root, isEnabled) {
     if (!root || root.dataset.codexPlusDailyDraftSeen === "true") return;
+    if (typeof isEnabled === "function" && !isEnabled()) {
+      dailyUiClearPendingPlan(root, false);
+      return;
+    }
     const editor = root.querySelector('[data-codex-composer][contenteditable="true"]');
-    const controls = root.querySelector('[data-composer-leading-controls]');
-    if (!editor || !controls || root.closest('[data-app-shell-active-page="false"]') || !root.getClientRects().length) return;
-    root.dataset.codexPlusDailyDraftSeen = "true";
+    const controls = root.querySelector('[data-composer-leading-controls], button[aria-label]');
+    if (!editor || !controls || root.closest('[data-app-shell-active-page="false"], [data-codex-inactive-chat-pane], [inert]') || !root.getClientRects().length) {
+      dailyUiClearPendingPlan(root, false);
+      return;
+    }
     const locale = String(document.documentElement.lang || navigator.language || "");
-    if (!/^(?:en|zh)(?:-|$)/i.test(locale)) return;
-    const activePlan = [...controls.querySelectorAll("button[aria-label]")].some((button) =>
-      /^(?:Plan|Plan mode|计划|计划模式|规划|方案|計劃|計畫|規劃)$/i.test(button.getAttribute("aria-label").trim()));
-    if (activePlan || editor.textContent.trim() || root.querySelector('[data-above-composer-conversation-id]')) return;
-    window.dispatchEvent(new MessageEvent("message", { data: { type: "run-command", id: "composer.togglePlanMode" } }));
+    if (!/^(?:en|zh)(?:-|$)/i.test(locale)) {
+      dailyUiClearPendingPlan(root, true);
+      return;
+    }
+    if (dailyUiHasActivePlan(root) || editor.textContent.trim() || root.querySelector('[data-above-composer-conversation-id]')) {
+      dailyUiClearPendingPlan(root, true);
+      return;
+    }
+    let state = dailyUiPlanPending.get(root);
+    // 等待上一轮切换提交生效期间不重复派发 toggle，防止连续触发把刚开启的 Plan 切回关闭。
+    if (state?.timer) return;
+    if (!state) {
+      const cancelOnUserIntent = (event) => {
+        if (event && event.isTrusted === false) return;
+        dailyUiClearPendingPlan(root, true);
+      };
+      const cancelOnPlanShortcut = (event) => {
+        if (event && event.isTrusted === false) return;
+        if (event?.key === "Tab" && event.shiftKey) dailyUiClearPendingPlan(root, true);
+      };
+      root.addEventListener?.("pointerdown", cancelOnUserIntent, { capture: true, once: true });
+      root.addEventListener?.("keydown", cancelOnUserIntent, { capture: true, once: true });
+      window.addEventListener?.("keydown", cancelOnPlanShortcut, { capture: true });
+      state = {
+        attempts: 0,
+        timer: 0,
+        cleanup: () => {
+          root.removeEventListener?.("pointerdown", cancelOnUserIntent, { capture: true });
+          root.removeEventListener?.("keydown", cancelOnUserIntent, { capture: true });
+          window.removeEventListener?.("keydown", cancelOnPlanShortcut, { capture: true });
+        },
+      };
+      dailyUiPlanPending.set(root, state);
+    }
+    // 启动初期模式列表尚未返回时 composer.togglePlanMode 还未注册，需要按冷却退避重试直到徽章生效或达到上限。
+    dailyUiDispatchHostMessage({ type: "run-command", id: "composer.togglePlanMode" });
+    if (dailyUiPlanPending.get(root) !== state) return;
+    if (dailyUiHasActivePlan(root) || editor.textContent.trim() || root.querySelector('[data-above-composer-conversation-id]')) {
+      dailyUiClearPendingPlan(root, true);
+      return;
+    }
+    const delay = dailyUiPlanRetryDelaysMs[state.attempts];
+    state.attempts += 1;
+    if (delay === undefined) {
+      dailyUiClearPendingPlan(root, true);
+      return;
+    }
+    state.timer = setTimeout(() => {
+      state.timer = 0;
+      if (!root.isConnected) {
+        dailyUiClearPendingPlan(root, false);
+        return;
+      }
+      dailyUiApplyPlan(root, isEnabled);
+    }, delay);
   }
 
   function dailyUiSidebarSelector(id) {
@@ -51356,7 +51537,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function dailyUiNavigateToMark(mark) {
     if (dailyUiMountedThread(currentThreadScroller()) === mark.thread) return true;
     if (mark.host === "local") {
-      window.dispatchEvent(new MessageEvent("message", { data: { type: "navigate-to-route", path: `/local/${mark.thread}` } }));
+      dailyUiDispatchHostMessage({ type: "navigate-to-route", path: `/local/${mark.thread}` });
       return true;
     }
     for (const row of sessionRows()) {
@@ -51436,9 +51617,24 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       if (content && !sidebarStyle.isConnected) document.head.appendChild(sidebarStyle);
       if (!content && sidebarStyle.isConnected) sidebarStyle.remove();
     }
+    const pendingPlanRoots = new Set();
+    const clearAllPendingPlans = () => {
+      for (const root of pendingPlanRoots) dailyUiClearPendingPlan(root, false);
+      pendingPlanRoots.clear();
+    };
+    const isPlanEnabled = () => ctx.storage.get("defaultPlan", false) === true;
     const plan = () => {
-      if (ctx.storage.get("defaultPlan", false) === true) {
-        for (const root of document.querySelectorAll('main [data-codex-composer-root][data-composer-placement="home"]')) dailyUiApplyPlan(root);
+      if (!isPlanEnabled()) {
+        clearAllPendingPlans();
+        return;
+      }
+      for (const root of pendingPlanRoots) {
+        if (!root.isConnected || !dailyUiPlanPending.has(root)) pendingPlanRoots.delete(root);
+      }
+      for (const root of document.querySelectorAll('main [data-codex-composer-root][data-composer-placement="home"]')) {
+        dailyUiApplyPlan(root, isPlanEnabled);
+        if (dailyUiPlanPending.has(root)) pendingPlanRoots.add(root);
+        else pendingPlanRoots.delete(root);
       }
     };
     let pendingJump;
@@ -51529,7 +51725,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     ctx.listen(window, "wheel", () => pendingJump?.(), { capture: true, passive: true });
     ctx.listen(window, "touchstart", () => pendingJump?.(), { capture: true, passive: true });
     ctx.listen(window, "keydown", () => pendingJump?.(), { capture: true });
-    ctx.effect(() => { syncSidebar(); syncActions(); plan(); return () => { sidebarStyle.remove(); pendingJump?.(); }; });
+    ctx.effect(() => { syncSidebar(); syncActions(); plan(); return () => { sidebarStyle.remove(); pendingJump?.(); clearAllPendingPlans(); }; });
   }
   /**
    * Codex++ 设置页里的「皮肤」分区（内置拓展「梦皮主题」注册，见 96-builtin-extensions.js）。
@@ -53166,8 +53362,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   async function codexPlusSyncSlashSkillsBar(editor) {
-    const found = codexPlusSlashQueryBeforeCaret(editor);
-    if (!found || !codexPlusSlashSkillsBarEnabled()) {
+    const found = codexPlusSlashSkillsBarEnabled() && codexPlusSlashQueryBeforeCaret(editor);
+    if (!found) {
       codexPlusHideSlashSkillsBar();
       return;
     }

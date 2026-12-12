@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
+import { sameLocalSessionFilter } from "./management-model.ts";
 import { parse } from "@babel/parser";
 import { transformSync } from "esbuild";
 import { mergeRotatedAuthContents, rebaseSettingsEdits } from "./settings-rebase.ts";
@@ -179,7 +180,7 @@ test("late session-page results cannot replace a newer page or start fallback pa
   const requests: Array<{ offset: number; resolve: (value: unknown) => void }> = [];
   const pages: number[] = [];
   const refresh = action("refreshLocalSessions", {
-    localSessionsRequestSequence: { current: 0 },
+    localSessionRequest: { current: 0 }, sameLocalSessionFilter,
     localSessionFilter: { current: { query: "", archived: false } },
     run: (task: () => unknown) => task(),
     call: (_: string, args: { request: { offset: number } }) => new Promise((resolve) => requests.push({ offset: args.request.offset, resolve })),

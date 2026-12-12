@@ -161,8 +161,8 @@
   }
 
   async function codexPlusSyncSlashSkillsBar(editor) {
-    const found = codexPlusSlashQueryBeforeCaret(editor);
-    if (!found || !codexPlusSlashSkillsBarEnabled()) {
+    const found = codexPlusSlashSkillsBarEnabled() && codexPlusSlashQueryBeforeCaret(editor);
+    if (!found) {
       codexPlusHideSlashSkillsBar();
       return;
     }

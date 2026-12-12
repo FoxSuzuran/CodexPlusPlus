@@ -5760,6 +5760,52 @@ mod tests {
     }
 
     #[test]
+    fn gpt63_astra_fast_tiers_reach_the_gateway_catalog() {
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(
+            serde_json::from_value(json!({
+                "relay": RelayProfile {
+                    id: "official".into(),
+                    relay_mode: RelayMode::Official,
+                    protocol: RelayProtocol::Responses,
+                    auth_contents: r#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture","account_id":"fixture"}}"#.into(),
+                    model: "gpt-6.3-astra".into(),
+                    model_list: "gpt-6.3-astra".into(),
+                    ..RelayProfile::default()
+                }
+            }))
+            .unwrap(),
+        );
+        let binding = AgentBinding {
+            model: "gpt-6.3-astra".into(),
+            token: crate::gateway::store::new_client_token(&ToolId::Codex),
+            ..AgentBinding::default()
+        };
+        let catalog = |gateway: &GatewaySettings| {
+            let profile = codex_gateway_profile(gateway, &binding, 57390, false).unwrap();
+            serde_json::from_str::<Value>(&profile.model_metadata).unwrap()
+        };
+
+        let metadata = catalog(&gateway);
+        assert_eq!(metadata["gpt-6.3-astra"]["service_tiers"][0]["id"], "priority");
+        assert_eq!(
+            metadata["gpt-6.3-astra"]["additional_speed_tiers"],
+            json!(["fast"])
+        );
+
+        gateway.providers[0].relay.model_metadata =
+            r#"{"gpt-6.3-astra":{"codex_plus_fast_support":"unsupported"}}"#.into();
+        let metadata = catalog(&gateway);
+        assert_eq!(metadata["gpt-6.3-astra"]["service_tiers"], json!([]));
+        assert_eq!(metadata["gpt-6.3-astra"]["additional_speed_tiers"], json!([]));
+
+        let relay = &mut gateway.providers[0].relay;
+        relay.relay_mode = RelayMode::PureApi;
+        relay.model_metadata.clear();
+        assert_eq!(catalog(&gateway)["gpt-6.3-astra"]["service_tiers"], json!([]));
+    }
+
+    #[test]
     fn model_entry_input_modalities_matches_gateway_catalog() {
         let mut gateway = GatewaySettings::default();
         gateway.providers.push(
@@ -5770,7 +5816,7 @@ mod tests {
                     base_url: "https://gateway.test/v1".into(),
                     api_key: "sk-test".into(),
                     model: "gpt-6.2-sol".into(),
-                    model_list: "gpt-6.2-sol\ndeepseek-v4-flash".into(),
+                    model_list: "gpt-6.2-sol\ndeepseek-v4-flash\ndeepseek-v4-pro".into(),
                     ..RelayProfile::default()
                 }
             }))
@@ -5778,7 +5824,7 @@ mod tests {
         );
         let binding = AgentBinding {
             model: "gpt-6.2-sol".into(),
-            extra_models: vec!["deepseek-v4-flash".into()],
+            extra_models: vec!["deepseek-v4-flash".into(), "deepseek-v4-pro".into()],
             token: crate::gateway::store::new_client_token(&ToolId::Unknown("pi".into())),
             ..AgentBinding::default()
         };
@@ -5786,11 +5832,12 @@ mod tests {
             model_entry_input_modalities(gateway, &binding, model)
         };
         assert_eq!(modalities(&gateway, "gpt-6.2-sol"), vec!["text", "image"]);
-        assert_eq!(modalities(&gateway, "deepseek-v4-flash"), vec!["text"]);
+        assert_eq!(modalities(&gateway, "deepseek-v4-flash"), vec!["text", "image"]);
+        assert_eq!(modalities(&gateway, "deepseek-v4-pro"), vec!["text"]);
 
         let catalog = codex_gateway_model_catalog(&gateway, &binding);
         let metadata: Value = serde_json::from_str(&catalog.model_metadata).unwrap();
-        for model in ["gpt-6.2-sol", "deepseek-v4-flash"] {
+        for model in ["gpt-6.2-sol", "deepseek-v4-flash", "deepseek-v4-pro"] {
             assert_eq!(
                 metadata[model]["input_modalities"],
                 json!(modalities(&gateway, model)),
@@ -5802,8 +5849,10 @@ mod tests {
         let by_id = |id: &str| models.iter().find(|entry| entry.id == id).unwrap();
         assert_eq!(by_id("gpt-6.2-sol").input_modalities, vec!["text", "image"]);
         assert!(by_id("gpt-6.2-sol").supports_reasoning);
-        assert_eq!(by_id("deepseek-v4-flash").input_modalities, vec!["text"]);
+        assert_eq!(by_id("deepseek-v4-flash").input_modalities, vec!["text", "image"]);
         assert!(by_id("deepseek-v4-flash").supports_reasoning);
+        assert_eq!(by_id("deepseek-v4-pro").input_modalities, vec!["text"]);
+        assert!(by_id("deepseek-v4-pro").supports_reasoning);
 
         gateway.providers[0].relay.model_metadata =
             r#"{"gpt-6.2-sol":{"input_modalities":["text"]}}"#.into();

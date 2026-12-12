@@ -26,6 +26,8 @@
 
 ## Daily Token Usage 1.4.19
 
+2026-12-12。合并版还需依次应用 `daily-token-sidebar-layout.patch` 和 `daily-token-host-statistics.patch`。补丁顺序、校验值、回归测试和旧宿主的统计范围见[每日用量核对记录](../docs/reports/2026-12-12-v2.9.12-daily-usage.md)。
+
 2026-11-23。以脚本市场提交 `05ed683c52b0` 的 1.4.19 为基线，吸收深色模式配色修复，保留本地 1.4.18 的累计采集、并行会话回填、流式扫描优化和图片预览避让。新版仍读写原有统计和价格记录。
 
 | 文件 | SHA-256 |

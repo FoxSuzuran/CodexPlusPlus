@@ -24,6 +24,8 @@
 
 使用 `tokenlens-1.0.5-usage-metrics.patch`。回放目录里的原件命名为 `market-tokenlens-for-codex.js`，核对哈希后按本页的回放流程应用。脚本仍使用已有主题设置和用量账本。
 
+2026-12-12。在上述修复版上继续应用 `tokenlens-lazy-details.patch`，得到修订 45，SHA-256 为 `0201801d165987a91fed2fe62f9b114f4787fa2d905486e6d9ee20a4dace3650`。热更新只涉及 TokenLens。详见[长会话性能复测](../docs/reports/2026-12-12-renderer-latency.md)。
+
 ## Daily Token Usage 1.4.19
 
 2026-12-12。合并版还需依次应用 `daily-token-sidebar-layout.patch` 和 `daily-token-host-statistics.patch`。补丁顺序、校验值、回归测试和旧宿主的统计范围见[每日用量核对记录](../docs/reports/2026-12-12-v2.9.12-daily-usage.md)。

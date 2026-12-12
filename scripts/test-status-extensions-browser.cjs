@@ -186,9 +186,10 @@ async function main() {
     </main></body></html>`);
     const usagePolling = await page.evaluate(script => {
       const source = new Function("window", "clearTimeout", `${script}
-        return { tick: codexPlusUsageTick, host: codexPlusUsageHost, state: codexPlusUsageState };
+        return { tick: codexPlusUsageTick, host: codexPlusUsageHost, state: codexPlusUsageState,
+          observe: codexPlusUsageObserve, complete: codexPlusUsageNoteTurnCompleted };
       `);
-      const { tick, host, state } = source({ setTimeout: () => 1 }, () => {});
+      const { tick, host, state, observe, complete } = source({ setTimeout: () => 1 }, () => {});
       const id = "12345678-1234-1234-1234-123456789abc";
       const events = [{ t: new Date().toISOString(), turn_id: "turn-599", input_tokens: 80, output_tokens: 20 }];
       let timingScope;
@@ -208,6 +209,10 @@ async function main() {
       };
       const badge = () => main.querySelector('[data-content-search-turn-key="turn-599"] [data-codex-plus-turn-usage]');
       return (async () => {
+        const background = document.createElement("section");
+        background.dataset.appShellActivePage = "false";
+        document.body.append(background);
+        observe();
         await tick();
         if (timingScope?.timingThreadId !== id || timingScope.limit !== 100) {
           throw new Error("status line must request only this thread's timing fields");
@@ -215,8 +220,17 @@ async function main() {
         const first = badge();
         const saved = state.turnUsage.get(id);
         scans = 0;
+        const original = Element.prototype.getBoundingClientRect;
+        let backgroundReads = 0;
+        Element.prototype.getBoundingClientRect = function () { backgroundReads++; return original.call(this); };
+        for (let i = 0; i < 100; i++) {
+          complete("background-" + i);
+          background.insertAdjacentHTML("beforeend", '<div class="turn-action-controls"></div>');
+        }
+        await Promise.resolve();
+        Element.prototype.getBoundingClientRect = original;
         for (let i = 0; i < 8; i++) await tick();
-        const unchanged = { scans, reusedCache: state.turnUsage.get(id) === saved };
+        const unchanged = { scans, backgroundReads, reusedCache: state.turnUsage.get(id) === saved };
         events[0].output_tokens = 40;
         await tick();
         const updatedLabel = badge().textContent;
@@ -224,11 +238,14 @@ async function main() {
         const rebuilt = host.cloneNode(false);
         rebuilt.innerHTML = "<span data-assistant-message-sent-time>12:00</span>";
         host.replaceWith(rebuilt);
+        await Promise.resolve();
         await tick();
+        state.observer.disconnect();
+        cancelAnimationFrame(state.placementFrame);
         return { ...unchanged, updatedLabel, rebuiltLabel: badge().textContent, attached: rebuilt.contains(badge()) };
       })();
     }, fs.readFileSync(path.join(root, "assets/extensions/usage-statusline/statusline.js"), "utf8"));
-    assert.deepEqual(usagePolling, { scans: 8, reusedCache: true, updatedLabel: "120 tokens", rebuiltLabel: "120 tokens", attached: true });
+    assert.deepEqual(usagePolling, { scans: 0, backgroundReads: 0, reusedCache: true, updatedLabel: "120 tokens", rebuiltLabel: "120 tokens", attached: true });
     assert.deepEqual(pageErrors, []);
     fs.writeFileSync(path.join(root, "target/temp/v220-status-extensions-browser-result.json"),
       JSON.stringify({ ...result, turnBadges, usagePolling, browser: browser.version(), pageErrors }, null, 2) + "\n");

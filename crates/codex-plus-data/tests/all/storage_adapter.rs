@@ -1315,6 +1315,66 @@ fn thread_usage_history_reads_rollout_token_count_events() {
 }
 
 #[test]
+fn badge_history_only_returns_the_last_call_per_turn_without_affecting_full_history() {
+    let tmp = tempdir().unwrap();
+    let db = tmp.path().join("state_5.sqlite");
+    let path = tmp.path().join("rollout.jsonl");
+    let mut log = String::new();
+    for i in 0..4 {
+        log.push_str(&format!("{{\"type\":\"turn_context\",\"payload\":{{\"turn_id\":\"t{i}\"}}}}\n"));
+        for n in (0..200).chain([1]) {
+            let row = json!({"type":"event_msg","timestamp":format!("2026-11-11T00:00:00.{n:03}Z"),
+                "payload":{"type":"token_count","info":{"last_token_usage":{
+                    "input_tokens":100, "cached_input_tokens": 50, "output_tokens":n, "reasoning_output_tokens":5,
+                    "total_tokens":100+n}}}});
+            log.push_str(&format!("{row}\n"));
+        }
+    }
+    fs::write(&path, log).unwrap();
+    create_codex_thread_db(&db, &path);
+    let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(tmp.path().join("backups")));
+    let thread = session("local:t1", "Codex Thread");
+    let full = adapter.codex_thread_usage_history(&thread);
+    let compact = adapter.codex_thread_usage_badges(&thread);
+    assert_eq!(full["history"].as_array().unwrap().len(), 804);
+    assert_eq!(compact["history"].as_array().unwrap().len(), 4);
+    for row in compact["history"].as_array().unwrap() {
+        assert_eq!(row["usage"]["totalTokens"], 299);
+        assert_eq!(row["usage"]["reasoningTokens"], 5);
+        assert_eq!(row["usage"]["cachedTokens"], 50);
+    }
+    let size = |v: &serde_json::Value| serde_json::to_vec(v).unwrap().len();
+    eprintln!("badge payload: full={} compact={}", size(&full), size(&compact));
+    assert!(size(&compact) * 100 < size(&full));
+}
+
+#[test]
+fn thread_usage_history_keeps_escaped_counts_and_task_boundaries() {
+    let tmp = tempdir().unwrap();
+    let db = tmp.path().join("state_5.sqlite");
+    let path = tmp.path().join("rollout.jsonl");
+    fs::write(&path, concat!(
+        "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"old\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"new\"}}\n",
+        "{\"type\":\"turn_context\",\"payload\":{}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"text\":\"ignore\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_\\u0063ount\",\"info\":{\"last_token_usage\":{\"input_tokens\":10,\"output_tokens\":4}}}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_completed\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":2}}}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_started\",\"turn_id\":\"third\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":5}}}}\n",
+    )).unwrap();
+    create_codex_thread_db(&db, &path);
+    let adapter = SQLiteStorageAdapter::new(&db, BackupStore::new(tmp.path().join("backups")));
+    let answer = adapter.codex_thread_usage_history(&session("local:t1", "Codex Thread"));
+    assert_eq!(answer["history"].as_array().unwrap().len(), 3);
+    assert_eq!(answer["history"][0]["turn_id"], "new");
+    assert_eq!(answer["history"][0]["usage"]["inputTokens"], 10);
+    assert_eq!(answer["history"][1]["turn_id"], "");
+    assert_eq!(answer["history"][2]["turn_id"], "third");
+}
+
+#[test]
 fn thread_usage_live_reads_only_the_tail_of_the_rollout() {
     let tmp = tempdir().unwrap();
     let db_path = tmp.path().join("state_5.sqlite");

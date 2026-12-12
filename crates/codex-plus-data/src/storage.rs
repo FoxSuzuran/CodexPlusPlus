@@ -633,6 +633,15 @@ impl SQLiteStorageAdapter {
     }
 
     pub fn codex_thread_usage_history(&self, session: &SessionRef) -> serde_json::Value {
+        self.thread_usage_rows(session, false)
+    }
+
+    /// 消息角标只显示每轮最后一次调用，完整历史仍供用量明细使用。
+    pub fn codex_thread_usage_badges(&self, session: &SessionRef) -> serde_json::Value {
+        self.thread_usage_rows(session, true)
+    }
+
+    fn thread_usage_rows(&self, session: &SessionRef, badges: bool) -> serde_json::Value {
         let with_history = |mut value: Value| {
             if let Some(object) = value.as_object_mut() {
                 object.insert("history".to_string(), json!([]));
@@ -650,7 +659,7 @@ impl SQLiteStorageAdapter {
                 thread_id,
                 rollout_path,
                 rollout,
-            }) => match read_rollout_usage_history(&rollout, &thread_id) {
+            }) => match read_rollout_usage_history(&rollout, &thread_id, badges) {
                 Ok(history) => json!({
                     "status": "ok",
                     "session_id": thread_id,
@@ -1127,15 +1136,17 @@ fn rollout_header_matches(path: &Path, thread_id: &str) -> bool {
             == Some(thread_id)
 }
 
-fn read_rollout_usage_history(rollout_path: &Path, thread_id: &str) -> anyhow::Result<Vec<Value>> {
+fn read_rollout_usage_history(rollout_path: &Path, thread_id: &str, badges: bool) -> anyhow::Result<Vec<Value>> {
     let file = File::open(rollout_path)?;
     let reader = BufReader::new(file);
     let mut current_turn_id = String::new();
     let mut history = Vec::new();
+    let mut latest = std::collections::HashMap::<String, (usize, Option<i64>)>::new();
 
     for line in reader.lines() {
         let line = line?;
-        if line.trim().is_empty() {
+        // 大段工具输出、图片和正文无需反序列化。转义的 JSON 键名仍交给解析器。
+        if !line.contains("\"turn_context\"") && !line.contains("\"event_msg\"") && !line.contains("\\u") {
             continue;
         }
         let value: Value = match serde_json::from_str(&line) {
@@ -1148,22 +1159,25 @@ fn read_rollout_usage_history(rollout_path: &Path, thread_id: &str) -> anyhow::R
             .unwrap_or_default()
         {
             "turn_context" => {
-                current_turn_id = value
-                    .get("payload")
-                    .and_then(|payload| payload.get("turn_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
+                if let Some(id) = value["payload"]["turn_id"].as_str().filter(|id| !id.is_empty()) {
+                    current_turn_id = id.to_string();
+                }
             }
             "event_msg" => {
-                let payload = match value.get("payload") {
-                    Some(payload)
-                        if payload.get("type").and_then(Value::as_str) == Some("token_count") =>
-                    {
-                        payload
+                let payload = &value["payload"];
+                match payload["type"].as_str() {
+                    Some("task_started" | "turn_started") => {
+                        current_turn_id = payload["turn_id"].as_str().unwrap_or_default().to_string();
+                        continue;
                     }
+                    Some("task_complete" | "turn_complete" | "turn_completed" | "task_failed"
+                        | "turn_aborted" | "task_aborted") => {
+                        current_turn_id.clear();
+                        continue;
+                    }
+                    Some("token_count") => {}
                     _ => continue,
-                };
+                }
                 let info = match payload.get("info") {
                     Some(info) => info,
                     None => continue,
@@ -1199,6 +1213,34 @@ fn read_rollout_usage_history(rollout_path: &Path, thread_id: &str) -> anyhow::R
                     .and_then(Value::as_i64)
                     .unwrap_or(total_tokens);
                 if input_tokens <= 0 && output_tokens <= 0 && total_tokens <= 0 && context_used <= 0 {
+                    continue;
+                }
+                if badges {
+                    let turn = current_turn_id.trim();
+                    if turn.is_empty() || (total_tokens <= 0 && input_tokens <= 0 && output_tokens <= 0) {
+                        continue;
+                    }
+                    let time = value["timestamp"].as_str().unwrap_or_default();
+                    let ms = chrono::DateTime::parse_from_rfc3339(time).ok().map(|t| t.timestamp_millis());
+                    let (index, previous) = latest.entry(turn.to_owned()).or_insert((history.len(), None));
+                    if matches!((*previous, ms), (Some(old), Some(new)) if old > new) {
+                        continue;
+                    }
+                    *previous = ms;
+                    let row = json!({
+                        "turn_id": turn, "observed_at": time,
+                        "usage": {
+                            "inputTokens": input_tokens, "cachedTokens": cached_tokens,
+                            "outputTokens": output_tokens, "totalTokens": total_tokens,
+                            "reasoningTokens": last.and_then(|u| u.get("reasoning_output_tokens")).and_then(Value::as_i64),
+                            "contextLimit": model_context_window,
+                        }
+                    });
+                    if *index == history.len() {
+                        history.push(row);
+                    } else {
+                        history[*index] = row;
+                    }
                     continue;
                 }
                 history.push(json!({

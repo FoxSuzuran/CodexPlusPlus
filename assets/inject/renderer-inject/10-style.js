@@ -12,6 +12,14 @@
   function installStyle() {
     if (!installStyle.sheet) {
       const text = `
+      ${codexPlusIsWindowsPlatform ? `
+      /* 直接复用原生虚拟列表已锁定的像素高度。未测量、末轮、焦点所在行和打印保持原布局。 */
+      @media screen {
+        .thread-scroll-container [data-virtualized-turn][style*="contain: size;"][style*="overflow-y: clip;"]:is([style^="height: "], [style*="; height: "])[style*="px;"]:not([style*="height: auto"], [style*="%"], [style*="calc("], :last-child, :focus-within, :has([data-live-response-surface])) {
+          content-visibility: auto;
+        }
+      }
+      ` : ""}
       /* Keep image-preview actions clear of the native Windows caption buttons. */
       html[data-codex-os="win32"][data-codex-window-type="electron"]
         .codex-dialog:has([data-testid="image-preview-dismiss-area"])

@@ -259,6 +259,28 @@ test("usage switches immediately show cached data and late requests cannot paint
   assert.equal(h.renders.at(-1)?.context, 30);
 });
 
+test("新会话立即取数，同会话合并请求，并限制快速切换时的并发数", async () => {
+  const h = placementHarness();
+  const pending = [h.tick(), h.tick()];
+  for (const id of ["b", "c", "d", "e"]) {
+    h.setThread(`thread-${id}`);
+    pending.push(h.tick());
+  }
+  assert.deepEqual(h.requests.map((r: { thread: string }) => r.thread), ["thread-a", "thread-b", "thread-c", "thread-d"]);
+  assert.equal(h.schedules.at(-1), 250);
+  h.requests[1].resolve({ status: "ok", events: [] });
+  await pending[2];
+  const current = h.tick();
+  assert.equal(h.requests[4].thread, "thread-e");
+  h.requests[4].resolve({ status: "ok", events: [event(0, 42, { total_tokens: 42, context_window: 100 })] });
+  await current;
+  for (const index of [3, 0, 2]) h.requests[index].resolve({ status: "failed" });
+  await Promise.all(pending);
+  assert.equal(h.state.failures, 0);
+  assert.deepEqual(h.renders.at(-1), { thread: "thread-e", context: 42 });
+  assert.equal(h.state.inFlight.size, 0);
+});
+
 test("usage data cache stays bounded and placement reacquires its node on every sync", async () => {
   const h = placementHarness();
   for (let index = 0; index < 33; index++) {
@@ -925,6 +947,39 @@ test("新版 Codex 回复没有时间戳节点时，最终回复操作栏按 dat
   assert.equal(finalRow.querySelectorAll("[data-codex-plus-turn-usage]").length, 1);
 });
 
+test("快速切换时历史读取最多两个并发，空出名额后只读取最后停留的会话", async () => {
+  const pending = new Map<string, (result: unknown) => void>();
+  const calls: string[] = [];
+  const factory = new Function("codexPlusUsageHost", "codexPlusUsageRenderTurnUsage", `
+    ${["codexPlusUsageState", "codexPlusUsageTurnUsageCacheMs", "codexPlusUsageValidThreadId",
+      "codexPlusUsageFinalTurnUsage", "codexPlusUsageMessageUsage", "codexPlusUsageRememberTurnUsage",
+      "codexPlusUsageRefreshTurnUsage"].map(declaration).join("\n")}
+    codexPlusUsageState.running = true;
+    return { state: codexPlusUsageState, refresh: codexPlusUsageRefreshTurnUsage };
+  `);
+  const runtime = factory({
+    call: (_: string, { session_id }: { session_id: string }) => {
+      calls.push(session_id);
+      return new Promise(resolve => pending.set(session_id, resolve));
+    },
+  }, () => {});
+  for (let n = 0; n < 20; n++) {
+    runtime.state.threadId = `thread-${n}`;
+    void runtime.refresh(runtime.state.threadId);
+  }
+  assert.deepEqual(calls, ["thread-0", "thread-1"]);
+  const reply = { status: "ok", history: [] };
+  pending.get("thread-0")!(reply);
+  await runtime.state.turnUsageInFlight.get("thread-0");
+  assert.deepEqual(calls, ["thread-0", "thread-1", "thread-19"]);
+  pending.get("thread-1")!(reply);
+  pending.get("thread-19")!(reply);
+  await Promise.all(runtime.state.turnUsageInFlight.values());
+  assert.equal(runtime.state.turnUsageInFlight.size, 0);
+  assert.equal(runtime.state.waitingHistory, "");
+  assert.ok(runtime.state.turnUsage.has("thread-19"));
+});
+
 test("历史按会话缓存，旧会话的迟到响应不能刷新当前界面", async () => {
   const source = [
     ...["codexPlusUsageState", "codexPlusUsageTurnUsageCacheMs", "codexPlusUsageValidThreadId",
@@ -943,8 +998,9 @@ test("历史按会话缓存，旧会话的迟到响应不能刷新当前界面",
     source,
   )(
     {
-      call: (route: string) => {
+      call: (route: string, params: { finalPerTurn: boolean }) => {
         assert.equal(route, "/thread-usage-history");
+        assert.equal(params.finalPerTurn, true);
         calls += 1;
         return new Promise((resolve) => { resolveHistory = resolve; });
       },
@@ -965,6 +1021,12 @@ test("历史按会话缓存，旧会话的迟到响应不能刷新当前界面",
   runtime.state.threadId = "thread-a-123";
   const pending = runtime.refresh("thread-a-123");
   assert.equal(calls, 1);
+  runtime.state.turnUsage.set("thread-a-123", {
+    loadedAt: 0, byTurn: new Map([
+      ["turn-a", { usage: { total: 200 }, observedAt: Date.parse("2026-06-02T05:01:00Z") }],
+      ["turn-b", { usage: { total: 300 }, observedAt: Date.parse("2026-06-02T05:02:00Z") }],
+    ]),
+  });
 
   runtime.state.threadId = "thread-b-123";
   resolveHistory({
@@ -977,7 +1039,8 @@ test("历史按会话缓存，旧会话的迟到响应不能刷新当前界面",
   });
   await pending;
   assert.deepEqual(rendered, [], "旧线程响应不能写当前线程的 DOM");
-  assert.equal(runtime.state.turnUsage.get("thread-a-123")?.byTurn.get("turn-a")?.usage.total, 100);
+  assert.equal(runtime.state.turnUsage.get("thread-a-123")?.byTurn.get("turn-a")?.usage.total, 200);
+  assert.equal(runtime.state.turnUsage.get("thread-a-123")?.byTurn.get("turn-b")?.usage.total, 300);
 
   runtime.state.threadId = "thread-a-123";
   await runtime.refresh("thread-a-123");

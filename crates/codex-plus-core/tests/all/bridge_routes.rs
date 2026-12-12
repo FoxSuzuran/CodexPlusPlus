@@ -316,6 +316,26 @@ async fn thread_goal_route_redacts_unexpected_errors_and_failed_values() {
 }
 
 #[tokio::test]
+async fn thread_usage_history_selects_only_the_requested_view() {
+    for (params, view) in [
+        (json!({}), "rollout-history"),
+        (json!({"finalPerTurn": false}), "rollout-history"),
+        (json!({"finalPerTurn": true}), "badges"),
+        (json!({"daily": true, "finalPerTurn": true}), "daily"),
+    ] {
+        let mut payload = params;
+        payload["session_id"] = json!("s1");
+        let response = handle_bridge_request(test_context(), "/thread-usage-history", payload).await;
+        assert_eq!(response["session_id"], "s1");
+        if view == "rollout-history" {
+            assert_eq!(response["history"][0]["source"], view);
+        } else {
+            assert_eq!(response["view"], view);
+        }
+    }
+}
+
+#[tokio::test]
 async fn thread_usage_live_route_returns_recent_token_events() {
     // 内置状态栏走的就是这条路由；它必须与 /thread-usage-history 分开，
     // 因为状态栏按秒级轮询，拿不动全量历史。
@@ -2276,6 +2296,14 @@ impl BridgeDataService for FakeData {
                 }
             ]
         }))
+    }
+
+    async fn thread_usage_badges(&self, session: SessionRef) -> anyhow::Result<Value> {
+        Ok(json!({"status":"ok", "session_id":session.session_id, "view":"badges"}))
+    }
+
+    async fn thread_usage_daily(&self, session: SessionRef) -> anyhow::Result<Value> {
+        Ok(json!({"status":"ok", "session_id":session.session_id, "view":"daily"}))
     }
 
     async fn thread_usage_history(&self, session: SessionRef) -> anyhow::Result<Value> {

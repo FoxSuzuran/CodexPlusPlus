@@ -1810,6 +1810,13 @@ impl BridgeDataService for LauncherDataService {
             .map_err(|error| anyhow::anyhow!("thread usage history task failed: {error}"))
     }
 
+    async fn thread_usage_badges(&self, session: SessionRef) -> anyhow::Result<Value> {
+        let adapter = self.storage_adapter();
+        tokio::task::spawn_blocking(move || adapter.codex_thread_usage_badges(&session))
+            .await
+            .map_err(|error| anyhow::anyhow!("thread usage badge task failed: {error}"))
+    }
+
     async fn thread_usage_daily(&self, session: SessionRef) -> anyhow::Result<Value> {
         if session.host_id.as_deref().is_some_and(|host| host != "local") {
             return Ok(json!({"status":"unavailable"}));

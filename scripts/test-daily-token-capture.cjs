@@ -154,6 +154,31 @@ test("a partial or malformed daily snapshot preserves the previous whole thread"
   }
 });
 
+test("a corrected local date moves the confirmed total and identical rows can be restored", async () => {
+  const f = fixture(), prior = new Date();
+  prior.setDate(prior.getDate() - 1);
+  const old = nativeRow(f, 80, "main", prior.toISOString());
+  const current = nativeRow(f, 80);
+  let reply = answer("a", [old]);
+  dailyBridge(f, ["a", "b"].map(id => ({ id, updatedAt: Date.now() })),
+    id => id === "a" ? reply : answer(id, [old]));
+  await f.api.runHistoryBackfill();
+  assert.equal(f.api.getSnapshot(old.dateKey).total, 180);
+  reply = { ...answer("a", [current]), complete: false };
+  await f.api.runHistoryBackfill();
+  assert.equal(f.api.getSnapshot(old.dateKey).total, 180);
+  reply.complete = true;
+  await f.api.runHistoryBackfill();
+  assert.equal(f.api.getSnapshot(old.dateKey).total, 90);
+  assert.equal(f.api.getSnapshot(old.dateKey).unconfirmedTokens, 90);
+  assert.equal(f.api.getSnapshot().total, 90);
+  reply = answer("a", [old]);
+  await f.api.runHistoryBackfill();
+  assert.equal(f.api.getSnapshot(old.dateKey).total, 180);
+  assert.equal(f.api.getSnapshot(old.dateKey).unconfirmedTokens, 0);
+  assert.equal(f.api.getSnapshot().total, 0);
+});
+
 test("only a complete catalog separates unconfirmed legacy captures, including old dates", async () => {
   const f = fixture(), list = [{ id: "a", updatedAt: Date.now() }];
   const prior = new Date();
@@ -202,7 +227,7 @@ test("legacy host recovers after stale catalog, observes local midnight and igno
   const prior = first.toISOString();
   const item = (time, before, input) => ({ observed_at: time, usage: { inputTokens: input, outputTokens: 10,
     cachedTokens: input / 2, totalTokens: input + 10, contextUsed: before + input + 10 } });
-  const rows = [item(prior, 900, 90), item(now(), 1000, 40), item(now(), 1000, 40)];
+  const rows = [item(prior, 900, 90), item(now(), 1000, 40), item(now(), 1000, 40), item(prior, 900, 90)];
   dailyBridge(f, [], id => ({ status: "ok", session_id: id, history: rows }));
   f.window.__codexPlusSessionsCall = async (method, opts) => {
     assert.equal(method, "list");
@@ -290,6 +315,60 @@ test("host notifications are coalesced and a background session can finish while
   await f.flush();
   assert.deepEqual(reads, ["a", "b", "b"]);
   assert.equal(f.api.getSnapshot().total, 150);
+});
+
+test("a cached reply after a background notification and a failed read are retried without a list change", async () => {
+  const f = fixture();
+  const start = Date.now();
+  const reads = { cached: 0, failed: 0, idle: 0 };
+  const listeners = dailyBridge(f, Object.keys(reads).map(id => ({ id, updatedAt: start })), id => {
+    reads[id]++;
+    if (id === "failed" && reads[id] === 2) throw new Error("file busy");
+    return answer(id, [nativeRow(f, reads[id] > 2 ? 90 : 10)]);
+  });
+  await f.api.runHistoryBackfill();
+  for (const threadId of ["cached", "failed"]) listeners.get("codex/turn/completed")({ threadId });
+  f.api.refresh();
+  await f.flush();
+  assert.equal(f.api.getSnapshot().total, 60);
+  assert.equal(f.api.getHistoryBackfillStatus().lastResult.complete, false);
+  for (const delay of [2000, 5000, 12500, 26000]) {
+    vm.runInContext(`Date.now = () => ${start + delay}`, f.context);
+    f.api.refresh();
+    await f.flush();
+    if (delay === 2000) assert.equal(reads.cached, 2);
+  }
+  assert.deepEqual(reads, { cached: 3, failed: 3, idle: 1 });
+  assert.equal(f.api.getSnapshot().total, 220);
+  assert.equal(f.api.getHistoryBackfillStatus().lastResult.complete, true);
+});
+
+test("twelve sessions share two readers and notices during an outstanding read are retained", async () => {
+  const f = fixture(), ids = Array.from({ length: 12 }, (_, i) => `thread-${i}`);
+  const counts = new Map();
+  let peak = 0, active = 0, release;
+  const listeners = dailyBridge(f, ids.map(id => ({ id, updatedAt: Date.now() })), async id => {
+    const n = (counts.get(id) || 0) + 1;
+    counts.set(id, n);
+    peak = Math.max(++active, peak);
+    if (id === ids[0] && n === 1) await new Promise(done => { release = done; });
+    await f.flush();
+    active--;
+    return answer(id, [nativeRow(f, n * 10)]);
+  });
+  const pending = f.api.runHistoryBackfill();
+  await f.flush();
+  for (let n = 0; n < 120; n++) listeners.get("codex/thread/tokenUsage/updated")({ threadId: ids[0] });
+  release();
+  await pending;
+  f.api.refresh();
+  await f.flush();
+  await f.flush();
+  assert.equal(peak, 2);
+  assert.equal(counts.get(ids[0]), 2);
+  assert.equal([...counts.values()].reduce((a,b) => a + b), 13);
+  assert.equal(f.api.getSnapshot().total, 250);
+  assert.equal(f.api.getSnapshot().calls, 12);
 });
 
 test("native app-server notifications decode tokenUsage.total, not tokenUsage.last", () => {

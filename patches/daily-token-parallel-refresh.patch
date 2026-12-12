@@ -1,0 +1,186 @@
+--- a/market-codex-daily-token-usage.js
++++ b/market-codex-daily-token-usage.js
+@@ -11,7 +11,7 @@
+   "use strict";
+ 
+   const VERSION = "1.4.19";
+-  const CAPTURE_REVISION = "host-daily-v2";
++  const CAPTURE_REVISION = "host-daily-v3";
+   const API_KEY = "__codexDailyTokenUsage";
+   const SOURCE_API_KEY = "__codexTokenUsage";
+   const STORAGE_KEY = "__codexDailyTokenUsageV1";
+@@ -2720,7 +2720,7 @@
+     if (hostContext && sourceMode !== "external") {
+       if (payload?.method === "thread/tokenUsage/updated") {
+         const id = hostThreadId(extractConversationKey(payload));
+-        if (id) hostDirty.add(id);
++        if (id && (!payload.hostId || payload.hostId === "local")) markHostDirty(id);
+       }
+       return;
+     }
+@@ -3618,6 +3618,9 @@
+   // 请求列表只保留会话 ID、更新时间和模型。正文与工具详情留在宿主。
+   const hostVersions = new Map();
+   const hostDirty = new Set();
++  const hostRecent = new Map();
++  const hostRetries = new Map();
++  const HOST_CACHE_MS = 3100;
+   let hostContext = null;
+   let hostDaily = false;
+   let hostNextList = 0;
+@@ -3633,6 +3636,13 @@
+     return id && !id.includes(":") ? id : "";
+   }
+ 
++  function markHostDirty(id) {
++    hostDirty.add(id);
++    // 通知可能先于宿主三秒缓存到期。立即读一次，在过期后再核对一次。
++    const expires = hostRecent.get(id);
++    if (expires > Date.now()) hostRetries.set(id, { at: expires, failures: 0 });
++  }
++
+   function connectUsageHost() {
+     if (hostContext || typeof window.codexPlus?.extension !== "function" || typeof window.codexPlus?.call !== "function") return hostContext;
+     try {
+@@ -3640,7 +3650,7 @@
+         for (const method of ["thread/tokenUsage/updated", "turn/completed", "thread/started"]) {
+           ctx.on?.(`codex/${method}`, params => {
+             const id = hostThreadId(extractConversationKey(params));
+-            if (id && !destroyed && (!params?.hostId || params.hostId === "local")) hostDirty.add(id);
++            if (id && !destroyed && (!params?.hostId || params.hostId === "local")) markHostDirty(id);
+           });
+         }
+       }, { id: "daily-token-usage-reader" });
+@@ -3695,13 +3705,15 @@
+ 
+   function legacyHostRows(history, model) {
+     const byDay = new Map();
+-    let previous = 0;
++    const seen = new Set();
+     for (const item of history) {
+       const timestamp = parseTimestamp(item.observed_at);
+       const usage = normalizeCaptureUsage(item.usage);
+       const cumulative = toCount(item.usage?.contextUsed);
+-      if (!timestamp || !usage || !cumulative || cumulative === previous) continue;
+-      previous = cumulative;
++      if (!timestamp || !usage || !cumulative) continue;
++      const key = JSON.stringify([item.turn_id, cumulative, usage.input, usage.output]);
++      if (seen.has(key)) continue;
++      seen.add(key);
+       const dateKey = getDateKey(timestamp);
+       if (dateKey < getMinimumDateKey() || dateKey > getDateKey(Date.now())) continue;
+       const group = byDay.get(dateKey) || { dateKey, timestamp, model, calls: 0,
+@@ -3736,6 +3748,19 @@
+       groups.set(row.dateKey, group);
+     }
+     let changed = false;
++    // 完整的五日快照按会话替换。日期有修正时，旧日的同一笔用量暂存待核对。
++    if (!legacy && groups.size) {
++      for (const [dateKey, day] of Object.entries(state.days)) {
++        if (groups.has(dateKey)) continue;
++        let touched = false;
++        for (const t of Object.values(day.turns || {})) {
++          if (t.unconfirmed || t.source !== "history:session-jsonl:daily" || hostThreadId(t.conversationKey) !== id) continue;
++          t.unconfirmed = true;
++          touched = true;
++        }
++        if (touched) { invalidateDay(dateKey); changed = true; }
++      }
++    }
+     for (const [dateKey, next] of groups) {
+       const day = state.days[dateKey] ||= { turns: {}, updatedAt: 0 };
+       const existing = Object.entries(day.turns).filter(([, t]) => hostThreadId(t.conversationKey) === id);
+@@ -3743,7 +3768,7 @@
+       if (legacy && (existing.some(([, t]) => t.source === "history:session-jsonl:daily") ||
+           existing.reduce((sum, [, t]) => sum + t.total, 0) >= Object.values(next)[0].total)) continue;
+       if (existing.length === Object.keys(next).length && existing.every(([key, t]) =>
+-          next[key] && Object.keys(next[key]).every(k => next[key][k] === t[k]))) continue;
++          !t.unconfirmed && next[key] && Object.keys(next[key]).every(k => next[key][k] === t[k]))) continue;
+       for (const [key] of existing) delete day.turns[key];
+       Object.assign(day.turns, next);
+       day.updatedAt = Math.max(day.updatedAt || 0, ...Object.values(next).map(t => t.updatedAt));
+@@ -3770,6 +3795,7 @@
+   }
+ 
+   async function readHostThread({ id, model, updatedAt }) {
++    hostRecent.set(id, Date.now() + HOST_CACHE_MS);
+     const response = await window.codexPlus.call("/thread-usage-history", { session_id: id, daily: true });
+     if (destroyed || sourceMode === "external") return null;
+     if (response?.status !== "ok" || hostThreadId(response.session_id) !== id) {
+@@ -3811,6 +3837,8 @@
+       }
+       const current = window.codexPlus.currentSession?.();
+       const active = !current?.remote && hostThreadId(current?.id);
++      for (const [id, expiry] of hostRecent) if (expiry <= now) hostRecent.delete(id);
++      for (const [id, retry] of hostRetries) if (retry.at <= now) hostDirty.add(id);
+       if (active && (full || now >= hostNextActive)) hostDirty.add(active);
+       for (const id of hostDirty) if (!threads.has(id)) threads.set(id, { id });
+       const tasks = Array.from(threads.values()).filter(t => full || hostDirty.has(t.id) || !t.updatedAt || hostVersions.get(t.id) !== t.updatedAt);
+@@ -3819,8 +3847,18 @@
+       for (const task of tasks) hostDirty.delete(task.id);
+       const results = await mapLimit(tasks, HISTORY_READ_CONCURRENCY, async thread => {
+         if (destroyed) return null;
++        const retry = hostRetries.get(thread.id);
++        if (retry?.at <= Date.now()) hostRetries.delete(thread.id);
+         let result;
+         try { result = await readHostThread(thread); } catch { result = null; }
++        if (!result && !hostDirty.has(thread.id)) {
++          // 写入中的日志或暂不可用的目录只重试该会话，失败三次后交给目录轮询。
++          const failures = retry?.failures || 0;
++          const delay = [4000, 22000, 60000][failures];
++          if (delay) hostRetries.set(thread.id, { at: Date.now() + delay, failures: failures + 1 });
++        } else if (result && retry?.failures && hostRetries.get(thread.id) === retry) {
++          hostRetries.delete(thread.id);
++        }
+         if (result && !result.legacy) {
+           hostPending.delete(thread.id);
+           hostReconciliation?.set(thread.id, result.calls);
+@@ -3831,7 +3869,7 @@
+         return result;
+       });
+       if (destroyed || sourceMode === "external") return null;
+-      hostRetryAfter = full ? 0 : Date.now() + (hostDaily ? 3100 : 15000);
++      hostRetryAfter = full ? 0 : Date.now() + (hostDaily ? HOST_CACHE_MS : 15000);
+       hostNextActive = Date.now() + (hostDaily ? 5000 : 30000);
+       const successful = results.filter(Boolean);
+       const complete = !listTruncated && !hostPending.size && successful.length === tasks.length;
+@@ -3864,7 +3902,9 @@
+   function pollHostUsage() {
+     if (!hostContext || destroyed || historyBackfillInFlight || hostUpdate || document.visibilityState === "hidden" || sourceMode === "external") return;
+     const now = Date.now();
+-    if (!historyBackfillLastAt || now < hostRetryAfter || (now < hostNextActive && now < hostNextList && !hostDirty.size)) return;
++    if (!historyBackfillLastAt || now < hostRetryAfter) return;
++    if (now < hostNextActive && now < hostNextList && !hostDirty.size &&
++        !Array.from(hostRetries.values()).some(retry => retry.at <= now)) return;
+     updateFromHost(false).catch(() => {
+       hostNextList = hostNextActive = hostRetryAfter = Date.now() + 30000;
+       historyBackfillLastError = "本机统计暂不可用";
+@@ -5514,8 +5554,8 @@
+     const entries = Array.from(document.body.querySelectorAll(TOP_OBSTACLE_SELECTOR))
+       .filter((node) => !root?.contains(node) && !panel?.contains(node)
+         && !node.closest?.('[data-app-shell-active-page="false"]'))
+-      // 会话行内的操作随列表滚动，不参与标题栏避让。保留浮动菜单和显式定位控件。
+-      .filter((node) => !node.closest?.('[data-app-action-sidebar-thread-id]')
++      // 读取屏外回合内控件的样式会迫使浏览器处理已跳过的内容。菜单和显式定位控件仍需避让。
++      .filter((node) => !node.closest?.('[data-app-action-sidebar-thread-id], [data-virtualized-turn]')
+         || node.closest?.('[role="menu"], [role="dialog"], .codex-dialog, .fixed, .sticky')
+         || ["fixed", "sticky"].includes(node.style?.position))
+       .map((node) => {
+@@ -6125,13 +6165,14 @@
+     const target = record.target;
+     if (record.attributeName === "data-app-shell-active-page") return true;
+     if (target.closest?.(INACTIVE_PAGE_SELECTOR)) return false;
+-    // 会话状态、标题和悬浮操作变化无需重新扫描整页。弹出菜单、弹窗和图片预览仍走原路径。
+-    if (target.closest?.('[data-app-action-sidebar-thread-id]')
++    // 会话行和回合的高度变化无需重新扫描标题栏。弹出菜单、弹窗和图片预览仍走原路径。
++    if (target.closest?.('[data-app-action-sidebar-thread-id], [data-virtualized-turn]')
++        && !target.closest?.(IMAGE_MARKER_SELECTOR)
+         && !target.closest?.('[role="menu"], [role="dialog"], .codex-dialog, .fixed, .sticky')
+         && !["fixed", "sticky"].includes(target.style?.position)) {
+       const floating = `${IMAGE_MARKER_SELECTOR}, [role="menu"], [role="dialog"], .codex-dialog, .fixed, .sticky, [style*="fixed"], [style*="sticky"]`;
+       return [...record.addedNodes, ...record.removedNodes].some((node) =>
+-        node.matches?.(floating) || node.querySelector?.(floating));
++        node.matches?.(floating) || (node.childElementCount && node.querySelector?.(floating)));
+     }
+     if (!target.closest?.(CONTENT_SELECTOR) || target.closest?.('.codex-dialog, [role="dialog"], .codex-dialog-overlay')) return true;
+     return [...record.addedNodes, ...record.removedNodes].some((node) =>

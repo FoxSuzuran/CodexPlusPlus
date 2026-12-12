@@ -301,6 +301,9 @@ pub trait BridgeDataService: Send + Sync {
         Ok(json!({"status": "unavailable", "message": "会话索引修复报告暂不可用"}))
     }
     async fn thread_usage_history(&self, session: SessionRef) -> anyhow::Result<Value>;
+    async fn thread_usage_badges(&self, session: SessionRef) -> anyhow::Result<Value> {
+        self.thread_usage_history(session).await
+    }
     async fn thread_usage_daily(&self, _session: SessionRef) -> anyhow::Result<Value> {
         Ok(json!({"status":"unavailable"}))
     }
@@ -805,6 +808,9 @@ pub async fn handle_bridge_request(
         ),
         "/thread-usage-history" if payload["daily"] == true => {
             ctx.data.thread_usage_daily(session_from_payload(&payload)).await
+        }
+        "/thread-usage-history" if payload["finalPerTurn"] == true => {
+            ctx.data.thread_usage_badges(session_from_payload(&payload)).await
         }
         "/thread-usage-history" => {
             ctx.data

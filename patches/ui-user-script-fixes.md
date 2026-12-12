@@ -30,6 +30,15 @@
 
 2026-12-12。合并版还需依次应用 `daily-token-sidebar-layout.patch` 和 `daily-token-host-statistics.patch`。补丁顺序、校验值、回归测试和旧宿主的统计范围见[每日用量核对记录](../docs/reports/2026-12-12-v2.9.12-daily-usage.md)。
 
+2026-12-13。在 `daily-token-host-statistics.patch` 后应用 `daily-token-parallel-refresh.patch`，把 `host-daily-v2` 更新到 `host-daily-v3`。新脚本按会话补读过期缓存和失败的请求。完整记录跨日修正时，旧日期对应的记录转入待核对。浮窗定位跳过回合内普通操作按钮，继续避让菜单和图片预览。
+
+| `market-codex-daily-token-usage.js` | SHA-256 |
+| --- | --- |
+| 补丁前 | `ecb1509974cac7e9906e4c7b0ec9e4d42d665bbf65302e719b8abfe7881efd54` |
+| 补丁后 | `b03d10088521ac26766d77d31acbcb9076deda505c05a006ded2669fbc036c89` |
+
+把 `DAILY_SCRIPT` 指向脚本副本，运行 `node --test scripts/test-daily-token-capture.cjs`、`node scripts/test-user-script-stutter-browser.cjs` 和 `node scripts/test-daily-image-preview-browser.cjs`。浏览器用例使用已有的 Playwright 和 Edge。旧版宿主无法读取全部分段，仍会提示仅统计可读分段。
+
 2026-11-23。以脚本市场提交 `05ed683c52b0` 的 1.4.19 为基线，吸收深色模式配色修复，保留本地 1.4.18 的累计采集、并行会话回填、流式扫描优化和图片预览避让。新版仍读写原有统计和价格记录。
 
 | 文件 | SHA-256 |

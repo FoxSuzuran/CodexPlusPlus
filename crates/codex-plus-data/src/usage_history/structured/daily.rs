@@ -7,7 +7,13 @@ struct DailyCache {
     home: PathBuf,
     listed: Option<Instant>,
     paths: HashMap<String, Vec<PathBuf>>,
-    sessions: HashMap<String, (Instant, Index)>,
+    sessions: HashMap<String, DailySession>,
+}
+
+struct DailySession {
+    touched: Instant,
+    index: Index,
+    summary: Option<(NaiveDate, Value)>,
 }
 
 /// 同一轮回填共用一次目录枚举。文件名只筛选候选，归属还要核对日志头。
@@ -48,12 +54,27 @@ impl DailyCache {
         let Some(paths) = self.paths.get(id) else {
             return Ok(json!({"status":"unavailable","dailyVersion":1}));
         };
-        self.sessions
-            .retain(|_, (at, _)| at.elapsed() < Duration::from_secs(900));
+        self.sessions.retain(|_, entry| entry.touched.elapsed() < Duration::from_secs(900));
+        // 同一天的完整结果可以复用。逐个校验分段身份、长度和修改时间，包括归档搬移。
+        if let Some(entry) = self.sessions.get_mut(id)
+            && let Some((date, summary)) = &entry.summary
+            && *date == today
+            && entry.index.files.len() == paths.len()
+            && paths.iter().all(|path| {
+                entry.index.files.get(path).is_some_and(|state| {
+                    state.stamp.is_some_and(|stamp| {
+                        stamp.1.is_some() && FileState::source_stamp(path).is_ok_and(|actual| actual == stamp)
+                    })
+                })
+            })
+        {
+            entry.touched = Instant::now();
+            return Ok(summary.clone());
+        }
         let mut index = self
             .sessions
             .remove(id)
-            .map(|(_, index)| index)
+            .map(|entry| entry.index)
             .unwrap_or_default();
         let cutoff = today - Days::days(4);
         index.files.retain(|path, _| paths.contains(path));
@@ -81,13 +102,18 @@ impl DailyCache {
         } else {
             summarize(&mut index, id, cutoff, today, bytes)
         };
-        self.sessions.insert(id.to_owned(), (Instant::now(), index));
+        let summary = (result["complete"] == true).then(|| {
+            let mut cached = result.clone();
+            cached["bytesRead"] = json!(0);
+            (today, cached)
+        });
+        self.sessions.insert(id.to_owned(), DailySession { touched: Instant::now(), index, summary });
         // 只缓存计量游标和近五日事件。空闲会话可从文件重建。
         while self.sessions.len() > 64
             || self
                 .sessions
                 .values()
-                .flat_map(|(_, index)| index.files.values())
+                .flat_map(|entry| entry.index.files.values())
                 .map(|s| s.retained_charge)
                 .sum::<usize>()
                 > 64 * 1024 * 1024
@@ -95,7 +121,7 @@ impl DailyCache {
             let Some(oldest) = self
                 .sessions
                 .iter()
-                .min_by_key(|(_, (at, _))| *at)
+                .min_by_key(|(_, entry)| entry.touched)
                 .map(|(key, _)| key.clone())
             else {
                 break;
@@ -238,6 +264,28 @@ mod tests {
         let row = json!({"type":"event_msg","timestamp":at,"payload":{"type":"token_count",
             "info":{"total_token_usage":tokens(total),"last_token_usage":tokens(last)}}});
         format!("{row}\n")
+    }
+
+    #[test]
+    fn a_cached_summary_expires_at_midnight_and_when_the_segment_list_changes() {
+        let (dir, path, now) = fixture();
+        let today = Local::now().date_naive();
+        let first = (Local::now() - Days::days(4)).to_rfc3339();
+        fs::write(&path, header(ID, &first) + &count(&first, 100, 100)).unwrap();
+        let home = fs::canonicalize(dir.path()).unwrap();
+        let mut cache = DailyCache::default();
+        let initial = cache.read(home.clone(), ID, today).unwrap();
+        assert_eq!(initial["rows"][0]["calls"], 1);
+        assert_eq!(cache.read(home.clone(), ID, today).unwrap()["bytesRead"], 0);
+        let part = path.with_file_name(format!("rollout-next-{ID}_{PART}.jsonl"));
+        fs::write(&part, header(ID, &now) + &count(&now, 200, 100)).unwrap();
+        cache.listed = None;
+        let updated = cache.read(home.clone(), ID, today).unwrap();
+        assert_eq!(updated["rows"].as_array().unwrap().len(), 2);
+        let tomorrow = today + Days::days(1);
+        let expired = cache.read(home, ID, tomorrow).unwrap();
+        assert_eq!(expired["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(expired["rows"][0]["dateKey"], today.to_string());
     }
 
     #[test]

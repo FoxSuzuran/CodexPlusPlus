@@ -59,7 +59,10 @@
     timer: 0,
     threadId: "",
     failures: 0,
-    inFlight: false,
+    inFlight: new Set(),
+    badgesDirty: true,
+    paintedThread: "",
+    waitingHistory: "",
     lastFingerprint: "",
     cache: new Map(),
     turnUsage: new Map(),
@@ -671,7 +674,10 @@
         contextLimit: event?.context_window,
       });
       if (!usage || usage.total <= 0) return;
-      result.set(turnId, { usage, observedAt: Date.parse(event?.t), index });
+      const observedAt = Date.parse(event?.t);
+      const previous = result.get(turnId);
+      if (Number.isFinite(previous?.observedAt) && (!Number.isFinite(observedAt) || observedAt < previous.observedAt)) return;
+      result.set(turnId, { usage, observedAt, index });
     });
     return result;
   }
@@ -856,9 +862,16 @@
   /** 把 token 角标放到本轮最后一个已完成 assistant 动作栏，和原生时间提示同一行。 */
   function codexPlusUsageRenderTurnUsage(threadId) {
     if (!threadId) return;
+    if (codexPlusUsageState.observer && !codexPlusUsageState.badgesDirty
+      && codexPlusUsageState.paintedThread === threadId) return;
+    const scope = document.querySelector?.('[data-app-shell-active-page="true"]') || document;
+    const mounted = scope.querySelector?.('[data-composer-placement="thread"] [data-above-composer-conversation-id]')
+      ?.getAttribute?.("data-above-composer-conversation-id");
+    if (mounted && mounted.replace(/^local:/, "") !== threadId) return;
+    codexPlusUsageState.paintedThread = threadId;
+    codexPlusUsageState.badgesDirty = false;
     const bundle = codexPlusUsageState.turnUsage.get(threadId);
     const byTurn = bundle?.byTurn instanceof Map ? bundle.byTurn : new Map();
-    const scope = document.querySelector('[data-app-shell-active-page="true"]') || document;
     const rows = [...scope.querySelectorAll(".turn-action-controls")]
       .filter((row) => row.querySelector("[data-assistant-message-sent-time]")
         || row.closest("[data-local-conversation-final-assistant]"));
@@ -911,6 +924,7 @@
   }
 
   function codexPlusUsageRememberTurnUsage(threadId, bundle) {
+    if (threadId === codexPlusUsageState.threadId) codexPlusUsageState.badgesDirty = true;
     codexPlusUsageState.turnUsage.delete(threadId);
     codexPlusUsageState.turnUsage.set(threadId, bundle);
     if (codexPlusUsageState.turnUsage.size > 32) {
@@ -925,8 +939,10 @@
     const current = codexPlusUsageState.turnUsage.get(id);
     let byTurn = null;
     for (const [turnId, value] of codexPlusUsageLiveTurnUsage(events)) {
-      const previous = current?.byTurn.get(turnId)?.usage;
-      if (previous && Object.keys(value.usage).every((key) => value.usage[key] === previous[key])) continue;
+      const prior = current?.byTurn.get(turnId);
+      if (Number.isFinite(prior?.observedAt) && (!Number.isFinite(value.observedAt) || prior.observedAt > value.observedAt)) continue;
+      if (prior && Object.is(prior.observedAt, value.observedAt)
+          && Object.keys(value.usage).every((key) => value.usage[key] === prior.usage[key])) continue;
       byTurn ??= new Map(current?.byTurn);
       byTurn.set(turnId, value);
     }
@@ -938,7 +954,7 @@
       failed: false,
     };
     codexPlusUsageRememberTurnUsage(id, bundle);
-    if (codexPlusUsageState.threadId === id) codexPlusUsageRenderTurnUsage(id);
+    if (codexPlusUsageState.threadId === id && !document.hidden) codexPlusUsageRenderTurnUsage(id);
     return bundle;
   }
 
@@ -980,9 +996,14 @@
     }
     const pending = codexPlusUsageState.turnUsageInFlight.get(id);
     if (pending) return pending;
+    // 连续切换只保留最后一个等待中的前台会话，给实时用量留出处理能力。
+    if (codexPlusUsageState.turnUsageInFlight.size >= 2) {
+      if (codexPlusUsageState.threadId === id) codexPlusUsageState.waitingHistory = id;
+      return Promise.resolve(null);
+    }
     const task = (async () => {
       try {
-        const result = await codexPlusUsageHost.call("/thread-usage-history", { session_id: id });
+        const result = await codexPlusUsageHost.call("/thread-usage-history", { session_id: id, finalPerTurn: true });
         if (!codexPlusUsageState.running) return null;
         if (result?.status !== "ok" || !Array.isArray(result.history)) {
           const status = String(result?.status || "invalid").slice(0, 32);
@@ -990,8 +1011,8 @@
             status,
             message: String(result?.message || "").slice(0, 200),
           });
-          if (!cached) {
-            codexPlusUsageState.turnUsage.set(id, {
+          if (!codexPlusUsageState.turnUsage.has(id)) {
+            codexPlusUsageRememberTurnUsage(id, {
               byTurn: new Map(),
               loadedAt: Date.now(),
               failed: true,
@@ -1004,8 +1025,18 @@
           loadedAt: Date.now(),
           failed: false,
         };
+        // 读取历史期间，当前轮可能已经收到更新的尾部事件。迟到的整批结果不能把角标退回旧值。
+        const latest = codexPlusUsageState.turnUsage.get(id);
+        for (const [turnId, entry] of latest?.byTurn || []) {
+          const saved = bundle.byTurn.get(turnId);
+          const changed = cached?.byTurn.get(turnId) !== entry;
+          if ((changed && !saved) || (saved && Number.isFinite(entry.observedAt)
+              && (!Number.isFinite(saved.observedAt) || entry.observedAt > saved.observedAt))) {
+            bundle.byTurn.set(turnId, entry);
+          }
+        }
         codexPlusUsageRememberTurnUsage(id, bundle);
-        if (codexPlusUsageState.threadId === id) codexPlusUsageRenderTurnUsage(id);
+        if (codexPlusUsageState.threadId === id && !globalThis.document?.hidden) codexPlusUsageRenderTurnUsage(id);
         return bundle;
       } catch (error) {
         if (codexPlusUsageState.running) {
@@ -1013,8 +1044,8 @@
             errorName: error?.name || "",
             errorMessage: error?.message || String(error),
           });
-          if (!cached) {
-            codexPlusUsageState.turnUsage.set(id, {
+          if (!codexPlusUsageState.turnUsage.has(id)) {
+            codexPlusUsageRememberTurnUsage(id, {
               byTurn: new Map(),
               loadedAt: Date.now(),
               failed: true,
@@ -1024,6 +1055,11 @@
         return null;
       } finally {
         codexPlusUsageState.turnUsageInFlight.delete(id);
+        const next = codexPlusUsageState.waitingHistory;
+        codexPlusUsageState.waitingHistory = "";
+        if (next && next === codexPlusUsageState.threadId && !globalThis.document?.hidden) {
+          void codexPlusUsageRefreshTurnUsage(next);
+        }
       }
     })();
     codexPlusUsageState.turnUsageInFlight.set(id, task);
@@ -1066,6 +1102,7 @@
     codexPlusUsageShow(node);
     const snapshot = codexPlusUsageState.cache.get(threadId)?.snapshot ?? null;
     codexPlusUsageRender(snapshot);
+    if (changed) codexPlusUsageState.badgesDirty = true;
     if (changed || renderTurnUsage) codexPlusUsageRenderTurnUsage(threadId);
     if (changed) void codexPlusUsageRefreshTurnUsage(threadId);
     return { card, threadId, changed, snapshot };
@@ -1078,7 +1115,8 @@
   function codexPlusUsageSyncDom() {
     if (!codexPlusUsageState.running) return null;
     const placement = codexPlusUsageSyncPlacement();
-    if (placement && !codexPlusUsageTurnUsageCurrent(placement.threadId)) {
+    if (placement?.changed) codexPlusUsageSchedule(0);
+    if (placement && !placement.changed && !codexPlusUsageTurnUsageCurrent(placement.threadId)) {
       void codexPlusUsageRefreshTurnUsage(placement.threadId);
     }
     return placement;
@@ -1087,10 +1125,15 @@
   /** 轮次结束后只补轻量尾部；当前会话仍以 composer / 可见 assistant 为准。 */
   function codexPlusUsageNoteTurnCompleted(threadId) {
     if (!codexPlusUsageState.running) return;
-    const placement = codexPlusUsageSyncPlacement();
-    const current = placement?.threadId || codexPlusUsageState.threadId;
-    if (!current) return;
     const completed = codexPlusUsageValidThreadId(threadId);
+    // 后台完成通知不需要重新测量前台输入框，也不应读取前台历史。
+    if (document.hidden || (completed && codexPlusUsageState.threadId && completed !== codexPlusUsageState.threadId)) {
+      const cached = codexPlusUsageState.turnUsage.get(completed || codexPlusUsageState.threadId);
+      if (cached) cached.loadedAt = 0;
+      return;
+    }
+    const current = codexPlusUsageSyncPlacement(false)?.threadId;
+    if (!current) return;
     if (completed && completed !== current) return;
     void codexPlusUsageRefreshLiveTurnUsage(current);
   }
@@ -1121,15 +1164,37 @@
     if (!document.body || typeof MutationObserver !== "function") return;
     // 旧版 Codex 没有前三个标记，输入框结构变化只能靠旧类名感知（issue #2753）。
     const selector = `[data-codex-composer-root], ${codexPlusUsageCardSelector}, [data-above-composer-conversation-id], ${codexPlusUsageLegacyCardSelector}`;
+    const badgeTargets = ".turn-action-controls, [data-assistant-message-sent-time], [data-codex-plus-turn-usage]";
     codexPlusUsageState.observer = new MutationObserver((records) => {
-      const relevant = records.some((record) => {
-        if (record.target?.closest?.("[data-codex-plus-ext]")) return false;
-        if (record.type === "attributes") return true;
-        return [...record.addedNodes, ...record.removedNodes].some((node) =>
-          node.nodeType === 1 && !node.matches?.("[data-codex-plus-ext]")
-          && (node.matches?.(selector) || node.querySelector?.(selector)));
-      });
-      if (!relevant) return;
+      let relevant = false;
+      for (const record of records) {
+        if (record.target?.closest?.("[data-codex-plus-ext]")) continue;
+        if (record.attributeName === "data-app-shell-active-page") {
+          relevant = codexPlusUsageState.badgesDirty = true;
+          continue;
+        }
+        if (record.target?.closest?.('[data-app-shell-active-page="false"]')) continue;
+        if (record.type === "attributes") {
+          if (["data-content-search-turn-key", "data-response-update-turn", "data-local-conversation-final-assistant",
+            "data-assistant-message-sent-time"].includes(record.attributeName)) codexPlusUsageState.badgesDirty = true;
+          relevant = true;
+          continue;
+        }
+        for (const node of [...record.addedNodes, ...record.removedNodes]) {
+          if (node.nodeType !== 1) continue;
+          if (node.matches?.("[data-codex-plus-ext]")) {
+            if (node.matches("[data-codex-plus-turn-usage]") && !node.isConnected) {
+              relevant = codexPlusUsageState.badgesDirty = true;
+            }
+            continue;
+          }
+          if (node.matches?.(badgeTargets) || (node.childElementCount && node.querySelector?.(badgeTargets))) {
+            relevant = codexPlusUsageState.badgesDirty = true;
+          }
+          if (!relevant && (node.matches?.(selector) || (node.childElementCount && node.querySelector?.(selector)))) relevant = true;
+        }
+      }
+      if (!relevant || document.hidden) return;
       if (codexPlusUsageState.placementFrame) return;
       codexPlusUsageState.placementFrame = requestAnimationFrame(() => {
         codexPlusUsageState.placementFrame = 0;
@@ -1143,6 +1208,8 @@
       childList: true,
       attributes: true,
       attributeFilter: [
+        "data-app-shell-active-page", "data-content-search-turn-key", "data-response-update-turn",
+        "data-local-conversation-final-assistant", "data-assistant-message-sent-time",
         "data-above-composer-conversation-id", "data-composer-placement",
         "data-app-action-sidebar-thread-selected", "data-app-action-sidebar-thread-id",
         // 旧版侧边栏用 active / aria-current 标当前行。
@@ -1152,8 +1219,9 @@
   }
 
   async function codexPlusUsageRefresh(threadId) {
-    if (codexPlusUsageState.inFlight) return null;
-    codexPlusUsageState.inFlight = true;
+    const pending = codexPlusUsageState.inFlight;
+    if (pending.has(threadId)) return null;
+    pending.add(threadId);
     try {
       // ctx.call 遇到 status: "failed" 会 reject，和桥接出错一样按失败计数。
       const [result, requestLog] = await Promise.all([
@@ -1170,7 +1238,7 @@
         });
         throw new Error(result?.message || "Usage bridge returned an invalid response");
       }
-      codexPlusUsageState.failures = 0;
+      if (codexPlusUsageState.threadId === threadId) codexPlusUsageState.failures = 0;
       const requests = requestLog?.status === "ok" && Array.isArray(requestLog.entries)
         ? requestLog.entries
         : [];
@@ -1178,7 +1246,7 @@
       codexPlusUsageMergeLiveTurnUsage(threadId, result.events);
       return { threadId, events: result.events, requests };
     } finally {
-      codexPlusUsageState.inFlight = false;
+      pending.delete(threadId);
     }
   }
 
@@ -1201,15 +1269,17 @@
       return;
     }
     const { threadId } = placement;
-    if (codexPlusUsageState.inFlight) {
-      codexPlusUsageSchedule(codexPlusUsageActiveIntervalMs);
+    if (codexPlusUsageState.inFlight.has(threadId)) return;
+    if (codexPlusUsageState.inFlight.size >= 4) {
+      codexPlusUsageSchedule(250);
       return;
     }
     let update = null;
     try {
       update = await codexPlusUsageRefresh(threadId);
     } catch (error) {
-      if (codexPlusUsageState.threadId === threadId) codexPlusUsageState.failures += 1;
+      if (codexPlusUsageState.threadId !== threadId) return;
+      codexPlusUsageState.failures += 1;
       if (codexPlusUsageState.failures === codexPlusUsageFailureLimit) {
         codexPlusUsageHost.diagnose("usage_statusline_bridge_failed", {
           errorName: error?.name || "",
@@ -1223,6 +1293,7 @@
       return;
     }
     codexPlusUsageRemember(threadId, update);
+    if (codexPlusUsageState.threadId !== threadId) return;
     const current = codexPlusUsageSyncPlacement();
     if (!current || current.threadId !== threadId) {
       codexPlusUsageSchedule(current ? 0 : codexPlusUsageIdleIntervalMs);
@@ -1271,6 +1342,11 @@
     codexPlusUsageState.observer = null;
     cancelAnimationFrame(codexPlusUsageState.placementFrame);
     codexPlusUsageState.placementFrame = 0;
+    codexPlusUsageState.badgesDirty = true;
+    codexPlusUsageState.paintedThread = "";
+    codexPlusUsageState.waitingHistory = "";
+    codexPlusUsageState.threadId = "";
+    codexPlusUsageState.inFlight.clear();
     // 把节点整个摘掉：留一个隐藏节点等于每次重载多挂一个。
     document.getElementById(codexPlusUsageStatusLineId)?.remove();
     codexPlusUsageState.lastFingerprint = "";

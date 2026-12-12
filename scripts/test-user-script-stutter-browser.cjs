@@ -173,6 +173,14 @@ function functions(source, names) {
       callback([record(row, [menu])]);
       callback([record(row, [], [menu])]);
       result.menuLayouts = layouts - beforeMenu;
+      const turn = document.createElement("div");
+      turn.dataset.virtualizedTurn = "";
+      const initial = layouts;
+      for (let i = 0; i < 100; i++) callback([record(turn, [], [], "style")]);
+      result.turnLayouts = layouts - initial;
+      callback([record(turn, [image])]);
+      callback([record(turn, [], [menu])]);
+      result.turnOverlays = layouts - initial - result.turnLayouts;
       return result;
     }, dailySchedule);
     if (process.env.STUTTER_EXPECT_BASELINE === "1") {
@@ -200,13 +208,17 @@ function functions(source, names) {
       assert.equal(scheduling.previewLayouts, 2, "preview opening and removal still affect chrome layout");
       assert.equal(scheduling.toolAndSwitchScans, 2, "tool-card mounting and activating a cached thread trigger accounting");
       assert.equal(scheduling.menuLayouts, 2);
+      if (dailySource.includes("[data-virtualized-turn]")) {
+        assert.equal(scheduling.turnLayouts, 0);
+        assert.equal(scheduling.turnOverlays, 2);
+      }
       if (dailySource.includes("data-app-action-sidebar-thread-id") && dailySource.includes("const floating = `${IMAGE_MARKER_SELECTOR}")) {
         assert.equal(scheduling.rowLayouts, 0, "sidebar row updates must not rescan the title bar");
       }
     }
     await page.setContent(`<header style="position:fixed;top:30px;left:0">
       <button id="header" style="width:20px;height:20px"></button></header>
-      <main>${"<button>chat action</button><a href='#'>file</a>".repeat(1000)}</main>
+      <main data-virtualized-turn>${"<button>chat action</button><a href='#'>file</a>".repeat(1000)}</main>
       <button id="floating" style="position:fixed;top:60px;left:60px;width:20px;height:20px"></button>
       <nav data-app-action-sidebar-thread-id="thread">${"<button>row</button>".repeat(460)}
         <button id="menu" style="position:fixed;top:12px;left:80px;width:20px;height:20px"></button></nav>
@@ -220,9 +232,10 @@ function functions(source, names) {
       const findAppHeaderElement = () => document.querySelector("header");
       const nativeRect = Element.prototype.getBoundingClientRect;
       const nativeStyle = window.getComputedStyle;
-      let geometryReads = 0, rowStyleReads = 0;
+      let geometryReads = 0, rowStyleReads = 0, turnStyleReads = 0;
       window.getComputedStyle = (node, ...args) => {
         if (node.closest("nav")) rowStyleReads++;
+        if (node.closest("main")) turnStyleReads++;
         return nativeStyle(node, ...args);
       };
       Element.prototype.getBoundingClientRect = function (...args) {
@@ -231,12 +244,13 @@ function functions(source, names) {
       };
       try {
         return eval(`(() => { ${script}
-          return { ids: collectTopObstacleEntries().map(({ node }) => node.id).sort(), geometryReads, rowStyleReads };
+          return { ids: collectTopObstacleEntries().map(({ node }) => node.id).sort(), geometryReads, rowStyleReads, turnStyleReads };
         })()`);
       } finally { Element.prototype.getBoundingClientRect = nativeRect; window.getComputedStyle = nativeStyle; }
     }, functions(dailySource, ["isPrimaryTopObstacleNode", "isTopChromeObstacleNode", "collectTopObstacleEntries"]));
     assert.deepEqual(dailyGeometry.ids, ["floating", "header", "menu"]);
     if (scheduling.rowLayouts === 0) assert.equal(dailyGeometry.rowStyleReads, 1);
+    if (dailySource.includes("[data-virtualized-turn]")) assert.equal(dailyGeometry.turnStyleReads, 0);
     assert.equal(dailyGeometry.geometryReads, process.env.STUTTER_EXPECT_BASELINE === "1" ? 2464 : 3,
       "chat actions and hidden controls must not force geometry");
     if (process.env.STUTTER_EXPECT_BASELINE !== "1") {

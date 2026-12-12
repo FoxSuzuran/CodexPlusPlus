@@ -9,6 +9,7 @@ use std::path::Path;
 
 mod legacy_summary;
 mod structured;
+pub use structured::daily::thread_daily;
 
 const TOKEN_INDEX_DB: &str = "usage-token-index.sqlite";
 const MAX_QUERY_FILTER_BYTES: usize = 4 * 1024;

@@ -1810,6 +1810,18 @@ impl BridgeDataService for LauncherDataService {
             .map_err(|error| anyhow::anyhow!("thread usage history task failed: {error}"))
     }
 
+    async fn thread_usage_daily(&self, session: SessionRef) -> anyhow::Result<Value> {
+        if session.host_id.as_deref().is_some_and(|host| host != "local") {
+            return Ok(json!({"status":"unavailable"}));
+        }
+        let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+        tokio::task::spawn_blocking(move || {
+            codex_plus_data::usage_history::thread_daily(&home, &session.session_id)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("thread daily usage task failed: {error}"))
+    }
+
     async fn thread_usage_live(&self, session: SessionRef) -> anyhow::Result<Value> {
         let adapter = self.storage_adapter();
         tokio::task::spawn_blocking(move || adapter.codex_thread_usage_live(&session))

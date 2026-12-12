@@ -301,6 +301,9 @@ pub trait BridgeDataService: Send + Sync {
         Ok(json!({"status": "unavailable", "message": "会话索引修复报告暂不可用"}))
     }
     async fn thread_usage_history(&self, session: SessionRef) -> anyhow::Result<Value>;
+    async fn thread_usage_daily(&self, _session: SessionRef) -> anyhow::Result<Value> {
+        Ok(json!({"status":"unavailable"}))
+    }
     /// Codex 输入框下方状态栏的轻量用量快照：只给最近的 token 事件，不返回全量历史。
     /// 内置状态栏和拓展（路由白名单里的只读项）共用。
     async fn thread_usage_live(&self, _session: SessionRef) -> anyhow::Result<Value> {
@@ -800,6 +803,9 @@ pub async fn handle_bridge_request(
                 .export_markdown(session_from_payload(&payload))
                 .await,
         ),
+        "/thread-usage-history" if payload["daily"] == true => {
+            ctx.data.thread_usage_daily(session_from_payload(&payload)).await
+        }
         "/thread-usage-history" => {
             ctx.data
                 .thread_usage_history(session_from_payload(&payload))

@@ -45,18 +45,28 @@ fn table_columns(connection: &Connection) -> anyhow::Result<Vec<String>> {
 }
 
 pub(crate) fn thread_db(home: &Path) -> anyhow::Result<(Connection, Vec<String>)> {
+    // 升级或回迁后两个位置可能同时有完整的表。旧库有数据并不代表它仍在更新。
+    let mut selected = None;
     for path in crate::codex_sqlite::codex_session_db_paths_from_home(home) {
         if !path.exists() {
             continue;
         }
         if let Ok(connection) = open_readonly(&path) {
-            let columns = table_columns(&connection)?;
+            let Ok(columns) = table_columns(&connection) else { continue };
             if columns.iter().any(|column| column == "id") && columns.iter().any(|column| column == "rollout_path") {
-                return Ok((connection, columns));
+                let latest = if columns.iter().any(|column| column == "updated_at") {
+                    connection.query_row("SELECT MAX(updated_at) FROM threads", [], |row| row.get::<_, Option<i64>>(0))
+                        .ok().flatten()
+                } else {
+                    None
+                };
+                if selected.as_ref().is_none_or(|(best, _)| latest > *best) {
+                    selected = Some((latest, (connection, columns)));
+                }
             }
         }
     }
-    anyhow::bail!("没有找到 Codex 的会话数据库")
+    selected.map(|(_, db)| db).context("没有找到 Codex 的会话数据库")
 }
 
 /// 线程表里我们会读的列；旧版本缺的列按空值处理。

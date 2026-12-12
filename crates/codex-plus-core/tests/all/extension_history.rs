@@ -4,6 +4,20 @@ use codex_plus_core::extension_history::{call, route_at};
 use serde_json::{Value, json};
 use std::fs;
 
+#[test]
+fn extension_history_selects_the_current_thread_database_in_either_location() {
+    let home = home_with_threads();
+    let dir = home.path().join("sqlite");
+    fs::create_dir_all(&dir).unwrap();
+    let db = rusqlite::Connection::open(dir.join("state_5.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE threads(id TEXT, rollout_path TEXT, updated_at INTEGER);
+                      INSERT INTO threads VALUES ('other', '', 1);").unwrap();
+    let first = || call(home.path(), "listSessions", &json!({"limit":1})).unwrap()[0]["id"].clone();
+    assert_eq!(first(), "t-a");
+    db.execute("UPDATE threads SET updated_at=40", []).unwrap();
+    assert_eq!(first(), "other");
+}
+
 fn home_with_threads() -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
     let rollout = temp.path().join("rollout-a.jsonl");

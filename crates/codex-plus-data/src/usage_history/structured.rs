@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+pub(super) mod daily;
 mod execution_observations;
 mod index_budget;
 mod live_receipts;
@@ -3880,6 +3881,12 @@ impl Index {
                 };
                 let selected = &mut snapshot.events[position];
                 if candidate.inherited != selected.inherited {
+                    continue;
+                }
+                // 同一文件连续重放同一条计量时，第二条的零差量不能冲掉首条的缓存和推理分量。
+                if candidate.delta.total_tokens == 0
+                    && source_previous.get(candidate.session.as_str()) == Some(&position)
+                {
                     continue;
                 }
                 let previous = source_previous

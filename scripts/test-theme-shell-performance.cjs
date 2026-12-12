@@ -158,7 +158,12 @@ async function run() {
 
     const styles = asset("renderer-inject/10-style.js");
     const pages = asset("renderer-inject/40-backend-settings.js");
-    await page.setContent('<div id="outside"><div role="menu"></div></div><div class="codex-plus-page-overlay"><div id="inside"><div role="menu"></div></div></div>');
+    await page.setContent(`<div id="outside"><div role="menu"></div></div>
+      <aside class="app-shell-left-panel"><nav data-sidebar-navigation-root class="sidebar-popover-background"></nav></aside>
+      <main data-app-shell-active-page><header data-app-shell-titlebar></header></main>
+      <div class="codex-plus-page-overlay" data-codex-plus-surface="native" data-codex-plus-sidebar="open">
+        <div id="inside"><div role="menu"></div></div>
+      </div>`);
     await page.evaluate(`(() => {
       const styleId = "codex-delete-style";
       const codexPlusIsWindowsPlatform = true;
@@ -172,12 +177,20 @@ async function run() {
     })()`);
     assert.equal(await page.$eval("#outside", n => getComputedStyle(n).zIndex), "2147483645");
     assert.equal(await page.$eval("#inside", n => getComputedStyle(n).zIndex), "auto");
+    const shell = () => page.evaluate(() => ["nav", "main", "header", "aside"].map(tag => {
+      const style = getComputedStyle(document.querySelector(tag));
+      return tag === "aside" ? style.zIndex : style.visibility;
+    }));
+    assert.deepEqual(await shell(), ["hidden", "hidden", "visible", "2147482002"]);
+    await page.locator(".codex-plus-page-overlay").evaluate(n => { n.dataset.codexPlusSidebar = "floating"; });
+    assert.deepEqual(await shell(), ["visible", "visible", "visible", "2147482002"]);
     await page.evaluate(() => { window.syncPage(); window.syncPage(); });
     assert.equal(await page.locator("#codex-delete-style-page-popups").count(), 1);
     await page.locator(".codex-plus-page-overlay").evaluate(n => n.remove());
     await page.evaluate(() => window.syncPage());
     assert.equal(await page.locator("#codex-delete-style-page-popups").count(), 0);
     assert.equal(await page.$eval("#outside", n => getComputedStyle(n).zIndex), "auto");
+    assert.deepEqual(await shell(), ["visible", "visible", "visible", "auto"]);
     console.log("Manager popups: parent stacking, internal exclusion and close cleanup passed");
     assert.deepEqual(errors, []);
   } finally {

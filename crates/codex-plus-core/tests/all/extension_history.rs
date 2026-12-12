@@ -188,6 +188,31 @@ fn session_events_follow_the_event_log_shape() {
 }
 
 #[test]
+fn history_pages_keep_sequence_order_and_do_not_shorten_cached_events() {
+    let home = home_with_threads();
+    let path = home.path().join("rollout-a.jsonl");
+    let mut text = fs::read_to_string(&path).unwrap();
+    let long = "会".repeat(500);
+    for _ in 0..4 {
+        let row = json!({"type":"response_item","payload":{"type":"function_call_output","output":long}});
+        text.push_str(&format!("{row}\n"));
+    }
+    fs::write(path, text).unwrap();
+    let query = |method, params: Value| call(home.path(), method, &params).unwrap();
+    let page = query("listEvents", json!({"id":"t-a","types":"tool/result","offset":1,"limit":2,"fromEnd":true}));
+    assert_eq!(page[0]["seq"], 12);
+    assert_eq!(page[1]["seq"], 13);
+    assert_ne!(page[0]["data"]["output"], long);
+    let full = query("readEventsSince", json!({"id":"t-a","seq":12,"limit":1}));
+    assert_eq!(full[0]["data"]["output"], long);
+    let first = query("searchEvents", json!({"sessionId":"t-a","query":"会","limit":2}));
+    let last = query("searchEvents", json!({"sessionId":"t-a","query":"会","limit":2,"cursor":first["nextCursor"]}));
+    assert_eq!(first["items"][0]["event"]["seq"], 11);
+    assert_eq!(last["items"][1]["event"]["seq"], 14);
+    assert!(last["nextCursor"].is_null());
+}
+
+#[test]
 fn cached_events_refresh_when_the_rollout_grows() {
     let _guard = crate::common::global_state_lock();
     let home = home_with_threads();

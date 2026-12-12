@@ -191,9 +191,12 @@ async function main() {
       const { tick, host, state } = source({ setTimeout: () => 1 }, () => {});
       const id = "12345678-1234-1234-1234-123456789abc";
       const events = [{ t: new Date().toISOString(), turn_id: "turn-599", input_tokens: 80, output_tokens: 20 }];
-      host.call = async route => route === "/thread-usage-live"
-        ? { status: "ok", events }
-        : { status: "ok", entries: [] };
+      let timingScope;
+      host.call = async (route, payload) => {
+        if (route === "/thread-usage-live") return { status: "ok", events };
+        if (route === "/request-log/recent") timingScope = payload;
+        return { status: "ok", entries: [] };
+      };
       state.threadId = id;
       state.running = true;
       const main = document.querySelector("main");
@@ -206,6 +209,9 @@ async function main() {
       const badge = () => main.querySelector('[data-content-search-turn-key="turn-599"] [data-codex-plus-turn-usage]');
       return (async () => {
         await tick();
+        if (timingScope?.timingThreadId !== id || timingScope.limit !== 100) {
+          throw new Error("status line must request only this thread's timing fields");
+        }
         const first = badge();
         const saved = state.turnUsage.get(id);
         scans = 0;

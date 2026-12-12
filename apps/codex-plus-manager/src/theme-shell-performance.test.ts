@@ -94,5 +94,7 @@ it("keeps the original popup stylesheet behavior on non-Windows platforms", asyn
       ...names.map(name => name === "codexPlusIsWindowsPlatform" ? windows : name === "selectors" ? {} : name));
     assert.equal(text.includes("div:has("), !windows,
       "only Windows should stop installing the persistent parent rule");
+    assert.equal(text.includes("html:has("), !windows);
+    assert.equal(text.includes("html[data-codex-plus-page-open]:has("), !windows);
   }
 });

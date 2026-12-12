@@ -1016,16 +1016,18 @@ pub async fn handle_bridge_request(
                 .and_then(Value::as_u64)
                 .unwrap_or(20)
                 .clamp(1, 100) as usize;
+            let timing_thread = payload.get("timingThreadId").and_then(Value::as_str).map(str::to_owned);
             tokio::task::spawn_blocking(move || {
-                crate::request_log::read_recent_request_logs_at(
-                    &crate::request_log::request_log_path(),
-                    limit,
-                )
+                let path = crate::request_log::request_log_path();
+                if let Some(id) = timing_thread {
+                    return crate::request_log::recent_thread_timings(&path, limit, &id);
+                }
+                crate::request_log::read_recent_request_logs_at(&path, limit)
+                    .map(|entries| json!({ "status": "ok", "entries": entries }))
             })
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))
             .and_then(|result| result.map_err(|error| anyhow::anyhow!(error.to_string())))
-            .map(|entries| json!({ "status": "ok", "entries": entries }))
         }
         "/proxy-status" => async {
             // 代理进程的实时请求状态只存在管理器内存里；桥接进程通过本地 helper

@@ -371,10 +371,11 @@ fn cached_rollout_events(path: &Path) -> anyhow::Result<std::sync::Arc<Vec<Value
     Ok(events)
 }
 
-fn session_events(home: &Path, id: &str) -> anyhow::Result<(Value, Vec<Value>)> {
+// 订阅方大多数时候只读末尾几条，分页和筛选前不要深拷贝整份事件日志。
+fn session_events(home: &Path, id: &str) -> anyhow::Result<(Value, std::sync::Arc<Vec<Value>>)> {
     let (session, rollout) = find_thread(home, id)?;
     let rollout = rollout.with_context(|| format!("会话 {id} 没有 rollout 文件"))?;
-    Ok((session, cached_rollout_events(&rollout)?.as_ref().clone()))
+    Ok((session, cached_rollout_events(&rollout)?))
 }
 
 /// 事件里可供文本检索的内容。
@@ -453,7 +454,7 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
         "filterSessions" => filter_sessions(home, &options)?,
         "readSession" => {
             let (session, events) = session_events(home, &id_param()?)?;
-            json!({ "session": session, "events": events })
+            json!({ "session": session, "events": events.as_ref() })
         }
         "readTitle" => {
             let id = id_param()?;
@@ -468,16 +469,16 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
         "listEvents" => {
             let (_, events) = session_events(home, &id_param()?)?;
             let types = type_filter(&options);
-            let events = events.into_iter().filter(|event| matches_types(event, &types)).collect::<Vec<_>>();
             let (offset, limit) = page(&options, 100);
-            let total = events.len();
-            let offset = offset.min(total);
-            let (start, end) = if options.get("fromEnd").and_then(Value::as_bool).unwrap_or(false) {
-                ((total - offset).saturating_sub(limit), total - offset)
+            let matches = events.iter().filter(|event| matches_types(event, &types));
+            let page = if options.get("fromEnd").and_then(Value::as_bool).unwrap_or(false) {
+                let mut tail = matches.rev().skip(offset).take(limit).cloned().map(lightweight).collect::<Vec<_>>();
+                tail.reverse();
+                tail
             } else {
-                (offset, (offset + limit).min(total))
+                matches.skip(offset).take(limit).cloned().map(lightweight).collect()
             };
-            Value::Array(events.into_iter().skip(start).take(end - start).map(lightweight).collect())
+            Value::Array(page)
         }
         "filterEvents" => {
             let (_, events) = session_events(home, &id_param()?)?;
@@ -486,10 +487,11 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
             let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(MAX_PAGE as u64) as usize;
             Value::Array(
                 events
-                    .into_iter()
+                    .iter()
                     .filter(|event| matches_types(event, &types))
                     .filter(|event| text.is_none_or(|text| lowercase_contains(&event_text(event), text)))
                     .take(limit)
+                    .cloned()
                     .collect(),
             )
         }
@@ -497,7 +499,7 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
             let (_, events) = session_events(home, &id_param()?)?;
             let seq = options.get("seq").and_then(Value::as_u64).unwrap_or(0) as usize;
             let limit = options.get("limit").and_then(Value::as_u64).unwrap_or(MAX_PAGE as u64).min(MAX_PAGE as u64) as usize;
-            Value::Array(events.into_iter().skip(seq).take(limit).collect())
+            Value::Array(events.iter().skip(seq).take(limit).cloned().collect())
         }
         "readEvent" => {
             let (_, events) = session_events(home, &id_param()?)?;
@@ -516,7 +518,7 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
             let (offset, limit) = page(&options, 20);
             let found = list_sessions(home, &json!({ "search": query, "archived": options.get("archived"), "limit": limit, "offset": offset }))?;
             let total = found["total"].as_u64().unwrap_or(0) as usize;
-            let next = (offset + limit < total).then(|| (offset + limit).to_string());
+            let next = (offset.saturating_add(limit) < total).then(|| (offset + limit).to_string());
             json!({ "items": found["sessions"], "nextCursor": next })
         }
         "searchEvents" => {
@@ -533,16 +535,19 @@ pub fn call(home: &Path, method: &str, params: &Value) -> anyhow::Result<Value> 
                 let Ok((_, events)) = session_events(home, &id) else {
                     continue;
                 };
-                for event in events {
-                    if matches_types(&event, &types) && lowercase_contains(&event_text(&event), query) {
-                        matches.push(json!({ "sessionId": id, "event": lightweight(event) }));
+                for event in events.iter() {
+                    if matches_types(event, &types) && lowercase_contains(&event_text(event), query) {
+                        matches.push(json!({ "sessionId": id, "event": lightweight(event.clone()) }));
+                        if matches.len() > offset.saturating_add(limit) {
+                            break;
+                        }
                     }
                 }
-                if matches.len() > offset + limit {
+                if matches.len() > offset.saturating_add(limit) {
                     break;
                 }
             }
-            let next = (matches.len() > offset + limit).then(|| (offset + limit).to_string());
+            let next = (matches.len() > offset.saturating_add(limit)).then(|| (offset + limit).to_string());
             json!({ "items": matches.into_iter().skip(offset).take(limit).collect::<Vec<_>>(), "nextCursor": next })
         }
         other => anyhow::bail!("会话查询没有方法 {other}"),

@@ -1158,7 +1158,8 @@
       // ctx.call 遇到 status: "failed" 会 reject，和桥接出错一样按失败计数。
       const [result, requestLog] = await Promise.all([
         codexPlusUsageHost.call("/thread-usage-live", { session_id: threadId }),
-        codexPlusUsageHost.call("/request-log/recent", { limit: 100 }).catch(() => null),
+        // 先取最近 100 条再按会话筛选。旧宿主忽略 timingThreadId，仍由本地过滤。
+        codexPlusUsageHost.call("/request-log/recent", { limit: 100, timingThreadId: threadId }).catch(() => null),
       ]);
       if (result?.status !== "ok" || !Array.isArray(result.events)) {
         // 栏位照样显示占位符；诊断只记一次，失败仍走轮询退避。

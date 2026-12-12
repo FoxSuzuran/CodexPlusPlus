@@ -784,19 +784,38 @@ pub fn read_recent_request_logs(limit: usize) -> std::io::Result<Vec<RequestLogE
     Ok(entries)
 }
 
-/// 只读日志文件末尾一段；末尾凑不够 `limit` 条时退回整文件读取。
+/// 按块从尾部读取，坏行导致有效条目不足时按原路径回退。
 pub fn read_recent_request_logs_at(path: &Path, limit: usize) -> std::io::Result<Vec<RequestLogEntry>> {
     use std::io::{Read, Seek, SeekFrom};
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let guard = lock_request_log()?;
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    let start = file.metadata()?.len().saturating_sub(RECENT_TAIL_BYTES);
+    let len = file.metadata()?.len();
+    let mut start = len.saturating_sub(RECENT_TAIL_BYTES);
     file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity((len - start) as usize);
     file.read_to_end(&mut bytes)?;
+    // 带上下文摘要的 100 条记录常超过 256 KiB。先补足尾部，避免读完整个文件并重复解析。
+    let mut breaks = bytes.iter().rev().filter(|&&b| b == b'\n').take(limit.saturating_add(1)).count();
+    while start > 0 && breaks <= limit {
+        let size = start.min(bytes.len() as u64);
+        if size == 0 {
+            break;
+        }
+        start -= size;
+        file.seek(SeekFrom::Start(start))?;
+        let mut prefix = vec![0; size as usize];
+        file.read_exact(&mut prefix)?;
+        breaks += prefix.iter().filter(|&&b| b == b'\n').count();
+        prefix.append(&mut bytes);
+        bytes = prefix;
+    }
     drop(guard);
     let mut lines = bytes.split(|byte| *byte == b'\n');
     // 从文件中间开始读时，第一行多半被截断，丢掉。
@@ -811,6 +830,59 @@ pub fn read_recent_request_logs_at(path: &Path, limit: usize) -> std::io::Result
         return read_request_logs_at(path, limit);
     }
     Ok(entries)
+}
+
+/// 状态栏只需要计时字段。缓存一份跨会话共享的最近请求，切换会话时不搬运上下文摘要。
+#[derive(Default)]
+struct RecentTimings {
+    stamp: Option<((u64, u64), u64, std::time::SystemTime)>,
+    rows: Vec<Value>,
+}
+
+impl RecentTimings {
+    fn stamp(path: &Path) -> Option<((u64, u64), u64, std::time::SystemTime)> {
+        let file = std::fs::File::open(path).ok()?;
+        let identity = crate::codex_sqlite::opened_file_identity(&file).ok()?;
+        let meta = file.metadata().ok()?;
+        Some((identity, meta.len(), meta.modified().ok()?))
+    }
+
+    fn read(&mut self, path: &Path, limit: usize, thread: &str) -> std::io::Result<Value> {
+        let stamp = Self::stamp(path);
+        if stamp.is_none() || stamp != self.stamp {
+            let entries = read_recent_request_logs_at(path, 100)?;
+            self.rows = entries.into_iter().map(|entry| {
+                serde_json::json!({
+                    "threadId": entry.thread_id,
+                    "timestampMs": entry.timestamp_ms,
+                    "startedAtMs": entry.started_at_ms,
+                    "durationMs": entry.duration_ms,
+                    "firstTokenMs": entry.first_token_ms,
+                    "success": entry.success,
+                    "stream": entry.stream,
+                    "attempts": entry.attempts,
+                    "state": entry.state,
+                    "model": entry.model,
+                    "upstreamModel": entry.upstream_model,
+                    "usage": entry.usage.map(|u| serde_json::json!({"outputTokens": u.output_tokens})),
+                })
+            }).collect();
+            // 读取期间发生追加、轮转或替换时，下一次重新取样。
+            self.stamp = stamp.filter(|_| Self::stamp(path) == stamp);
+        }
+        let entries = self.rows.iter().take(limit)
+            .filter(|row| row["threadId"].as_str() == Some(thread))
+            .cloned().collect();
+        let mut result = serde_json::json!({ "status": "ok" });
+        result["entries"] = Value::Array(entries);
+        Ok(result)
+    }
+}
+
+pub(crate) fn recent_thread_timings(path: &Path, limit: usize, thread: &str) -> std::io::Result<Value> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<RecentTimings>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+        .read(path, limit, thread)
 }
 
 pub fn clear_request_logs() -> std::io::Result<()> {
@@ -1588,7 +1660,7 @@ mod tests {
         let ids: Vec<&str> = recent.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, ["tail-59", "tail-58", "tail-57", "tail-56", "tail-55"]);
 
-        // 末尾窗口凑不够时退回整文件读取，结果和完整读取一致。
+        // 末尾窗口凑不够时补读前面的块，结果和完整读取一致。
         let many = read_recent_request_logs_at(&path, 50).unwrap();
         let full = read_request_logs_at(&path, 50).unwrap();
         assert_eq!(
@@ -1596,6 +1668,33 @@ mod tests {
             full.iter().map(|item| &item.id).collect::<Vec<_>>()
         );
         assert_eq!(many.len(), 50);
+    }
+
+    #[test]
+    fn status_line_keeps_recent_order_and_refreshes_after_append_rotation_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let mut timings = RecentTimings::default();
+        let mut item = entry("a");
+        item.timestamp_ms = 100;
+        item.first_token_ms = Some(13);
+        append_request_log_at(&path, &item).unwrap();
+        let first = timings.read(&path, 100, "thread-1").unwrap();
+        let row = &first["entries"][0];
+        assert_eq!(row["firstTokenMs"], 13);
+        assert_eq!(row["usage"]["outputTokens"], 200);
+        assert!(row.get("contextSummary").is_none() && row.get("relayName").is_none());
+        assert_eq!(timings.read(&path, 100, "thread-1").unwrap(), first);
+        item.thread_id = Some("other".into());
+        append_request_log_at(&path, &item).unwrap();
+        assert_eq!(timings.read(&path, 1, "thread-1").unwrap()["entries"], serde_json::json!([]));
+        assert_eq!(timings.read(&path, 2, "thread-1").unwrap(), first);
+        std::fs::rename(&path, dir.path().join("rotated")).unwrap();
+        item.timestamp_ms = 101;
+        append_request_log_at(&path, &item).unwrap();
+        assert_eq!(timings.read(&path, 100, "other").unwrap()["entries"][0]["timestampMs"], 101);
+        clear_request_logs_at(&path).unwrap();
+        assert_eq!(timings.read(&path, 100, "other").unwrap()["entries"], serde_json::json!([]));
     }
 
     #[test]

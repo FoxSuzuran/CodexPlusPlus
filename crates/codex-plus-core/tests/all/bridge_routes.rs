@@ -1686,6 +1686,7 @@ async fn request_log_recent_route_returns_latest_finished_entries() {
     let line = |id: &str, started: u64, success: bool| {
         json!({
             "id": id, "timestampMs": started + 1200, "startedAtMs": started, "durationMs": 1200,
+            "threadId": if id == "b" { "other" } else { "current" },
             "method": "POST", "path": "/v1/responses", "statusCode": if success { 200 } else { 502 },
             "success": success, "stream": true, "model": "gpt-6-luna", "upstreamModel": "gpt-6-luna",
             "relayId": "r1", "relayName": "ChatGPT Pro", "wireApi": "responses", "attempts": 1,
@@ -1702,8 +1703,14 @@ async fn request_log_recent_route_returns_latest_finished_entries() {
     codex_plus_core::request_log::set_request_log_path_for_tests(Some(log_path));
 
     let result = handle_bridge_request(test_context(), "/request-log/recent", json!({"limit": 2})).await;
+    let timings = handle_bridge_request(test_context(), "/request-log/recent",
+        json!({"limit": 2, "timingThreadId": "current"})).await;
     codex_plus_core::request_log::set_request_log_path_for_tests(None);
 
+    assert_eq!(timings["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(timings["entries"][0]["timestampMs"], 4200);
+    assert_eq!(timings["entries"][0]["usage"]["outputTokens"], 45);
+    assert!(timings["entries"][0].get("relayName").is_none());
     assert_eq!(result["status"], "ok", "{result}");
     let ids: Vec<&str> = result["entries"]
         .as_array()

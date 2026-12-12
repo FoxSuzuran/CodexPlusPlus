@@ -1031,7 +1031,7 @@ async fn run_provider_save(
 ) -> CommandResult<Option<GatewayPayload>> {
     match tauri::async_runtime::spawn_blocking(save).await {
         Ok(result) => result,
-        Err(error) => failed(&format!("供应商保存任务异常结束：{error}"), None),
+        Err(error) => failed(&format!("网关保存任务异常结束：{error}"), None),
     }
 }
 
@@ -1073,7 +1073,8 @@ pub(crate) fn refresh_after_codex_profiles_changed() {
 
 fn refresh_group_agents<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
     let saved = result?;
-    apply::refresh_enabled(&context()).context("模型组设置已保存，但 Agent 配置刷新失败")?;
+    apply::refresh_enabled_coalesced_wait(&context())
+        .context("模型组设置已保存，但 Agent 配置刷新失败")?;
     Ok(saved)
 }
 
@@ -1642,29 +1643,32 @@ pub async fn save_gateway_port(port: u32) -> CommandResult<GatewayPortPayload> {
 
 /// 某个 Agent 的生图模型：空串是自动，`off` 是关闭，其余是 `<供应商 id>/<模型>`。
 #[tauri::command]
-pub fn save_gateway_image_model(
+pub async fn save_gateway_image_model(
     agent: String,
     model: String,
 ) -> CommandResult<Option<GatewayPayload>> {
-    let result = parse_agent(&agent).and_then(|agent| {
-        GatewayStore::default().update(|gateway| {
-            let model = model.trim();
-            if model.is_empty() {
-                gateway.image_models.remove(agent.as_str());
-            } else {
-                gateway
-                    .image_models
-                    .insert(agent.as_str().to_string(), model.to_string());
+    run_provider_save(move || {
+        let result = parse_agent(&agent).and_then(|agent| {
+            GatewayStore::default().update(|gateway| {
+                let model = model.trim();
+                if model.is_empty() {
+                    gateway.image_models.remove(agent.as_str());
+                } else {
+                    gateway
+                        .image_models
+                        .insert(agent.as_str().to_string(), model.to_string());
+                }
+                Ok(())
+            })?;
+            if agent == ToolId::Codex {
+                apply::refresh_enabled_coalesced_wait(&context())
+                    .context("生图模型已保存，但应用 Codex 配置失败")?;
             }
             Ok(())
-        })?;
-        if agent == ToolId::Codex {
-            apply::refresh_enabled(&context())
-                .context("生图模型已保存，但应用 Codex 配置失败")?;
-        }
-        Ok(())
-    });
-    respond("生图模型已保存。", "保存生图模型失败", result)
+        });
+        respond("生图模型已保存。", "保存生图模型失败", result)
+    })
+    .await
 }
 
 /// 某个 Agent 的生图结果只给链接时，要不要下载下来补成图片数据（默认要）。
@@ -1748,68 +1752,80 @@ pub struct AutoGroupInput {
 }
 
 #[tauri::command]
-pub fn save_gateway_auto_group(
+pub async fn save_gateway_auto_group(
     model: String,
     settings: AutoGroupInput,
 ) -> CommandResult<Option<GatewayPayload>> {
-    respond(
-        "自动组已保存。",
-        "自动组更新未完全完成",
-        refresh_group_agents(apply::save_auto_group_with_hidden(
-            &GatewayStore::default(),
-            &model,
-            settings.settings,
-            settings.hidden,
-        )),
-    )
+    run_provider_save(move || {
+        respond(
+            "自动组已保存。",
+            "自动组更新未完全完成",
+            refresh_group_agents(apply::save_auto_group_with_hidden(
+                &GatewayStore::default(),
+                &model,
+                settings.settings,
+                settings.hidden,
+            )),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn save_gateway_auto_group_settings(
+pub async fn save_gateway_auto_group_settings(
     model: String,
     settings: apply::AutoGroupSettingsInput,
 ) -> CommandResult<Option<GatewayPayload>> {
-    respond(
-        "自动组已保存。",
-        "自动组更新未完全完成",
-        refresh_group_agents(apply::save_auto_group_settings(
-            &GatewayStore::default(),
-            &model,
-            &settings,
-        )),
-    )
+    run_provider_save(move || {
+        respond(
+            "自动组已保存。",
+            "自动组更新未完全完成",
+            refresh_group_agents(apply::save_auto_group_settings(
+                &GatewayStore::default(),
+                &model,
+                &settings,
+            )),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn reorder_gateway_auto_group_members(
+pub async fn reorder_gateway_auto_group_members(
     model: String,
     models: Vec<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
-    respond(
-        "成员顺序已保存。",
-        "保存成员顺序失败",
-        refresh_agents(apply::reorder_auto_group_members(
-            &GatewayStore::default(),
-            &model,
-            &models,
-        )),
-    )
+    run_provider_save(move || {
+        respond(
+            "成员顺序已保存。",
+            "保存成员顺序失败",
+            refresh_agents(apply::reorder_auto_group_members(
+                &GatewayStore::default(),
+                &model,
+                &models,
+            )),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn set_gateway_auto_group_enabled(
+pub async fn set_gateway_auto_group_enabled(
     model: String,
     enabled: bool,
 ) -> CommandResult<Option<GatewayPayload>> {
-    respond(
-        "自动组已保存。",
-        "自动组更新未完全完成",
-        refresh_group_agents(apply::set_auto_group_enabled(
-            &GatewayStore::default(),
-            &model,
-            enabled,
-        )),
-    )
+    run_provider_save(move || {
+        respond(
+            "自动组已保存。",
+            "自动组更新未完全完成",
+            refresh_group_agents(apply::set_auto_group_enabled(
+                &GatewayStore::default(),
+                &model,
+                enabled,
+            )),
+        )
+    })
+    .await
 }
 
 /// 保存模型收藏（管理器模型下拉里的星标）。写给 Codex 的模型目录会标出收藏，所以也要重写开着的 Agent 配置。
@@ -1835,7 +1851,17 @@ pub fn save_gateway_favorites(models: Vec<String>) -> CommandResult<Option<Gatew
 /// 用内置预设或手填的地址、Key 新建网关供应商。`owner` 是从哪个 Agent 的页面加的（Claude 页传 `claude`，
 /// 其它页面不传），两边供应商页的「显示其他 Agent 的供应商」按它筛。
 #[tauri::command]
-pub fn create_gateway_provider(
+pub async fn create_gateway_provider(
+    input: ProviderInput,
+    source: String,
+    skip_agents: Option<Vec<String>>,
+    owner: Option<String>,
+) -> CommandResult<Option<GatewayPayload>> {
+    run_provider_save(move || create_gateway_provider_blocking(input, source, skip_agents, owner))
+        .await
+}
+
+fn create_gateway_provider_blocking(
     input: ProviderInput,
     source: String,
     skip_agents: Option<Vec<String>>,
@@ -2234,7 +2260,7 @@ fn save_gateway_provider_windows_blocking(
             None => Ok(saved),
         })
         .and_then(|saved| {
-            apply::refresh_enabled(&context())
+            apply::refresh_enabled_coalesced_wait(&context())
                 .context("窗口已保存，但刷新 Agent 配置失败")?;
             notify_codex_model_catalog_changed();
             Ok(saved)
@@ -2320,7 +2346,7 @@ pub async fn apply_gateway_provider_windows_sync(
     run_provider_save(move || {
         let result = meta_sync::apply_window_sync(&GatewayStore::default(), &id, &picks)
             .and_then(|saved| {
-                apply::refresh_enabled(&context())
+                apply::refresh_enabled_coalesced_wait(&context())
                     .context("窗口已同步，但刷新 Agent 配置失败")?;
                 notify_codex_model_catalog_changed();
                 Ok(saved)
@@ -2937,74 +2963,89 @@ fn import_from_direct(
 
 /// 新建或编辑网关路由组。
 #[tauri::command]
-pub fn save_gateway_group(group: GroupInput, agent: Option<String>) -> CommandResult<Option<GatewayPayload>> {
-    respond(
-        "模型组已保存。",
-        "模型组更新未完全完成",
-        refresh_group_agents(apply::save_group_for(&GatewayStore::default(), agent.as_deref(), &group)),
-    )
+pub async fn save_gateway_group(group: GroupInput, agent: Option<String>) -> CommandResult<Option<GatewayPayload>> {
+    run_provider_save(move || {
+        respond(
+            "模型组已保存。",
+            "模型组更新未完全完成",
+            refresh_group_agents(apply::save_group_for(&GatewayStore::default(), agent.as_deref(), &group)),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn save_gateway_group_settings(
+pub async fn save_gateway_group_settings(
     settings: GroupSettingsInput,
     agent: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
-    respond(
-        "模型组已保存。",
-        "模型组更新未完全完成",
-        refresh_group_agents(apply::save_group_settings_for(
-            &GatewayStore::default(),
-            agent.as_deref(),
-            &settings,
-        )),
-    )
+    run_provider_save(move || {
+        respond(
+            "模型组已保存。",
+            "模型组更新未完全完成",
+            refresh_group_agents(apply::save_group_settings_for(
+                &GatewayStore::default(),
+                agent.as_deref(),
+                &settings,
+            )),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn reorder_gateway_group_members(
+pub async fn reorder_gateway_group_members(
     id: String,
     models: Vec<String>,
     agent: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
-    respond(
-        "成员顺序已保存。",
-        "保存成员顺序失败",
-        refresh_agents(apply::reorder_group_members_for(
-            &GatewayStore::default(),
-            agent.as_deref(),
-            &id,
-            &models,
-        )),
-    )
+    run_provider_save(move || {
+        respond(
+            "成员顺序已保存。",
+            "保存成员顺序失败",
+            refresh_agents(apply::reorder_group_members_for(
+                &GatewayStore::default(),
+                agent.as_deref(),
+                &id,
+                &models,
+            )),
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn set_gateway_group_enabled(
+pub async fn set_gateway_group_enabled(
     id: String,
     enabled: bool,
     agent: Option<String>,
 ) -> CommandResult<Option<GatewayPayload>> {
-    respond(
-        "模型组已保存。",
-        "模型组更新未完全完成",
-        refresh_group_agents(apply::set_group_enabled_for(
-            &GatewayStore::default(),
-            agent.as_deref(),
-            &id,
-            enabled,
-        )),
-    )
+    run_provider_save(move || {
+        respond(
+            "模型组已保存。",
+            "模型组更新未完全完成",
+            refresh_group_agents(apply::set_group_enabled_for(
+                &GatewayStore::default(),
+                agent.as_deref(),
+                &id,
+                enabled,
+            )),
+        )
+    })
+    .await
 }
 
 /// 删除网关路由组。
 #[tauri::command]
-pub fn delete_gateway_group(id: String, agent: Option<String>) -> CommandResult<Option<GatewayPayload>> {
-    respond(
-        "模型组已删除。",
-        "删除模型组失败",
-        refresh_agents(apply::delete_group_for(&GatewayStore::default(), agent.as_deref(), &id)),
-    )
+pub async fn delete_gateway_group(id: String, agent: Option<String>) -> CommandResult<Option<GatewayPayload>> {
+    run_provider_save(move || {
+        respond(
+            "模型组已删除。",
+            "删除模型组失败",
+            refresh_agents(apply::delete_group_for(&GatewayStore::default(), agent.as_deref(), &id)),
+        )
+    })
+    .await
 }
 
 /// 返回模板编辑页的设置快照；有草稿时先校验语法，并在内存中清理旧调优值副本。
@@ -4514,7 +4555,7 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
                 ));
                 serde_json::json!({ "status": value["status"] })
             }
-            "create_gateway_provider" => to_value(create_gateway_provider(
+            "create_gateway_provider" => to_value(create_gateway_provider_blocking(
                 arg(&args, "input")?,
                 arg::<Option<String>>(&args, "source")?.unwrap_or_else(|| "custom".to_string()),
                 arg(&args, "skipAgents")?,

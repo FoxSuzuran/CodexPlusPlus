@@ -16,7 +16,7 @@ function fixture(initialMode = "rainbow") {
   const created: FakeElement[] = [];
   const drawing: string[] = [];
   const settings = { typingEffect: initialMode };
-  const measurements = { geometry: 0 };
+  const measurements = { geometry: 0, canvas: 0 };
   let now = 100, frameId = 0, rootZoom = 1;
   const add = (map: Map<string, Set<Listener>>, name: string, handler: Listener) => {
     if (!map.has(name)) map.set(name, new Set());
@@ -79,7 +79,10 @@ function fixture(initialMode = "rainbow") {
     }
     getBoundingClientRect() {
       measurements.geometry++;
-      if (this.tagName === "CANVAS") return { left: 0, top: 0, width: 1024, height: 768, right: 1024, bottom: 768 };
+      if (this.tagName === "CANVAS") {
+        measurements.canvas++;
+        return { left: 0, top: 0, width: 1024, height: 768, right: 1024, bottom: 768 };
+      }
       if (this.style.left === "-100000px") {
         const width = parseFloat(this.style.width);
         return { left: -100000, top: 0, width: width * rootZoom, height: 100 * rootZoom, right: -100000 + width * rootZoom, bottom: 100 * rootZoom };
@@ -128,6 +131,7 @@ function fixture(initialMode = "rainbow") {
   };
   let selection: unknown;
   const window = {
+    innerWidth: 1024, innerHeight: 768,
     devicePixelRatio: 2,
     matchMedia: () => media,
     getSelection: () => selection,
@@ -291,6 +295,22 @@ test("all effects originate at the caret, preserve editing state, and only anima
     assert.equal(f.api.state.canvas, null);
     assert.equal(f.frames.size, 0);
   }
+});
+
+test("typing effects size the canvas before insertion and respect resize and pixel ratio", () => {
+  const f = fixture();
+  f.insert("a");
+  assert.equal(f.measurements.canvas, 0);
+  assert.equal(Reflect.get(f.api.state.canvas!, "width"), 2048);
+  assert.equal(Reflect.get(f.api.state.canvas!, "height"), 1536);
+  f.window.innerWidth = 900;
+  f.window.innerHeight = 640;
+  f.window.devicePixelRatio = 1.25;
+  for (const resize of f.windowListeners.get("resize")!) resize({});
+  f.insert("b");
+  assert.equal(f.measurements.canvas, 0);
+  assert.equal(Reflect.get(f.api.state.canvas!, "width"), 1125);
+  assert.equal(Reflect.get(f.api.state.canvas!, "height"), 800);
 });
 
 test("typing effects read geometry only for a burst, never for disabled input or animation frames", () => {

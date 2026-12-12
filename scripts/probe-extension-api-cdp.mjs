@@ -229,7 +229,7 @@ const toasts = await evaluate(`(async () => {
     count: live.length,
     texts: live.map((n) => n.textContent),
     types: live.map((n) => n.dataset.toastType || ""),
-    tops: live.map((n) => n.style.top),
+    tops: live.map((n) => n.getBoundingClientRect().top),
     firstBorderColor: live[0] ? getComputedStyle(live[0]).borderColor : null,
   };
 })()`);

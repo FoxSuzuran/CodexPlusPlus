@@ -1,0 +1,28 @@
+--- a/market-codex-daily-token-usage.js
++++ b/market-codex-daily-token-usage.js
+@@ -5222,6 +5222,10 @@
+     const entries = Array.from(document.body.querySelectorAll(TOP_OBSTACLE_SELECTOR))
+       .filter((node) => !root?.contains(node) && !panel?.contains(node)
+         && !node.closest?.('[data-app-shell-active-page="false"]'))
++      // 会话行内的操作随列表滚动，不参与标题栏避让。保留浮动菜单和显式定位控件。
++      .filter((node) => !node.closest?.('[data-app-action-sidebar-thread-id]')
++        || node.closest?.('[role="menu"], [role="dialog"], .codex-dialog, .fixed, .sticky')
++        || ["fixed", "sticky"].includes(node.style?.position))
+       .map((node) => {
+         const style = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
+         if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) return null;
+@@ -5822,6 +5826,14 @@
+     const target = record.target;
+     if (record.attributeName === "data-app-shell-active-page") return true;
+     if (target.closest?.(INACTIVE_PAGE_SELECTOR)) return false;
++    // 会话状态、标题和悬浮操作变化无需重新扫描整页。弹出菜单、弹窗和图片预览仍走原路径。
++    if (target.closest?.('[data-app-action-sidebar-thread-id]')
++        && !target.closest?.('[role="menu"], [role="dialog"], .codex-dialog, .fixed, .sticky')
++        && !["fixed", "sticky"].includes(target.style?.position)) {
++      const floating = `${IMAGE_MARKER_SELECTOR}, [role="menu"], [role="dialog"], .codex-dialog, .fixed, .sticky, [style*="fixed"], [style*="sticky"]`;
++      return [...record.addedNodes, ...record.removedNodes].some((node) =>
++        node.matches?.(floating) || node.querySelector?.(floating));
++    }
+     if (!target.closest?.(CONTENT_SELECTOR) || target.closest?.('.codex-dialog, [role="dialog"], .codex-dialog-overlay')) return true;
+     return [...record.addedNodes, ...record.removedNodes].some((node) =>
+       node.matches?.(IMAGE_MARKER_SELECTOR) || node.querySelector?.(IMAGE_MARKER_SELECTOR));

@@ -69,9 +69,8 @@
       return editor instanceof HTMLTextAreaElement ? editor.value : editor.textContent || "";
     }
 
-    function codexPlusTypingEffectTextareaCaret(editor) {
+    function codexPlusTypingEffectTextareaCaret(editor, rect) {
       const style = getComputedStyle(editor);
-      const rect = editor.getBoundingClientRect();
       const width = editor.offsetWidth || rect.width;
       const height = editor.offsetHeight || rect.height;
       // 镜像不显示滚动条，须扣除原生 textarea 的滚动条占用，保持实际换行列宽。
@@ -115,7 +114,7 @@
       const box = editor.getBoundingClientRect();
       if (!(box.width > 0 && box.height > 0)) return null;
       let point;
-      if (editor instanceof HTMLTextAreaElement) point = codexPlusTypingEffectTextareaCaret(editor);
+      if (editor instanceof HTMLTextAreaElement) point = codexPlusTypingEffectTextareaCaret(editor, box);
       else {
         const selection = window.getSelection?.();
         if (!selection?.rangeCount || !editor.contains(selection.anchorNode) || !editor.contains(selection.focusNode)) return null;
@@ -170,12 +169,13 @@
       });
       const context = canvas.getContext("2d");
       if (!context) return false;
-      document.documentElement.appendChild(canvas);
-      const bounds = canvas.getBoundingClientRect();
+      // 光标和固定画布共用视口坐标。挂载前确定尺寸，避免每次开始打字都强制同步布局。
+      const bounds = { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
       const ratio = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
       canvas.width = Math.max(1, Math.round(bounds.width * ratio));
       canvas.height = Math.max(1, Math.round(bounds.height * ratio));
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
+      document.documentElement.appendChild(canvas);
       Object.assign(state, { canvas, context, bounds });
       return true;
     }
@@ -226,13 +226,13 @@
       if (state.disposed || state.mode === "off" || state.media?.matches || document.hidden) return false;
       const now = performance.now();
       if (now - state.lastBurstAt < codexPlusTypingEffectInterval) return false;
+      const available = codexPlusTypingEffectMaxParticles - state.particles.length;
+      if (available <= 0) return false;
       const point = codexPlusTypingEffectCaret(editor);
       if (!point || !createCodexPlusTypingEffectCanvas()) return false;
       state.lastBurstAt = now;
       state.editor = editor;
       const count = state.mode === "fireworks" ? 26 : state.mode === "stars" ? 10 : 16;
-      const available = Math.max(0, codexPlusTypingEffectMaxParticles - state.particles.length);
-      if (!available) return false;
       const hue = now / 9 % 360;
       for (let index = 0; index < Math.min(count, available); index++) {
         const angle = state.mode === "fireworks" ? index / count * Math.PI * 2 : -Math.PI + Math.random() * Math.PI;

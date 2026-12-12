@@ -4396,8 +4396,25 @@
       }
       /*
        * 提示照 Codex 原生（sonner 提示）：右上角、标题栏下面，浮层底色 + 自带 0.5px 描边的浮层阴影，最宽 320px。
-       * 类型用前面的小图标区分（成功绿、警告橙、失败红），不再给整条描彩边。纵向位置由 layoutCodexPlusToasts 写 top。
+       * 用反向纵排让最新提示在上，多行文字和撤销结果变高时自动让位，不在脚本中同步测高。
        */
+      #codex-plus-toast-stack {
+        position: fixed;
+        top: 56px;
+        right: 24px;
+        z-index: 2147483000;
+        display: flex;
+        flex-direction: column-reverse;
+        align-items: flex-end;
+        gap: 8px;
+        width: min(320px, calc(100vw - 48px));
+        pointer-events: none;
+      }
+      #codex-plus-toast-stack:empty { display: none; }
+      #codex-plus-toast-stack > .codex-delete-toast {
+        position: static;
+        max-width: 100%;
+      }
       .codex-delete-toast {
         position: fixed;
         top: 56px;
@@ -4423,7 +4440,6 @@
         overflow-wrap: anywhere;
         box-shadow: var(--shadow-dropdown-overlay, 0 0 0 .5px var(--codex-plus-border), 0 8px 24px rgba(0,0,0,.18));
         pointer-events: none;
-        transition: top .2s ease;
         animation: codex-plus-toast-in .2s ease;
       }
       @keyframes codex-plus-toast-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
@@ -35625,22 +35641,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
    */
   const codexPlusToastLimit = 3;
   const codexPlusToastLifetimeMs = 10000;
-  // 位置照 Codex 原生提示（sonner，codex-sonner-toaster）：右上角，标题栏下面，距顶 56px，条与条之间空 8px。
-  const codexPlusToastTopPx = 56;
-  const codexPlusToastGapPx = 8;
-
-  /**
-   * 按当前 DOM 顺序重排所有提示的纵向位置：最新的在最上面，旧的往下排（和原生一样），按各自实际高度错开。
-   *
-   * 必须在每次「新增」和「移除」之后都调用：位置只在插入那一刻算的话，一旦有
-   * 人被挤掉或超时消失，剩下几条会停在自己的旧层号上，出现空档和重叠。
-   */
-  function layoutCodexPlusToasts() {
-    let top = codexPlusToastTopPx;
-    Array.from(document.querySelectorAll(".codex-delete-toast")).reverse().forEach((node) => {
-      node.style.top = `${top}px`;
-      top += (node.offsetHeight || 40) + codexPlusToastGapPx;
-    });
+  function codexPlusToastStack() {
+    let stack = document.getElementById("codex-plus-toast-stack");
+    if (!stack) {
+      stack = document.createElement("div");
+      stack.id = "codex-plus-toast-stack";
+      stack.setAttribute("data-codex-plus-ext", "builtin-toast-stack");
+      // 热重注入时保留旧版仍可点击的撤销按钮。
+      stack.append(...document.querySelectorAll('body > .codex-delete-toast[data-codex-plus-ext="builtin-toast"]'));
+      document.body.appendChild(stack);
+    }
+    return stack;
   }
 
   /** 提示前面的小图标：成功、警告、失败各一个（Lucide 的 circle-check / triangle-alert / circle-x），info 和不传类型时没有。 */
@@ -35650,10 +35661,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     error: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>',
   };
 
-  /** 移除一条提示并立刻重排剩下的。 */
   function dismissCodexPlusToast(toast) {
+    clearTimeout(toast.codexPlusDismissTimer);
     toast.remove();
-    layoutCodexPlusToasts();
   }
 
   /**
@@ -35670,13 +35680,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const settings = typeof options === "string" ? { undoToken: options } : (options || {});
     const undoToken = settings.undoToken;
     const type = typeof settings.type === "string" ? settings.type : "";
-    const live = document.querySelectorAll(".codex-delete-toast");
-    // 队列满时挤掉最旧的（DOM 顺序即插入顺序）。用 dismiss 而不是裸 remove，
-    // 它会顺带重排剩下几条的位置。
-    if (live.length >= codexPlusToastLimit) {
-      for (let index = 0; index <= live.length - codexPlusToastLimit; index += 1) {
-        dismissCodexPlusToast(live[index]);
-      }
+    const stack = codexPlusToastStack();
+    while (stack.childElementCount >= codexPlusToastLimit) {
+      dismissCodexPlusToast(stack.firstElementChild);
     }
     const toast = document.createElement("div");
     toast.className = "codex-delete-toast";
@@ -35709,7 +35715,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           const refreshed = await refreshRecentConversationsForHost();
           if (!refreshed) window.location.reload();
         }
-        setTimeout(() => dismissCodexPlusToast(toast), 5000);
+        if (toast.isConnected) {
+          clearTimeout(toast.codexPlusDismissTimer);
+          toast.codexPlusDismissTimer = setTimeout(() => dismissCodexPlusToast(toast), 5000);
+        }
       });
       toast.appendChild(undo);
     } else if (settings.actionLabel && typeof settings.onAction === "function") {
@@ -35734,11 +35743,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     close.textContent = "×";
     close.addEventListener("click", () => dismissCodexPlusToast(toast));
     toast.appendChild(close);
-    document.body.appendChild(toast);
-    // append 之后统一重排：此时这条才进入 DOM，索引才是它真实的层号。
-    layoutCodexPlusToasts();
+    stack.appendChild(toast);
     const lifetime = Number.isFinite(settings.durationMs) && settings.durationMs > 0 ? settings.durationMs : codexPlusToastLifetimeMs;
-    setTimeout(() => dismissCodexPlusToast(toast), lifetime);
+    toast.codexPlusDismissTimer = setTimeout(() => dismissCodexPlusToast(toast), lifetime);
     return () => dismissCodexPlusToast(toast);
   }
 

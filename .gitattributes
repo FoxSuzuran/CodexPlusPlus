@@ -26,6 +26,8 @@ site/manager-preview/index.html text eol=lf
 # First-party scripts are embedded with include_str! and inspected by source-contract tests.
 assets/inject/*.js text eol=lf
 assets/inject/**/*.js text eol=lf
+assets/inject/renderer-inject/manifest.json text eol=lf
+assets/extensions/typing-effects/effects.js text eol=lf
 assets/native-browser/*.mjs text eol=lf
 assets/native-browser/*.cjs text eol=lf
 assets/native-browser/fixtures/*.mjs text eol=lf
@@ -55,4 +57,5 @@ patches/rainbow-sidebar-performance.patch text eol=lf whitespace=-blank-at-eol
 patches/daily-token-lazy-panel.patch text eol=lf whitespace=-blank-at-eol
 patches/daily-token-inactive-pages.patch text eol=lf whitespace=-blank-at-eol
 patches/daily-token-parallel-conversations.patch text eol=lf whitespace=-blank-at-eol
+patches/daily-token-sidebar-layout.patch text eol=lf whitespace=-blank-at-eol
 patches/rainbow-sidebar-interaction-motion.patch text eol=lf whitespace=-blank-at-eol

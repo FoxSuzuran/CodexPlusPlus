@@ -285,8 +285,25 @@
       }
       /*
        * 提示照 Codex 原生（sonner 提示）：右上角、标题栏下面，浮层底色 + 自带 0.5px 描边的浮层阴影，最宽 320px。
-       * 类型用前面的小图标区分（成功绿、警告橙、失败红），不再给整条描彩边。纵向位置由 layoutCodexPlusToasts 写 top。
+       * 用反向纵排让最新提示在上，多行文字和撤销结果变高时自动让位，不在脚本中同步测高。
        */
+      #codex-plus-toast-stack {
+        position: fixed;
+        top: 56px;
+        right: 24px;
+        z-index: 2147483000;
+        display: flex;
+        flex-direction: column-reverse;
+        align-items: flex-end;
+        gap: 8px;
+        width: min(320px, calc(100vw - 48px));
+        pointer-events: none;
+      }
+      #codex-plus-toast-stack:empty { display: none; }
+      #codex-plus-toast-stack > .codex-delete-toast {
+        position: static;
+        max-width: 100%;
+      }
       .codex-delete-toast {
         position: fixed;
         top: 56px;
@@ -312,7 +329,6 @@
         overflow-wrap: anywhere;
         box-shadow: var(--shadow-dropdown-overlay, 0 0 0 .5px var(--codex-plus-border), 0 8px 24px rgba(0,0,0,.18));
         pointer-events: none;
-        transition: top .2s ease;
         animation: codex-plus-toast-in .2s ease;
       }
       @keyframes codex-plus-toast-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }

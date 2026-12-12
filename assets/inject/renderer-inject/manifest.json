@@ -18,7 +18,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 4430
+      "lines": 4438
     },
     {
       "name": "11-native-style-cache.js",
@@ -98,7 +98,7 @@
     {
       "name": "45-weixin-connect-page.js",
       "description": "左侧图标栏「微信连接」页：在 Codex 里扫码登录、启停微信连接、改常用设置（经 /weixin-connect 走管理器登记的宿主路由，与管理器微信页共用命令）",
-      "lines": 716
+      "lines": 724
     },
     {
       "name": "46-service-settings.js",
@@ -273,7 +273,7 @@
     {
       "name": "96-composer-helpers.js",
       "description": "提示词增强快捷键（Mod+Shift+E，#3381）与斜杠命令触发 Skills（#3232）",
-      "lines": 231
+      "lines": 338
     },
     {
       "name": "96-dsh-client.js",

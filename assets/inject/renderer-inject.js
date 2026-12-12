@@ -7285,15 +7285,21 @@
         transition: background-color .14s ease, border-color .14s ease, color .14s ease;
       }
       .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill {
+        flex: 0 1 auto;
         width: auto;
         min-width: 0;
         height: 24px;
         padding: 0 9px;
         gap: 4px;
-        font-size: 11.5px;
+        font-family: inherit;
+        font-size: 12px;
         font-weight: 550;
-        line-height: 1;
+        line-height: 16px;
         white-space: nowrap;
+      }
+      .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill > span {
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill svg {
         width: 13px;
@@ -7550,7 +7556,7 @@
     // 引用 prelude 常量会直接 ReferenceError。与 00-prelude.js 里
     // capacityAutoRetryDefaultMaxAttempts / capacityAutoRetryDefaultIntervalSeconds 的一致性
     // 由 capacity-auto-retry.test.ts 的防漂移用例守住。
-    return { sideChatSave: false, pluginMarketplaceUnlock: true, modelWhitelistUnlock: true, sessionDelete: true, sessionDeleteSkipConfirm: false, markdownExport: true, pasteFix: false, promptArgs: true, offlineAutoReview: false, statsigOverrides: false, reportedUsageCompaction: false, threadIdBadge: false, conversationView: false, conversationViewMaxWidth: conversationViewDefaultWidth, threadScrollRestore: true, historyTurnRecovery: false, nativeMenuPlacement: true, nativeFastUnlock: false, petRealMouseLook: false, activityOverlayRight: false, stepwise: false, answerOutline: false, turnRewind: false, capacityAutoRetry: false, capacityAutoRetryMaxAttempts: 15, capacityAutoRetryIntervalSeconds: 0, dreamSkinEnabled: false, dreamSkinPaused: false, dreamSkinThemeConfig: window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {}, dreamSkinImagePath: "" };
+    return { sideChatSave: false, pluginMarketplaceUnlock: true, modelWhitelistUnlock: true, sessionDelete: true, sessionDeleteSkipConfirm: false, markdownExport: true, pasteFix: false, promptArgs: true, slashSkillsBar: true, offlineAutoReview: false, statsigOverrides: false, reportedUsageCompaction: false, threadIdBadge: false, conversationView: false, conversationViewMaxWidth: conversationViewDefaultWidth, threadScrollRestore: true, historyTurnRecovery: false, nativeMenuPlacement: true, nativeFastUnlock: false, petRealMouseLook: false, activityOverlayRight: false, stepwise: false, answerOutline: false, turnRewind: false, capacityAutoRetry: false, capacityAutoRetryMaxAttempts: 15, capacityAutoRetryIntervalSeconds: 0, dreamSkinEnabled: false, dreamSkinPaused: false, dreamSkinThemeConfig: window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {}, dreamSkinImagePath: "" };
   }
 
   const codexPlusBackendSettingMap = {
@@ -7574,6 +7580,7 @@
     turnRewind: "codexAppTurnRewind",
     pasteFix: "codexAppPasteFix",
     promptArgs: "codexAppPromptArgs",
+    slashSkillsBar: "codexAppSlashSkillsBar",
     offlineAutoReview: "codexAppOfflineAutoReview",
     statsigOverrides: "codexAppStatsigOverrides",
     reportedUsageCompaction: "codexAppReportedUsageCompaction",
@@ -7635,6 +7642,7 @@
         sideChatSave: false,
         pasteFix: false,
         promptArgs: false,
+        slashSkillsBar: false,
         offlineAutoReview: false,
         statsigOverrides: false,
         reportedUsageCompaction: false,
@@ -24773,8 +24781,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return `<button type="button" class="codex-plus-toggle" role="switch" aria-label="${escapeHtml(label)}" aria-checked="${String(on)}" data-enabled="${String(on)}" data-pending="${String(Boolean(codexPlusWeixinPageState.busy))}" data-codex-weixin-toggle="${field}" ${off ? "disabled" : ""}><span></span></button>`;
   }
 
+  function codexPlusWeixinFieldDisplay(field, value) {
+    return field === "weixinConnectWorkDir"
+      ? value.replace(/^\\\\\?\\UNC\\(?=[^\\]+\\[^\\]+)/i, "\\\\").replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "")
+      : value;
+  }
+
   function codexPlusWeixinInput(field, value, label, placeholder = "") {
-    return `<input class="codex-plus-provider-input codex-plus-service-input codex-plus-weixin-input" type="text" data-codex-weixin-field="${field}" value="${escapeHtml(value || "")}" placeholder="${escapeHtml(placeholder)}" aria-label="${escapeHtml(label)}" title="${escapeHtml(value || "")}" spellcheck="false" autocomplete="off">`;
+    const display = escapeHtml(codexPlusWeixinFieldDisplay(field, value || ""));
+    return `<input class="codex-plus-provider-input codex-plus-service-input codex-plus-weixin-input" type="text" data-codex-weixin-field="${field}" value="${display}" placeholder="${escapeHtml(placeholder)}" aria-label="${escapeHtml(label)}" title="${display}" spellcheck="false" autocomplete="off">`;
   }
 
   /**
@@ -24881,8 +24896,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       target.blur();
     } else if (typing && event.key === "Escape") {
       // 放弃这次输入：恢复成已保存的值。
-      const saved = codexPlusWeixinPageState.data?.settings?.[target.getAttribute("data-codex-weixin-field")];
-      if (typeof saved === "string") target.value = saved;
+      const field = target.getAttribute("data-codex-weixin-field");
+      const saved = codexPlusWeixinPageState.data?.settings?.[field];
+      if (typeof saved === "string") target.value = codexPlusWeixinFieldDisplay(field, saved);
       target.blur();
     }
   }
@@ -24899,7 +24915,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return;
     }
     const saved = codexPlusWeixinPageState.data?.settings?.[field] ?? "";
-    if (value === saved) return;
+    if (value === saved || value === codexPlusWeixinFieldDisplay(field, saved)) return;
     void codexPlusWeixinSave({ [field]: value });
   }
 
@@ -52993,9 +53009,26 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
    */
   const codexPlusComposerSlashPanelId = "codex-plus-slash-skills-bar";
   let codexPlusQuickSkillsCache = { loadedAt: 0, items: [] };
+  let codexPlusQuickSkillsLoad = null;
   let codexPlusEnhancePending = false;
+  let codexPlusComposerRevision = 0;
+  let codexPlusSlashBarSyncToken = 0;
+  const codexPlusSlashEditorTokens = new WeakMap();
 
   const _composerHelperL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
+
+  function codexPlusSlashSkillsBarEnabled() {
+    if (typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings) {
+      if (codexPlusBackendSettings.enhancementsEnabled === false) return false;
+      if (codexPlusBackendSettings.codexAppSlashSkillsBar === false) return false;
+    }
+    if (typeof codexPlusSettings === "function") {
+      try {
+        if (codexPlusSettings().slashSkillsBar === false) return false;
+      } catch (_) {}
+    }
+    return true;
+  }
 
   function codexPlusFindComposerEditor(target) {
     const el = target && target.nodeType === 1 ? target : target?.parentElement;
@@ -53041,7 +53074,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   async function codexPlusEnhanceCurrentComposerPrompt(editor) {
     if (codexPlusEnhancePending) return;
-    const draft = codexPlusReadComposerText(editor).trim();
+    const original = codexPlusReadComposerText(editor);
+    const draft = original.trim();
     if (!draft) {
       if (typeof showToast === "function") {
         showToast(_composerHelperL("请先在输入框中填写提示词", "Type a prompt first before enhancing"));
@@ -53049,12 +53083,14 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return;
     }
     codexPlusEnhancePending = true;
-    if (typeof showToast === "function") {
-      showToast(_composerHelperL("正在增强提示词…", "Enhancing prompt…"));
-    }
+    const revision = codexPlusComposerRevision;
+    const href = window.location?.href;
+    const dismiss = typeof showToast === "function" && showToast(_composerHelperL("正在增强提示词…", "Enhancing prompt…"));
     try {
       const locale = (typeof codexPlusUiIsEnglish === "function" && codexPlusUiIsEnglish()) ? "en" : "zh";
       const result = await postJson("/prompt/enhance", { prompt: draft, locale });
+      if (!editor.isConnected || href !== window.location?.href || revision !== codexPlusComposerRevision
+          || codexPlusFindComposerEditor(document.activeElement) !== editor || codexPlusReadComposerText(editor) !== original) return;
       if (result?.status !== "ok" || !result?.enhanced) {
         throw new Error(result?.message || _composerHelperL("提示词增强失败", "Failed to enhance prompt"));
       }
@@ -53064,10 +53100,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       }
     } catch (error) {
       if (typeof showToast === "function") {
-        showToast(String(error?.message || error || _composerHelperL("提示词增强失败", "Failed to enhance prompt")), true);
+        showToast(String(error?.message || error || _composerHelperL("提示词增强失败", "Failed to enhance prompt")), { type: "error" });
       }
     } finally {
       codexPlusEnhancePending = false;
+      if (typeof dismiss === "function") dismiss();
     }
   }
 
@@ -53076,17 +53113,33 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (codexPlusQuickSkillsCache.loadedAt && now - codexPlusQuickSkillsCache.loadedAt < 60_000) {
       return codexPlusQuickSkillsCache.items;
     }
-    try {
-      const result = await postJson("/skills/quick-list", {});
-      if (result?.status === "ok" && Array.isArray(result.skills)) {
-        codexPlusQuickSkillsCache = { loadedAt: now, items: result.skills };
-      }
-    } catch (_) {}
-    return codexPlusQuickSkillsCache.items;
+    if (!codexPlusQuickSkillsLoad) {
+      codexPlusQuickSkillsLoad = (async () => {
+        try {
+          const result = await postJson("/skills/quick-list", {});
+          if (result?.status === "ok" && Array.isArray(result.skills)) {
+            codexPlusQuickSkillsCache = { loadedAt: Date.now(), items: result.skills };
+          }
+        } catch (_) {}
+        return codexPlusQuickSkillsCache.items;
+      })().finally(() => { codexPlusQuickSkillsLoad = null; });
+    }
+    return codexPlusQuickSkillsLoad;
   }
 
   function codexPlusHideSlashSkillsBar() {
+    codexPlusSlashBarSyncToken += 1;
     document.getElementById(codexPlusComposerSlashPanelId)?.remove();
+  }
+
+  function codexPlusComposerSessionChanged() {
+    codexPlusComposerRevision += 1;
+    codexPlusHideSlashSkillsBar();
+  }
+
+  function codexPlusActiveSlashEditor() {
+    const editor = codexPlusFindComposerEditor(document.activeElement);
+    return editor?.isConnected && codexPlusSlashEditorTokens.get(editor) === codexPlusSlashBarSyncToken ? editor : null;
   }
 
   function codexPlusSlashQueryBeforeCaret(editor) {
@@ -53113,21 +53166,32 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   async function codexPlusSyncSlashSkillsBar(editor) {
-    if (codexPlusBackendSettings?.enhancementsEnabled === false) {
-      codexPlusHideSlashSkillsBar();
-      return;
-    }
     const found = codexPlusSlashQueryBeforeCaret(editor);
-    if (!found) {
+    if (!found || !codexPlusSlashSkillsBarEnabled()) {
       codexPlusHideSlashSkillsBar();
       return;
     }
+    const token = ++codexPlusSlashBarSyncToken;
+    codexPlusSlashEditorTokens.set(editor, token);
+    const startHref = String(window.location?.href || "");
     const skills = await codexPlusLoadQuickSkills();
-    if (!skills.length) {
+    if (token !== codexPlusSlashBarSyncToken) {
+      return;
+    }
+    if (!codexPlusSlashSkillsBarEnabled() || !editor?.isConnected || String(window.location?.href || "") !== startHref) {
       codexPlusHideSlashSkillsBar();
       return;
     }
-    const q = found.query.toLowerCase();
+    if (codexPlusActiveSlashEditor() !== editor) {
+      codexPlusHideSlashSkillsBar();
+      return;
+    }
+    const latestFound = codexPlusSlashQueryBeforeCaret(editor);
+    if (!latestFound || !skills.length) {
+      codexPlusHideSlashSkillsBar();
+      return;
+    }
+    const q = latestFound.query.toLowerCase();
     const matches = skills
       .filter((s) => !q || String(s.id || "").toLowerCase().includes(q) || String(s.name || "").toLowerCase().includes(q))
       .slice(0, 6);
@@ -53135,6 +53199,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       codexPlusHideSlashSkillsBar();
       return;
     }
+    const rect = editor.getBoundingClientRect?.();
     let bar = document.getElementById(codexPlusComposerSlashPanelId);
     if (!bar) {
       bar = document.createElement("div");
@@ -53156,7 +53221,6 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       ].join(";");
       document.body.appendChild(bar);
     }
-    const rect = editor.getBoundingClientRect?.();
     if (rect && rect.width > 0) {
       bar.style.left = `${Math.max(12, Math.round(rect.left))}px`;
       bar.style.bottom = `${Math.max(12, Math.round(window.innerHeight - rect.top + 8))}px`;
@@ -53175,20 +53239,43 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       btn.style.cssText = "cursor:pointer;border:0;border-radius:6px;padding:3px 8px;background:var(--color-token-list-hover-background,rgba(255,255,255,.08));color:inherit;font:inherit";
       btn.addEventListener("mousedown", (event) => {
         event.preventDefault();
-        codexPlusInsertSkillTrigger(editor, skill.id, found.replaceLen);
+        const active = codexPlusActiveSlashEditor();
+        const current = active && codexPlusSlashQueryBeforeCaret(active);
+        if (!current || token !== codexPlusSlashBarSyncToken || current.query !== latestFound.query) {
+          codexPlusHideSlashSkillsBar();
+          return;
+        }
+        codexPlusInsertSkillTrigger(active, skill.id, current.replaceLen);
       });
       bar.appendChild(btn);
     }
   }
 
+  function codexPlusSubscribeComposerEvent(event, handler) {
+    if (typeof codexPlusExtensionListeners === "undefined" || !codexPlusExtensionListeners) return;
+    let bucket = codexPlusExtensionListeners.get(event);
+    if (!bucket) {
+      bucket = new Set();
+      codexPlusExtensionListeners.set(event, bucket);
+    }
+    bucket.add({ scriptKey: "builtin:composer-helpers", handler });
+  }
+
   function installCodexPlusComposerHelpers() {
-    if (window.__codexPlusComposerHelpersInstalled) return;
-    window.__codexPlusComposerHelpersInstalled = true;
+    window.__codexPlusComposerHelpersCleanup?.();
+    const controller = new AbortController();
+    const capture = { capture: true, signal: controller.signal };
+    window.__codexPlusComposerHelpersCleanup = () => {
+      controller.abort();
+      codexPlusComposerSessionChanged();
+    };
+    window.__codexPlusComposerSessionChanged = codexPlusComposerSessionChanged;
     // 在 window 捕获阶段拦截 Mod+Shift+E，避免 Codex 在 document 捕获阶段截走按键。
     window.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") {
+      if (event.isComposing) return;
+      if (event.key === "Escape" || (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey)) {
         codexPlusHideSlashSkillsBar();
-        return;
+        if (event.key === "Escape") return;
       }
       const mod = (typeof codexPlusIsMacPlatform !== "undefined" && codexPlusIsMacPlatform)
         ? (event.metaKey && !event.ctrlKey)
@@ -53200,22 +53287,58 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         event.stopPropagation();
         void codexPlusEnhanceCurrentComposerPrompt(editor);
       }
-    }, true);
+    }, capture);
     document.addEventListener("input", (event) => {
       const editor = codexPlusFindComposerEditor(event.target);
-      if (!editor) {
+      if (!editor || event.isComposing) {
         codexPlusHideSlashSkillsBar();
         return;
       }
       void codexPlusSyncSlashSkillsBar(editor);
-    }, true);
+    }, capture);
+    document.addEventListener("focusin", () => {
+      if (!codexPlusActiveSlashEditor()) codexPlusHideSlashSkillsBar();
+    }, capture);
     document.addEventListener("focusout", () => {
+      const token = codexPlusSlashBarSyncToken;
       window.setTimeout(() => {
-        if (!codexPlusFindComposerEditor(document.activeElement)) {
-          codexPlusHideSlashSkillsBar();
-        }
+        if (controller.signal.aborted || token !== codexPlusSlashBarSyncToken) return;
+        const editor = codexPlusActiveSlashEditor();
+        if (!editor || !codexPlusSlashQueryBeforeCaret(editor)) codexPlusHideSlashSkillsBar();
       }, 150);
-    }, true);
+    }, capture);
+    window.addEventListener("pointerdown", (event) => {
+      const bar = document.getElementById(codexPlusComposerSlashPanelId);
+      const editor = codexPlusActiveSlashEditor();
+      if (!bar && !editor) return;
+      const target = event.target;
+      const inBar = !!(bar && target && bar.contains?.(target));
+      const inEditor = !!(editor && target && editor.contains?.(target));
+      if (!inBar && !inEditor) {
+        codexPlusHideSlashSkillsBar();
+      }
+    }, capture);
+    window.addEventListener("popstate", codexPlusComposerSessionChanged, capture);
+    window.addEventListener("hashchange", codexPlusComposerSessionChanged, capture);
+    if (window.history && !window.__codexPlusComposerHistoryPatched) {
+      window.__codexPlusComposerHistoryPatched = true;
+      for (const method of ["pushState", "replaceState"]) {
+        const original = window.history[method];
+        if (typeof original !== "function") continue;
+        window.history[method] = function (...args) {
+          const href = window.location?.href;
+          const result = original.apply(this, args);
+          if (href !== window.location?.href) window.__codexPlusComposerSessionChanged?.();
+          return result;
+        };
+      }
+    }
+    codexPlusSubscribeComposerEvent("sessionContext/changed", codexPlusComposerSessionChanged);
+    const syncSettings = () => {
+      if (!codexPlusSlashSkillsBarEnabled()) codexPlusHideSlashSkillsBar();
+    };
+    codexPlusSubscribeComposerEvent("settings/changed", syncSettings);
+    codexPlusSubscribeComposerEvent("settings/loaded", syncSettings);
   }
   installCodexPlusComposerHelpers();
   /**

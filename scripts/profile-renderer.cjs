@@ -81,7 +81,10 @@ async function main() {
       performance.mark(p.marks[0]);
       function observe(type,receive,extra={}) {
         if(!PerformanceObserver.supportedEntryTypes.includes(type))return;
-        const o=new PerformanceObserver(list=>list.getEntries().forEach(receive));
+        // 首个回调可能包含采样前已开始的长帧，尤其是恢复后台窗口时。
+        const o=new PerformanceObserver(list=>list.getEntries().forEach(e=>{
+          if(e.startTime>=p.started)receive(e);
+        }));
         o.observe({type,...extra});observers.push(o);
       }
       observe("longtask",e=>{if(p.tasks.length<1000)p.tasks.push({at:e.startTime,ms:e.duration})});

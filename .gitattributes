@@ -61,4 +61,6 @@ patches/daily-token-parallel-conversations.patch text eol=lf whitespace=-blank-a
 patches/daily-token-usage-1.4.19-local.patch text eol=lf whitespace=-blank-at-eol
 patches/daily-token-sidebar-layout.patch text eol=lf whitespace=-blank-at-eol
 patches/daily-token-host-statistics.patch text eol=lf whitespace=-blank-at-eol
+patches/tokenlens-1.0.5-usage-metrics.patch text eol=lf whitespace=-blank-at-eol
+patches/tokenlens-lazy-details.patch text eol=lf whitespace=-blank-at-eol
 patches/rainbow-sidebar-interaction-motion.patch text eol=lf whitespace=-blank-at-eol

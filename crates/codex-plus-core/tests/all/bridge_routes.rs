@@ -1725,6 +1725,48 @@ async fn request_log_recent_route_returns_latest_finished_entries() {
     assert_eq!(result["entries"][0]["relayName"], "ChatGPT Pro");
 }
 
+#[tokio::test]
+async fn statusline_timing_payload_is_scoped_and_bounded_for_parallel_threads() {
+    let _state = crate::common::global_state_lock();
+    let _log = codex_plus_core::request_log::request_log_test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("request-log.jsonl");
+    let mut lines = String::new();
+    for n in 0..120 {
+        let row = json!({
+            "id": format!("r-{n}"), "threadId": format!("thread-{}", n % 5),
+            "timestampMs": n + 5000, "startedAtMs": n, "durationMs": 5000, "firstTokenMs": 200,
+            "method": "POST", "path": "/v1/responses", "statusCode": 200, "success": true,
+            "stream": true, "model": "test", "upstreamModel": "test", "relayId": "r",
+            "relayName": "fixture", "wireApi": "responses", "attempts": 1, "autoRetries": 0,
+            "usage": {"inputTokens": 100, "outputTokens": n + 10},
+        });
+        lines.push_str(&format!("{row}\n"));
+    }
+    std::fs::write(&path, lines).unwrap();
+    codex_plus_core::request_log::set_request_log_path_for_tests(Some(path));
+    let ctx = test_context();
+    let full = handle_bridge_request(ctx.clone(), "/request-log/recent", json!({"limit":100})).await;
+    let scoped = handle_bridge_request(ctx, "/request-log/recent",
+        json!({"limit":100, "timingThreadId":"thread-2"})).await;
+    codex_plus_core::request_log::set_request_log_path_for_tests(None);
+    let expected = full["entries"].as_array().unwrap().iter()
+        .filter(|r| r["threadId"] == "thread-2").collect::<Vec<_>>();
+    let actual = scoped["entries"].as_array().unwrap();
+    assert_eq!(actual.len(), 20);
+    assert_eq!(actual.len(), expected.len());
+    for (row, reference) in actual.iter().zip(expected) {
+        for key in ["threadId", "timestampMs", "startedAtMs", "durationMs", "firstTokenMs", "success",
+            "stream", "attempts", "state", "model", "upstreamModel"] {
+            assert_eq!(row[key], reference[key], "{key}");
+        }
+        assert_eq!(row["usage"]["outputTokens"], reference["usage"]["outputTokens"]);
+    }
+    let bytes = |value: &Value| serde_json::to_vec(value).unwrap().len();
+    eprintln!("statusline bytes: full={} scoped={}", bytes(&full), bytes(&scoped));
+    assert!(bytes(&scoped) * 5 < bytes(&full));
+}
+
 #[test]
 fn user_script_manager_tolerates_bad_config_fields_and_updates_atomically() {
     let temp = tempfile::tempdir().unwrap();

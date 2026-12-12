@@ -1,0 +1,472 @@
+--- a/market-tokenlens-for-codex.js
++++ b/market-tokenlens-for-codex.js
+@@ -27,6 +27,7 @@
+       .catch(() => {});
+   };
+   // 内置栏要继续活着：宿主的开关回调就是打给它的 sync 全局。
++  window.__codexPlusThroughputStatusLineRuntime?.dispose?.();
+   let codexPlusHostUsageSync = globalThis.__CODEX_PLUS_USAGE_STATUSLINE_SYNC__;
+   const codexPlusUsageStatusLineSync = () => {
+     codexPlusHostUsageSync?.();
+@@ -39,14 +40,13 @@
+     globalThis.__CODEX_PLUS_USAGE_STATUSLINE_SYNC__ = codexPlusUsageStatusLineSync;
+   };
+   codexPlusInstallUsageStatusLineSync();
+-  window.__codexPlusThroughputStatusLineRuntime?.dispose?.();
+   // 和内置栏使用同一份会话快照；旧宿主保留本地尾部读取。
+   let codexPlusUsageExtensionContext = null;
+ 
+   const codexPlusUsageStatusLineId = "codex-plus-throughput-statusline";
+   const codexPlusUsagePopoverId = "codex-plus-throughput-popover";
+   const codexPlusUsageStyleId = "codex-plus-throughput-statusline-style";
+-  const codexPlusUsageVersion = 44;
++  const codexPlusUsageVersion = 45;
+   const codexPlusUsageThemeKey = "tokenlens-theme";
+   const codexPlusUsageGlobalApiKey = "__codexDailyTokenUsage";
+   const codexPlusUsageDailyLedgerKey = "tokenlens-daily-usage";
+@@ -84,8 +84,13 @@
+   const codexPlusUsageState = {
+     disposed: false,
+     timer: 0,
++    renderFrame: 0,
++    positionFrame: 0,
++    pointerFrame: 0,
++    pointerX: 0,
++    pointerY: 0,
++    historyGeneration: 0,
+     node: null,
+-    card: null,
+     parts: null,
+     popover: null,
+     popoverParts: null,
+@@ -139,9 +144,16 @@
+   const codexPlusUsageMeterGaugePath = "M992.633263 971.829895a40.421053 40.421053 0 1 1-56.589474-57.344 477.776842 477.776842 0 0 0 141.850948-339.536842 485.052632 485.052632 0 0 0-970.105263 0 477.776842 477.776842 0 0 0 141.904842 339.536842 40.421053 40.421053 0 1 1-57.45179 56.966737A560.613053 560.613053 0 0 1 592.842105 13.473684c310.810947 0 563.469474 250.610526 565.894737 561.475369a557.810526 557.810526 0 0 1-166.103579 396.880842zM67.368421 660.210526a40.421053 40.421053 0 1 1 0-80.842105h80.842105a40.421053 40.421053 0 1 1 0 80.842105h-80.842105z m970.105263 0a40.421053 40.421053 0 1 1 0-80.842105h80.842105a40.421053 40.421053 0 1 1 0 80.842105h-80.842105zM200.380632 244.250947a40.582737 40.582737 0 1 1 57.344-57.344l40.421052 40.421053a40.582737 40.582737 0 1 1-57.344 57.344l-40.421052-40.421053z m687.157894 687.157895a40.582737 40.582737 0 0 1 57.344-57.344l40.421053 40.421053a40.582737 40.582737 0 0 1-57.344 57.344l-40.421053-40.421053z m40.421053-744.501895a40.582737 40.582737 0 1 1 57.344 57.344l-40.421053 40.421053a40.582737 40.582737 0 1 1-57.344-57.344l40.421053-40.421053z m-687.157895 687.157895a40.582737 40.582737 0 0 1 57.344 57.344l-40.421052 40.421053a40.582737 40.582737 0 0 1-57.344-57.344l40.421052-40.421053zM552.421053 94.315789a40.421053 40.421053 0 1 1 80.842105 0v80.842106a40.421053 40.421053 0 1 1-80.842105 0v-80.842106z";
+   const codexPlusUsageMeterNeedlePath = "m148.749473 436.924632l-40.421052 10.940632c-29.642105 7.006316-58.745263 16.330105-86.878316 27.917473a52.978526 52.978526 0 0 0-15.36 67.476211 35.947789 35.947789 0 0 0 52.11621 16.976842 837.093053 837.093053 0 0 0 88.549053-94.962526l9.701053-10.940632 20.156631-24.252632-27.863579 6.844632z m-61.44-67.47621l40.421053-10.940632c31.959579-8.084211 65.913263-16.168421 99.866947-23.821474l32.714106-7.653052 12.934736-2.856421a40.421053 40.421053 0 0 1 40.421053 64.673684c0 1.994105-4.042105 5.658947-8.08421 10.13221l-21.396211 26.677895c-22.635789 27.486316-45.271579 54.972632-67.098947 80.842105l-9.701053 11.317895a684.732632 684.732632 0 0 1-106.711579 110.69979 116.789895 116.789895 0 0 1-166.965895-47.696843 133.820632 133.820632 0 0 1 43.654737-173.379368 489.903158 489.903158 0 0 1 109.945263-37.995789z";
+ 
++  const usageTextByLocale = new Map();
+   function codexPlusUsageText() {
+     const language = (document.documentElement?.lang || navigator.language || "").toLowerCase();
+-    if (language.startsWith("zh")) {
++    const chinese = language.startsWith("zh");
++    if (!usageTextByLocale.has(chinese)) usageTextByLocale.set(chinese, buildUsageText(chinese));
++    return usageTextByLocale.get(chinese);
++  }
++
++  function buildUsageText(chinese) {
++    if (chinese) {
+       return {
+         speed: (value) => `${value} tok/s`,
+         approximateSpeed: (value) => `约 ${value}`,
+@@ -643,10 +655,11 @@
+   }
+ 
+   function codexPlusUsageFirstString(source, keys) {
+-    const value = keys
+-      .map((key) => source?.[key])
+-      .find((candidate) => typeof candidate === "string" && candidate.trim());
+-    return String(value || "").trim();
++    for (const key of keys) {
++      const value = source?.[key];
++      if (typeof value === "string" && value.trim()) return value.trim();
++    }
++    return "";
+   }
+ 
+   function codexPlusUsageBaseName(value) {
+@@ -668,15 +681,12 @@
+       ? item.commandActions
+       : Array.isArray(item?.command_actions) ? item.command_actions : [];
+     const parsed = Array.isArray(item?.parsed_cmd) ? item.parsed_cmd : [];
++    if (!actions.length && !parsed.length && !item?.command) return "";
+     return [
+       Array.isArray(item?.command) ? item.command.join(" ") : item?.command,
+       ...actions.map((entry) => codexPlusUsageFirstString(entry, ["command", "cmd"])),
+       ...parsed.map((entry) => codexPlusUsageFirstString(entry, ["path", "cmd", "name"])),
+     ].filter((value) => typeof value === "string" && value.trim()).join("\n");
+-  }
+-
+-  function codexPlusUsageSkillNamesFromCommand(item) {
+-    return codexPlusUsageSkillNamesFromText(codexPlusUsageCommandText(item));
+   }
+ 
+   function codexPlusUsageSkillNames(item) {
+@@ -700,7 +710,7 @@
+     };
+   }
+ 
+-  function codexPlusUsageToolKind(item) {
++  function codexPlusUsageToolKind(item, command) {
+     const typeRaw = String(item?.type || "").trim();
+     const type = codexPlusUsageItemType(typeRaw);
+     const server = codexPlusUsageFirstString(item, ["server", "serverName", "server_name", "mcpServer", "mcp_server"]);
+@@ -709,7 +719,6 @@
+     const plugin = codexPlusUsageFirstString(item, ["pluginId", "plugin_id"]);
+     const script = codexPlusUsageFirstString(item, ["scriptPath", "script_path"]);
+     const label = codexPlusUsageFirstString(item, ["label", "title"]);
+-    const command = codexPlusUsageCommandText(item);
+     const identity = [typeRaw, server, tool, namespace, plugin, script, label].join(" ").toLowerCase();
+     const fallback = (tool || label || namespace || server || typeRaw || "tool").slice(0, 80);
+     const result = (key, name = "") => {
+@@ -749,9 +758,10 @@
+   }
+ 
+   function codexPlusUsageAttributedToolKind(turn, item) {
+-    const hintedSkills = codexPlusUsageSkillNamesFromCommand(item);
++    const command = codexPlusUsageCommandText(item);
++    const hintedSkills = command ? codexPlusUsageSkillNamesFromText(command) : [];
+     if (hintedSkills.length) turn.activeSkills = hintedSkills;
+-    const base = codexPlusUsageToolKind(item);
++    const base = codexPlusUsageToolKind(item, command);
+     if (["hook", "mcp", "memory"].includes(base.key)) return base;
+     const skill = String(turn?.activeSkills?.at(-1) || "").trim();
+     return skill ? codexPlusUsageSkillKind(skill) : base;
+@@ -1968,7 +1978,7 @@
+       codexPlusUsageState.globalUsageLoading = false;
+       codexPlusUsageState.globalUsagePromise = null;
+       if (!codexPlusUsageState.disposed) {
+-        codexPlusUsageRender(codexPlusUsageTurnSnapshot(codexPlusUsageState.turns.get(codexPlusUsageState.threadId), Date.now()));
++        codexPlusUsageQueueRender();
+       }
+     });
+     return codexPlusUsageState.globalUsagePromise;
+@@ -2079,13 +2089,16 @@
+       && Date.now() - codexPlusUsageState.historyFetchedAt < 15_000;
+     if (!force && fresh) return;
+     if (codexPlusUsageState.historyPromise) return codexPlusUsageState.historyPromise;
++    const generation = ++codexPlusUsageState.historyGeneration;
++    const current = () => !codexPlusUsageState.disposed && codexPlusUsageState.threadId === threadId
++      && codexPlusUsageState.historyGeneration === generation;
+     codexPlusUsageState.historyLoading = true;
+     codexPlusUsageState.historyError = "";
+-    codexPlusUsageRender(codexPlusUsageTurnSnapshot(codexPlusUsageState.turns.get(threadId), Date.now()));
++    codexPlusUsageQueueRender();
+     codexPlusUsageState.historyPromise = (async () => {
+       try {
+-        const result = await window.codexPlus.call("/thread-usage-history", { session_id: threadId });
+-        if (codexPlusUsageState.disposed || codexPlusUsageState.threadId !== threadId) return;
++        const result = await Promise.resolve().then(() => window.codexPlus.call("/thread-usage-history", { session_id: threadId }));
++        if (!current()) return;
+         const latestSamples = codexPlusUsageHistorySamples(result);
+         codexPlusUsageState.historyThreadId = threadId;
+         // shortcut: /thread-usage-history 只返回最新 rollout 分段，完整分段历史需宿主提供接口。
+@@ -2093,14 +2106,14 @@
+         codexPlusUsageState.historyFetchedAt = Date.now();
+         codexPlusUsageSeedHistoryTurn(threadId);
+       } catch (error) {
+-        if (codexPlusUsageState.threadId === threadId) {
++        if (current()) {
+           codexPlusUsageState.historyError = String(error?.message || error);
+         }
+       } finally {
+-        if (!codexPlusUsageState.disposed) {
++        if (current()) {
+           codexPlusUsageState.historyLoading = false;
+           codexPlusUsageState.historyPromise = null;
+-          codexPlusUsageRender(codexPlusUsageTurnSnapshot(codexPlusUsageState.turns.get(codexPlusUsageState.threadId), Date.now()));
++          codexPlusUsageQueueRender();
+         }
+       }
+     })();
+@@ -2113,7 +2126,7 @@
+     }
+     codexPlusUsageState.historyRetryTimer = window.setTimeout(() => {
+       codexPlusUsageState.historyRetryTimer = 0;
+-      if (codexPlusUsageState.disposed || codexPlusUsageState.threadId !== threadId) return;
++      if (codexPlusUsageState.disposed || document.hidden || codexPlusUsageState.threadId !== threadId) return;
+       if (!codexPlusUsageNeedsHistoryRefresh(codexPlusUsageState.turns.get(threadId))) return;
+       void codexPlusUsageLoadHistory(true);
+     }, 1200);
+@@ -2123,7 +2136,7 @@
+     const cards = [...document.querySelectorAll("[data-composer-surface-variant]")];
+     let fallback = null;
+     for (const card of cards) {
+-      if (!visibleElement(card) || card.closest("[data-codex-plus-ext]")) continue;
++      if (card.closest('[data-codex-plus-ext], [data-app-shell-active-page="false"]') || !visibleElement(card)) continue;
+       fallback = card;
+       if (card.querySelector('.ProseMirror[contenteditable="true"], textarea:not(:disabled):not([readonly]), [role="textbox"][contenteditable="true"]')) {
+         return card;
+@@ -2138,7 +2151,7 @@
+       ?.querySelector("[data-above-composer-conversation-id]")
+       ?.getAttribute("data-above-composer-conversation-id");
+     const inThread = composerRoot?.getAttribute("data-composer-placement") === "thread";
+-    const fromSidebar = inThread
++    const fromSidebar = inThread && !fromComposer
+       ? document
+         .querySelector('[data-app-action-sidebar-thread-selected="true"][data-app-action-sidebar-thread-id]')
+         ?.getAttribute("data-app-action-sidebar-thread-id")
+@@ -2188,13 +2201,20 @@
+     if (method === "turn/started") turn.observedFromStart = true;
+     turn = codexPlusUsageApplyEvent(turn, method, data, Date.now());
+     codexPlusUsageRememberTurn(turn);
++    if (codexPlusUsageState.threadId !== threadId) return;
+     if (method === "turn/completed" && codexPlusUsageNeedsHistoryRefresh(turn)) {
++      if (document.hidden) {
++        codexPlusUsageState.historyThreadId = "";
++        return;
++      }
+       void codexPlusUsageLoadHistory(true);
+       codexPlusUsageScheduleHistoryRetry(threadId);
+     }
+-    if (codexPlusUsageState.threadId === threadId) {
+-      codexPlusUsageRender(codexPlusUsageTurnSnapshot(turn, Date.now()));
+-      codexPlusUsageSchedule(codexPlusUsageActiveTickMs);
++    // 工具开始与结束仍逐笔记账，收起的药丸只显示速度、命中率与完成状态。
++    if (method === "turn/started" || method === "turn/completed" || method === "thread/tokenUsage/updated"
++        || codexPlusUsageState.popover?.hidden === false) {
++      codexPlusUsageQueueRender();
++      if (method === "turn/started") codexPlusUsageSchedule(codexPlusUsageActiveTickMs);
+     }
+   }
+ 
+@@ -2258,7 +2278,6 @@
+   function codexPlusUsageEnsureNode(card, footerHost = codexPlusUsageComposerFooterHost(card)) {
+     const fallbackHost = card?.parentElement;
+     if (!fallbackHost) return null;
+-    codexPlusUsageState.card = card;
+     let node = codexPlusUsageState.node;
+     if (node && codexPlusUsageNodePlaced(node, card, footerHost)) return node;
+     if (!node) {
+@@ -2826,7 +2845,8 @@
+     const anchor = codexPlusUsageState.parts?.speed?.item;
+     if (!popover || popover.hidden || !anchor) return;
+     const anchorRect = anchor.getBoundingClientRect();
+-    const cardRect = codexPlusUsageState.card?.getBoundingClientRect();
++    const card = anchor.closest("[data-composer-surface-variant]") || codexPlusUsageState.node?.previousElementSibling;
++    const cardRect = card?.getBoundingClientRect();
+     const popoverRect = popover.getBoundingClientRect();
+     const margin = 8;
+     const left = codexPlusUsageClamp(
+@@ -2858,7 +2878,7 @@
+   }
+ 
+   function codexPlusUsageShowPopover() {
+-    if (!codexPlusUsageEnabled()) return;
++    if (document.hidden || !codexPlusUsageEnabled()) return;
+     clearTimeout(codexPlusUsageState.hideTimer);
+     codexPlusUsageState.hideTimer = 0;
+     if (codexPlusUsageState.historyThreadId !== codexPlusUsageState.threadId) {
+@@ -2906,24 +2926,29 @@
+ 
+   // 药丸与面板之间的空隙也算悬停区，慢速上移不会被提前隐藏。
+   function codexPlusUsagePopoverPointerMove(event) {
+-    const popover = codexPlusUsageState.popover;
+-    if (!popover || popover.hidden || !event) return;
+-    if (codexPlusUsagePointInRect(event.clientX, event.clientY, codexPlusUsagePopoverHoverZone())) {
+-      clearTimeout(codexPlusUsageState.hideTimer);
+-      codexPlusUsageState.hideTimer = 0;
+-      return;
+-    }
+-    if (!codexPlusUsageState.hideTimer) codexPlusUsageHidePopoverSoon();
++    const state = codexPlusUsageState;
++    if (state.popover?.hidden !== false || !event || document.hidden) return;
++    state.pointerX = event.clientX;
++    state.pointerY = event.clientY;
++    if (state.pointerFrame) return;
++    state.pointerFrame = requestAnimationFrame(() => {
++      state.pointerFrame = 0;
++      if (state.disposed || state.popover?.hidden !== false || document.hidden) return;
++      if (codexPlusUsagePointInRect(state.pointerX, state.pointerY, codexPlusUsagePopoverHoverZone())) {
++        clearTimeout(state.hideTimer);
++        state.hideTimer = 0;
++      } else if (!state.hideTimer) codexPlusUsageHidePopoverSoon();
++    });
+   }
+ 
+   function codexPlusUsageHidePopover() {
+     clearTimeout(codexPlusUsageState.hideTimer);
+     codexPlusUsageState.hideTimer = 0;
+-    if (codexPlusUsageState.popover) codexPlusUsageState.popover.hidden = true;
++    if (codexPlusUsageState.popover?.hidden === false) codexPlusUsageState.popover.hidden = true;
+   }
+ 
+   function codexPlusUsageHide() {
+-    if (codexPlusUsageState.node) codexPlusUsageState.node.dataset.hidden = "true";
++    if (codexPlusUsageState.node && codexPlusUsageState.node.dataset.hidden !== "true") codexPlusUsageState.node.dataset.hidden = "true";
+     codexPlusUsageHidePopover();
+     codexPlusUsageState.lastFingerprint = "";
+   }
+@@ -2934,7 +2959,17 @@
+     codexPlusUsageState.lastFingerprint = "";
+   }
+ 
+-  function codexPlusUsageRender(snapshot) {
++  function codexPlusUsageQueueRender() {
++    const state = codexPlusUsageState;
++    if (document.hidden || !codexPlusUsageEnabled() || state.renderFrame) return;
++    state.renderFrame = requestAnimationFrame(() => {
++      state.renderFrame = 0;
++      codexPlusUsageRender();
++    });
++  }
++
++  function codexPlusUsageRender() {
++    if (document.hidden || !codexPlusUsageEnabled() || !codexPlusUsageState.threadId) return;
+     const node = codexPlusUsageState.node;
+     if (!node?.isConnected) return;
+     const parts = codexPlusUsageState.parts || codexPlusUsageBuild(node);
+@@ -2943,10 +2978,13 @@
+     const speed = codexPlusUsageFormatSpeed(metrics, text);
+     const hitRate = codexPlusUsageFormatPercent(metrics.cache);
+     const showDetails = codexPlusUsageState.popover?.hidden === false;
++    const turn = codexPlusUsageState.turns.get(codexPlusUsageState.threadId);
++    const snapshot = showDetails ? codexPlusUsageTurnSnapshot(turn, Date.now())
++      : turn ? { completed: turn.completedAt != null } : null;
+     const consumption = showDetails ? codexPlusUsageSelectedConsumption(snapshot) : null;
+     const usage = consumption?.usage;
+     const fingerprint = [
+-      codexPlusUsageState.threadId, speed, metrics.speedSource, hitRate, metrics.cacheCounts?.cached, metrics.cacheCounts?.input,
++      codexPlusUsageState.threadId, text.aria, speed, metrics.speedSource, hitRate, metrics.cacheCounts?.cached, metrics.cacheCounts?.input,
+       metrics.context.tokens, metrics.context.window, snapshot?.completed, showDetails,
+       showDetails && snapshot?.toolMs,
+       showDetails && snapshot?.toolDetails?.map((detail) => `${detail.label}:${detail.count}:${detail.durationMs}`).join(","),
+@@ -2985,6 +3023,7 @@
+   }
+ 
+   function codexPlusUsageSyncPlacement() {
++    if (document.hidden) return null;
+     // 宿主重注入会覆盖 sync 全局，这里补挂一次，保证开关仍然能通知到本脚本。
+     codexPlusInstallUsageStatusLineSync();
+     const card = codexPlusUsageEnabled() ? codexPlusUsageComposerCard() : null;
+@@ -3005,6 +3044,7 @@
+       codexPlusUsageState.threadId = threadId;
+       codexPlusUsageState.lastFingerprint = "";
+       if (threadChanged) {
++        codexPlusUsageState.historyGeneration++;
+         codexPlusUsageState.toolExpanded = false;
+         codexPlusUsageState.tokenExpanded = false;
+         codexPlusUsageState.range = "task";
+@@ -3021,7 +3061,7 @@
+       }
+     }
+     codexPlusUsageShow(node);
+-    codexPlusUsageRender(codexPlusUsageTurnSnapshot(codexPlusUsageState.turns.get(threadId), Date.now()));
++    codexPlusUsageRender();
+     return { card, threadId, changed, threadChanged };
+   }
+ 
+@@ -3029,6 +3069,7 @@
+     if (!document.body || typeof MutationObserver !== "function") return;
+     const selector = "[data-codex-composer-root], [data-composer-surface-variant], [data-above-composer-conversation-id]";
+     codexPlusUsageState.observer = new MutationObserver((records) => {
++      if (document.hidden) return;
+       const relevant = records.some((record) => {
+         if (record.target?.closest?.("[data-codex-plus-ext]")) return false;
+         if (record.type === "attributes") return true;
+@@ -3043,20 +3084,20 @@
+       childList: true,
+       attributes: true,
+       attributeFilter: [
+-        "data-above-composer-conversation-id", "data-composer-placement",
++        "data-above-composer-conversation-id", "data-composer-placement", "data-app-shell-active-page",
+         "data-app-action-sidebar-thread-selected", "data-app-action-sidebar-thread-id",
+       ],
+     });
+   }
+ 
+   function codexPlusUsageSchedule(delay) {
+-    if (codexPlusUsageState.disposed) return;
++    if (codexPlusUsageState.disposed || document.hidden) return;
+     clearTimeout(codexPlusUsageState.timer);
+     codexPlusUsageState.timer = window.setTimeout(codexPlusUsageTick, delay);
+   }
+ 
+   function codexPlusUsageTick() {
+-    if (codexPlusUsageState.disposed) return;
++    if (codexPlusUsageState.disposed || document.hidden) return;
+     if (!codexPlusUsageEnabled()) {
+       codexPlusUsageHide();
+       codexPlusUsageSchedule(codexPlusUsageIdleTickMs);
+@@ -3065,23 +3106,38 @@
+     codexPlusUsageEnsureSubscriptions();
+     const placement = codexPlusUsageSyncPlacement();
+     const turn = placement ? codexPlusUsageState.turns.get(placement.threadId) : null;
+-    codexPlusUsageRender(codexPlusUsageTurnSnapshot(turn, Date.now()));
+     if (placement) {
+       void codexPlusUsageRefreshLiveContext(placement.threadId, placement.threadChanged).then((updated) => {
+         if (!updated || codexPlusUsageState.disposed || codexPlusUsageState.threadId !== placement.threadId) return;
+-        codexPlusUsageRender(codexPlusUsageTurnSnapshot(
+-          codexPlusUsageState.turns.get(placement.threadId),
+-          Date.now(),
+-        ));
++        codexPlusUsageQueueRender();
+       });
+     }
+-    const liveUsageRange = !codexPlusUsageState.popover?.hidden;
++    const liveUsageRange = codexPlusUsageState.popover?.hidden === false;
+     if (placement && liveUsageRange) void codexPlusUsageRefreshGlobalUsage();
+     codexPlusUsageSchedule(liveUsageRange
+       ? codexPlusUsageMagpieRefreshMs
+       : turn && turn.completedAt == null && !document.hidden
+         ? codexPlusUsageActiveTickMs
+         : codexPlusUsageIdleTickMs);
++  }
++
++  function codexPlusUsageCancelFrames() {
++    const state = codexPlusUsageState;
++    if (state.renderFrame) cancelAnimationFrame(state.renderFrame);
++    if (state.positionFrame) cancelAnimationFrame(state.positionFrame);
++    if (state.pointerFrame) cancelAnimationFrame(state.pointerFrame);
++    state.renderFrame = state.positionFrame = state.pointerFrame = 0;
++  }
++
++  function codexPlusUsageVisibilityChanged() {
++    if (document.hidden) {
++      clearTimeout(codexPlusUsageState.timer);
++      clearTimeout(codexPlusUsageState.historyRetryTimer);
++      codexPlusUsageCancelFrames();
++      codexPlusUsageHidePopover();
++    } else {
++      codexPlusUsageSchedule(0);
++    }
+   }
+ 
+   codexPlusUsageInstallStyle();
+@@ -3103,7 +3159,12 @@
+   window.addEventListener("message", codexPlusUsageState.nativeMessageHandler, true);
+   window.addEventListener("codex-message-from-view", codexPlusUsageState.nativeViewHandler, true);
+   codexPlusUsageState.resizeHandler = () => {
+-    if (!codexPlusUsageState.popover?.hidden) codexPlusUsagePositionPopover();
++    const state = codexPlusUsageState;
++    if (document.hidden || state.popover?.hidden !== false || state.positionFrame) return;
++    state.positionFrame = requestAnimationFrame(() => {
++      state.positionFrame = 0;
++      if (!document.hidden && !state.disposed) codexPlusUsagePositionPopover();
++    });
+   };
+   codexPlusUsageState.scrollHandler = codexPlusUsageState.resizeHandler;
+   window.addEventListener("resize", codexPlusUsageState.resizeHandler);
+@@ -3117,13 +3178,18 @@
+   };
+   document.addEventListener("pointermove", codexPlusUsageState.pointerMoveHandler, true);
+   document.addEventListener("pointerdown", codexPlusUsageState.pointerDownHandler, true);
++  document.addEventListener("visibilitychange", codexPlusUsageVisibilityChanged);
++  codexPlusUsageEnsureSubscriptions();
+   codexPlusUsageSyncPlacement();
+   codexPlusUsageSchedule(300);
+-  window.__codexPlusThroughputStatusLineRuntime = {
++  const runtime = window.__codexPlusThroughputStatusLineRuntime = {
+     version: codexPlusUsageVersion,
+     sync: () => codexPlusUsageSchedule(0),
+     dispose() {
++      if (codexPlusUsageState.disposed) return;
+       codexPlusUsageState.disposed = true;
++      codexPlusUsageCancelFrames();
++      document.removeEventListener("visibilitychange", codexPlusUsageVisibilityChanged);
+       clearTimeout(codexPlusUsageState.timer);
+       clearTimeout(codexPlusUsageState.hideTimer);
+       clearTimeout(codexPlusUsageState.historyRetryTimer);
+@@ -3145,7 +3211,6 @@
+       codexPlusUsageState.liveContextFetchedAt.clear();
+       codexPlusUsageState.liveContextPromises.clear();
+       codexPlusUsageState.node = null;
+-      codexPlusUsageState.card = null;
+       codexPlusUsageState.parts = null;
+       codexPlusUsageState.popover = null;
+       codexPlusUsageState.popoverParts = null;
+@@ -3171,5 +3236,5 @@
+   globalThis.__CODEX_PLUS_THROUGHPUT_STATUSLINE_SYNC__ = () => codexPlusUsageSchedule(0);
+   codexPlusRefreshUsageStatusLineSetting();
+ 
+-  window.codexPlus?.onCleanup?.(() => window.__codexPlusThroughputStatusLineRuntime?.dispose?.());
++  window.codexPlus?.onCleanup?.(() => runtime.dispose());
+ })();

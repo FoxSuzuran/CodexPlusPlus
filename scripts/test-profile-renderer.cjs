@@ -26,7 +26,10 @@ async function record(mode, failure = false, occupied = false, port = "9229", ob
       constructor(callback) { this.callback = callback; this.disconnected = false; observers.push(this); }
       observe({type}) {
         assert.equal(type, "long-animation-frame");
-        this.callback({getEntries: () => [{startTime: 10, duration: 90, blockingDuration: 40}]});
+        this.callback({getEntries: () => [
+          {startTime: 0, duration: 1800, blockingDuration: 0},
+          {startTime: 10, duration: 90, blockingDuration: 40},
+        ]});
       }
       disconnect() { this.disconnected = true; }
     },

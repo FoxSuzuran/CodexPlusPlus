@@ -352,6 +352,22 @@ async fn helper_reported_usage_does_not_mask_compaction_errors_or_retry() {
 /// X-Reasoning-Included，整条连接都按它判断上报用量是否已含推理。
 #[tokio::test]
 async fn helper_reported_usage_marks_websocket_handshake() {
+    // 与 responses_websocket 的回环测试共用隔离标记，避免改动并行测试的进程环境。
+    if std::env::var_os("CODEX_PLUS_WS_TEST_CHILD").is_none() {
+        let name = "launcher::reported_usage_tests::helper_reported_usage_marks_websocket_handshake";
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("CODEX_PLUS_WS_TEST_CHILD", "1")
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        child.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
+        let output = tokio::time::timeout(Duration::from_secs(25), child.output())
+            .await.unwrap().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr));
+        return;
+    }
     let _log_guard = crate::request_log::request_log_test_guard();
     let _settings_guard = crate::paths::settings_path_test_guard();
     let temp = tempfile::tempdir().unwrap();

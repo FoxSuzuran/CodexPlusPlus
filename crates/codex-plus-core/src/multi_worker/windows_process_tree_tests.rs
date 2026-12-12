@@ -280,7 +280,7 @@ impl FixtureGroup {
         Self::start_with_paths(port, false)
     }
 
-    fn start_with_paths(port: u16, use_short_paths: bool) -> Self {
+    fn start_with_paths(port: u16, use_alternate_paths: bool) -> Self {
         let mut group = Self {
             dir: tempfile::Builder::new()
                 .prefix("Codex process safety fixture ")
@@ -295,13 +295,8 @@ impl FixtureGroup {
         let image = std::env::current_exe().unwrap();
         std::fs::copy(&image, dir.join("Desktop fixture.exe")).unwrap();
         std::fs::copy(&image, dir.join("resources/codex.exe")).unwrap();
-        let launch_dir = if use_short_paths {
-            let short = short_path(&dir.canonicalize().unwrap());
-            assert!(
-                !same_resolved_path(&short, &dir.canonicalize().unwrap()),
-                "regression requires a real 8.3 alias"
-            );
-            short
+        let launch_dir = if use_alternate_paths {
+            alternate_fixture_path(dir)
         } else {
             dir.to_path_buf()
         };
@@ -392,8 +387,24 @@ fn unused_port() -> u16 {
         .port()
 }
 
+// 部分 NTFS 卷不创建 8.3 别名。此时仍用不同的路径拼法验证规范化和进程归属。
+fn alternate_fixture_path(path: &Path) -> PathBuf {
+    let canonical = path.canonicalize().unwrap();
+    let mut alternate = short_path(&canonical);
+    if same_resolved_path(&alternate, &canonical) {
+        eprintln!("No 8.3 alias available, exercising parent-directory normalization");
+        let plain = path.to_string_lossy();
+        let path = Path::new(plain.trim_start_matches(r"\\?\"));
+        let parent = path.parent().unwrap();
+        alternate = parent.join("..").join(parent.file_name().unwrap()).join(path.file_name().unwrap());
+    }
+    assert!(!same_resolved_path(&alternate, &canonical));
+    assert_eq!(alternate.canonicalize().unwrap(), canonical);
+    alternate
+}
+
 #[tokio::test]
-async fn short_path_launch_matches_long_identity_and_preserves_unowned_processes() {
+async fn alternate_path_launch_matches_long_identity_and_preserves_unowned_processes() {
     let _guard = FIXTURE_LOCK.lock().await;
     let port = unused_port();
     let fixtures = FixtureGroup::start_with_paths(port, true);
@@ -404,7 +415,7 @@ async fn short_path_launch_matches_long_identity_and_preserves_unowned_processes
         .join("Desktop fixture.exe")
         .canonicalize()
         .unwrap();
-    let short_image = short_path(&identity.executable);
+    let short_image = alternate_fixture_path(&identity.executable);
     assert!(same_image(&short_image, &identity.executable));
     assert!(same_image(&identity.executable, &short_image));
     let cli = fixtures
@@ -417,7 +428,7 @@ async fn short_path_launch_matches_long_identity_and_preserves_unowned_processes
         child_role(
             &identity,
             Role::Desktop,
-            &short_path(&cli),
+            &alternate_fixture_path(&cli),
             &["codex.exe".into(), "app-server".into()]
         ),
         Some(Role::AppServer)

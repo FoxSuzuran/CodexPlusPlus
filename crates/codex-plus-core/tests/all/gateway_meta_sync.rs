@@ -13,6 +13,7 @@ use codex_plus_core::gateway::meta_sync::{
     BuiltinMeta, CurrentSource, ReasoningPick, WindowPick, apply_reasoning_sync, apply_window_sync,
     build_preview, upstream_model_metas,
 };
+use codex_plus_core::gateway::model_sync::preview_provider_models;
 use codex_plus_core::gateway::store::{
     AgentBinding, GatewayProvider, GatewaySettings, GatewayStore, new_client_token,
 };
@@ -69,6 +70,53 @@ fn store_with(provider: GatewayProvider) -> (tempfile::TempDir, GatewayStore) {
     };
     store.save(&gateway).unwrap();
     (temp, store)
+}
+
+#[tokio::test]
+async fn codex_slug_catalog_syncs_visible_models_and_metadata() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/codex/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [
+                {
+                    "slug": "gpt-visible",
+                    "visibility": "list",
+                    "context_window": 272000,
+                    "supported_reasoning_levels": [{"effort": "high"}]
+                },
+                {"slug": "gpt-reserved", "visibility": "hide"},
+                {"slug": "gpt-internal", "visible_in_picker": false},
+                {"slug": "gpt-chat-only", "supported_endpoints": ["/v1/chat/completions"]}
+            ]
+        })))
+        .expect(2)
+        .mount(&upstream)
+        .await;
+    let temp = tempfile::tempdir().unwrap();
+    let store = GatewayStore::at(temp.path().join("gateway.json"));
+    let input = codex_plus_core::gateway::apply::ProviderInput {
+        name: "slug-catalog".into(),
+        base_url: format!("{}/codex/v1", upstream.uri()),
+        protocol: RelayProtocol::Responses,
+        keys: vec!["sk-catalog-test".into()],
+        model: "gpt-current".into(),
+        ..Default::default()
+    };
+    let (_, id) =
+        codex_plus_core::gateway::apply::create_provider(&store, &input, "custom", None).unwrap();
+    let before = std::fs::read(&store.path).unwrap();
+
+    let preview = preview_provider_models(&store, &id).await.unwrap();
+    assert_eq!(preview.upstream, ["gpt-visible"]);
+    assert_eq!(std::fs::read(&store.path).unwrap(), before);
+
+    let gateway = store.load().unwrap();
+    let relay = &gateway.provider(&id).unwrap().relay;
+    let metas = upstream_model_metas(relay).await.unwrap();
+    let visible = metas.iter().find(|meta| meta.model == "gpt-visible").unwrap();
+    assert_eq!(visible.context_window, Some(272_000));
+    assert_eq!(visible.reasoning_levels, ["high"]);
 }
 
 /// issue 里给的那种中转站响应。

@@ -1537,18 +1537,13 @@ pub(crate) fn parse_official_model_ids(value: &Value) -> Vec<String> {
         let (id, hidden) = match entry {
             Value::String(id) => (id.trim().to_string(), false),
             Value::Object(map) => {
-                let hidden = map
-                    .get("visibility")
-                    .and_then(Value::as_str)
-                    .is_some_and(|visibility| visibility.eq_ignore_ascii_case("hide"))
-                    || map.get("visible_in_picker").and_then(Value::as_bool) == Some(false);
                 let id = ["slug", "id", "name"]
                     .iter()
                     .find_map(|key| map.get(*key).and_then(Value::as_str))
                     .map(str::trim)
                     .unwrap_or_default()
                     .to_string();
-                (id, hidden)
+                (id, codex_catalog_entry_is_hidden(map))
             }
             _ => (String::new(), false),
         };
@@ -1560,6 +1555,14 @@ pub(crate) fn parse_official_model_ids(value: &Value) -> Vec<String> {
         ids.push(id);
     }
     ids
+}
+
+fn codex_catalog_entry_is_hidden(object: &Map<String, Value>) -> bool {
+    object
+        .get("visibility")
+        .and_then(Value::as_str)
+        .is_some_and(|visibility| visibility.eq_ignore_ascii_case("hide"))
+        || object.get("visible_in_picker").and_then(Value::as_bool) == Some(false)
 }
 
 fn preferred_responses_api_status(sources: &[Value]) -> Value {
@@ -1680,12 +1683,7 @@ pub fn payload_model_modalities(
                 }
             }
             Value::Object(object) => {
-                if let Some(id) = ["id", "model", "name"].iter().find_map(|key| {
-                    object
-                        .get(*key)
-                        .and_then(Value::as_str)
-                        .map(|value| model_id_from_field(key, value))
-                }) {
+                if let Some(id) = crate::upstream_model_meta::model_id(object) {
                     let key = slug_key(id);
                     let input = declared(object, "input_modalities");
                     let output = declared(object, "output_modalities");
@@ -1741,45 +1739,13 @@ fn remember_upstream_modalities(profile: &RelayProfile, payload: &Value) {
     });
 }
 
-fn parse_model_payload(
-    payload: &Value,
-    protocol: Option<crate::settings::RelayProtocol>,
-) -> Vec<String> {
+fn parse_model_payload(payload: &Value, protocol: Option<crate::settings::RelayProtocol>) -> Vec<String> {
     if let Some(array) = payload.as_array() {
         return array
             .iter()
             .filter_map(|item| {
                 item.as_str().map(str::to_string).or_else(|| {
-                    item.as_object().and_then(|object| {
-                        // Gemini 模型列表会混入仅支持 embedContent / predict 的非聊天模型；
-                        // 显式给了 supportedGenerationMethods 时只留支持 generateContent 的。
-                        if let Some(methods) = object
-                            .get("supportedGenerationMethods")
-                            .and_then(Value::as_array)
-                        {
-                            if !methods.is_empty()
-                                && !methods
-                                    .iter()
-                                    .any(|m| m.as_str() == Some("generateContent"))
-                            {
-                                return None;
-                            }
-                        }
-                        if !openai_style_entry_is_usable(object, protocol) {
-                            return None;
-                        }
-                        ["id", "model", "name"]
-                            .iter()
-                            .filter_map(|key| {
-                                object
-                                    .get(*key)
-                                    .and_then(Value::as_str)
-                                    .map(|value| model_id_from_field(key, value))
-                                    .filter(|value| !value.is_empty())
-                            })
-                            .next()
-                            .map(ToString::to_string)
-                    })
+                    usable_upstream_model_id(item.as_object()?, protocol).map(str::to_owned)
                 })
             })
             .collect();
@@ -1795,29 +1761,32 @@ fn parse_model_payload(
             }
         }
     }
-    ["id", "model", "name"]
-        .iter()
-        .filter_map(|key| {
-            object
-                .get(*key)
-                .and_then(Value::as_str)
-                .map(|value| model_id_from_field(key, value))
-                .filter(|value| !value.is_empty())
-        })
-        .next()
-        .map(|value| vec![value.to_string()])
-        .unwrap_or_default()
+    usable_upstream_model_id(object, protocol)
+        .map(str::to_owned)
+        .into_iter()
+        .collect()
 }
 
-/// 模型 ID 字段取值。Gemini 的列表把 ID 放在 `name` 字段且带 `models/` 前缀
-/// （如 `models/gemini-2.5-pro`），剥掉前缀让 ID 与请求体里的 `model` 值一致。
-fn model_id_from_field<'a>(key: &str, value: &'a str) -> &'a str {
-    let value = value.trim();
-    if key == "name" {
-        value.strip_prefix("models/").unwrap_or(value)
-    } else {
-        value
+fn usable_upstream_model_id(
+    object: &Map<String, Value>,
+    protocol: Option<crate::settings::RelayProtocol>,
+) -> Option<&str> {
+    let id = crate::upstream_model_meta::model_id(object)?;
+    if codex_catalog_entry_is_hidden(object) || !openai_style_entry_is_usable(object, protocol) {
+        return None;
     }
+    // Gemini 列表也会混入只能嵌入或预测的模型。
+    if object
+        .get("supportedGenerationMethods")
+        .and_then(Value::as_array)
+        .is_some_and(|methods| {
+            !methods.is_empty()
+                && !methods.iter().any(|method| method.as_str() == Some("generateContent"))
+        })
+    {
+        return None;
+    }
+    Some(id)
 }
 
 fn models_from_config_model_catalog_json(

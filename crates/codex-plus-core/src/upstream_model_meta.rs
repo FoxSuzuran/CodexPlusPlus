@@ -165,22 +165,22 @@ fn model_items(payload: &Value) -> Vec<&Map<String, Value>> {
     Vec::new()
 }
 
-/// 模型名：`id` > `model` > `name`（Gemini 的 `name` 带 `models/` 前缀，去掉）。
-fn model_id(object: &Map<String, Value>) -> Option<String> {
-    ["id", "model", "name"].iter().find_map(|key| {
+/// 通用上游模型名：兼容 Gemini 的 `models/` 前缀及 Codex 目录的 `slug`。
+pub(crate) fn model_id(object: &Map<String, Value>) -> Option<&str> {
+    ["id", "model", "name", "slug"].iter().find_map(|key| {
         let value = object.get(*key)?.as_str()?.trim();
         let value = if *key == "name" {
             value.strip_prefix("models/").unwrap_or(value)
         } else {
             value
         };
-        (!value.is_empty()).then(|| value.to_string())
+        (!value.is_empty()).then_some(value)
     })
 }
 
 /// 解析单个模型条目；没有模型名返回 None。
 pub fn parse_model_item(object: &Map<String, Value>) -> Option<UpstreamModelMeta> {
-    let model = model_id(object)?;
+    let model = model_id(object)?.to_owned();
     let mut meta = UpstreamModelMeta {
         model,
         ..UpstreamModelMeta::default()

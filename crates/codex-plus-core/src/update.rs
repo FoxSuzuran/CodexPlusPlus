@@ -1454,14 +1454,19 @@ mod tests {
                 body: String::new(),
                 asset_name: Some("test-setup.exe".to_string()),
                 asset_url: Some(format!("http://{address}/installer.exe")),
+                asset_sha256: Some(sha256_hex(b"payload")),
+                checksums_url: None,
+                prerelease: false,
             };
             let directory = tempfile::tempdir().unwrap();
             let mut progress = Vec::new();
-            let result =
-                download_release_asset_with_progress(&release, directory.path(), &mut |event| {
-                    progress.push(event)
-                })
-                .await;
+            let result = download_release_asset_with_options(
+                &release,
+                directory.path(),
+                &UpdateDownloadOptions::default(),
+                &mut |event| progress.push(event),
+            )
+            .await;
             server.join().unwrap();
             if content_length.is_some() {
                 assert!(

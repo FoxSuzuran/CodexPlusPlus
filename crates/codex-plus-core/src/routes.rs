@@ -20,6 +20,7 @@ pub struct BridgeContext {
     settings: Arc<dyn BridgeSettingsService>,
     runtime: Arc<dyn BridgeRuntimeService>,
     data: Arc<dyn BridgeDataService>,
+    helper_port: Option<u16>,
 }
 
 impl BridgeContext {
@@ -41,7 +42,13 @@ impl BridgeContext {
             settings,
             runtime,
             data,
+            helper_port: None,
         }
+    }
+
+    pub fn with_helper_port(mut self, helper_port: u16) -> Self {
+        self.helper_port = Some(helper_port);
+        self
     }
 
     pub fn core(runtime: Arc<dyn BridgeRuntimeService>) -> Self {
@@ -1021,7 +1028,7 @@ pub async fn handle_bridge_request(
             match client
                 .post(format!(
                     "http://127.0.0.1:{}/proxy-status",
-                    crate::protocol_proxy::protocol_proxy_port()
+                    ctx.helper_port.unwrap_or_else(crate::protocol_proxy::protocol_proxy_port)
                 ))
                 .json(&serde_json::json!({}))
                 .timeout(std::time::Duration::from_secs(2))

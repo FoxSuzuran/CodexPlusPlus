@@ -1,0 +1,92 @@
+--- a/market-bennett-ui-improvements.js
++++ b/market-bennett-ui-improvements.js
+@@ -4977,7 +4977,7 @@
+       if (homePruneFrame) return;
+       homePruneFrame = requestAnimationFrame(() => {
+         homePruneFrame = 0;
+-        if (shouldPruneHomeContentNoise()) pruneHomeContentNoise();
++        if (!disposed && !document.hidden && shouldPruneHomeContentNoise()) pruneHomeContentNoise();
+       });
+     };
+ 
+@@ -4998,7 +4998,7 @@
+       if (hardPruneTimer || disposed) return;
+       hardPruneTimer = window.setTimeout(() => {
+         hardPruneTimer = 0;
+-        if (disposed || !shouldPruneHomeContentNoise()) return;
++        if (disposed || document.hidden || !shouldPruneHomeContentNoise()) return;
+         observer?.disconnect();
+         hardPruneNoise();
+         requestAnimationFrame(() => {
+@@ -5911,28 +5911,53 @@
+         if (scanTimer) window.clearTimeout(scanTimer);
+         scanFrame = 0;
+         scanTimer = 0;
+-        scan();
++        if (!disposed && !document.hidden) scan();
+       };
+       scanFrame = requestAnimationFrame(run);
+       scanTimer = window.setTimeout(run, 60);
+     };
+ 
+     const scheduleSlashWork = () => {
++      if (disposed || document.hidden) return;
+       scheduleHomeContentPrune();
+       scheduleHardPruneNoise();
+       scheduleScan();
+     };
+ 
+-    scan();
+-    observer = new MutationObserver(scheduleSlashWork);
++    // Streaming text and sidebar updates have no effect on a closed slash menu.
++    const editorSelector = '.ProseMirror[contenteditable="true"]';
++    const overlaySelector = '[data-composer-overlay-floating-ui="true"], [data-codexpp-slash-menu="true"]';
++    const homeSelector = '[class*="[container-name:home-main-content]"]';
++    const relevantSelector = `${overlaySelector}, ${homeSelector}, ${NAV_NOISE_SELECTOR}`;
++    const touchesSlashUi = (record) => {
++      const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
++      if (target?.closest(overlaySelector)) return true;
++      const editor = target?.closest(editorSelector);
++      if (editor) return normText(editor).startsWith("/");
++      return Array.prototype.some.call(record.addedNodes, (node) => node.nodeType === 1 &&
++        (node.matches(relevantSelector) || node.querySelector(relevantSelector)));
++    };
++    const onComposerInput = (event) => {
++      if (document.hidden || disposed) return;
++      const editor = event.target?.closest?.(editorSelector);
++      if (editor && normText(editor).startsWith("/")) scheduleSlashWork();
++    };
++    const onVisibilityChange = () => {
++      if (!document.hidden) scheduleSlashWork();
++    };
++    if (!document.hidden) scan();
++    observer = new MutationObserver((records) => {
++      if (!disposed && !document.hidden && records.some(touchesSlashUi)) scheduleSlashWork();
++    });
+     observer.observe(document.body, OBSERVER_OPTIONS);
+-    document.addEventListener("input", scheduleSlashWork, true);
+-    document.addEventListener("keyup", scheduleSlashWork, true);
++    document.addEventListener("input", onComposerInput, true);
++    document.addEventListener("keyup", onComposerInput, true);
++    document.addEventListener("visibilitychange", onVisibilityChange);
+     window.addEventListener("codexpp-slash-section-shortcut", onSectionShortcutBridge);
+     window.addEventListener("keydown", onSectionShortcut, true);
+     document.addEventListener("keydown", onSectionShortcut, true);
+     const activeSlashInterval = window.setInterval(() => {
+-      if (isSlashQueryActive()) scheduleSlashWork();
++      if (!document.hidden && isSlashQueryActive()) scheduleSlashWork();
+     }, 250);
+ 
+     return () => {
+@@ -5943,8 +5968,9 @@
+       if (scanTimer) window.clearTimeout(scanTimer);
+       if (homePruneFrame) cancelAnimationFrame(homePruneFrame);
+       if (hardPruneTimer) window.clearTimeout(hardPruneTimer);
+-      document.removeEventListener("input", scheduleSlashWork, true);
+-      document.removeEventListener("keyup", scheduleSlashWork, true);
++      document.removeEventListener("input", onComposerInput, true);
++      document.removeEventListener("keyup", onComposerInput, true);
++      document.removeEventListener("visibilitychange", onVisibilityChange);
+       window.removeEventListener("codexpp-slash-section-shortcut", onSectionShortcutBridge);
+       window.removeEventListener("keydown", onSectionShortcut, true);
+       document.removeEventListener("keydown", onSectionShortcut, true);

@@ -170,7 +170,12 @@ pub fn preload_document_script(entries: &[(String, String, Value, Vec<PathBuf>)]
             ));
         }
     }
-    (!blocks.is_empty()).then(|| blocks.join("\n"))
+    (!blocks.is_empty()).then(|| {
+        format!(
+            "if (document.readyState === 'loading' && !document.documentElement) window.__codexPlusPreloadedAtDocumentStart = true;\n{}",
+            blocks.join("\n")
+        )
+    })
 }
 
 /// 启动前后脚本的运行器：import 拓展脚本，调用默认导出（或 `before` / `after` 具名导出），结果写回 stdout。

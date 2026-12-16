@@ -8223,12 +8223,22 @@ async fn reload_page_for_extension_preloads(debug_port: u16) -> anyhow::Result<(
         .web_socket_debugger_url
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("selected CDP target has no websocket URL"))?;
+    // 原生模块或语言切换可能已经加载了新文档。只认在宿主脚本之前运行过的 preload，
+    // 不能把注入时对旧页面的 Runtime.evaluate 也算作成功。
+    let early = "window.__codexPlusPreloadedAtDocumentStart === true";
+    let result = crate::bridge::evaluate_script(websocket_url, early).await?;
+    if runtime_evaluate_result_is_true(&result) {
+        return Ok(());
+    }
     crate::bridge::send_cdp_command(websocket_url, "Page.reload", serde_json::json!({})).await?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        if let Ok(result) = crate::bridge::evaluate_script(websocket_url, "document.readyState").await
-            && result.pointer("/result/result/value").and_then(Value::as_str) == Some("complete")
+        if let Ok(result) = crate::bridge::evaluate_script(
+            websocket_url,
+            "document.readyState === 'complete' && window.__codexPlusPreloadedAtDocumentStart === true",
+        ).await
+            && runtime_evaluate_result_is_true(&result)
         {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "launcher.extension_preload_reloaded",
@@ -8248,6 +8258,8 @@ async fn apply_native_module_patches_on_launch(debug_port: u16) -> anyhow::Resul
         .web_socket_debugger_url
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("selected CDP target has no websocket URL"))?;
+    // 允许冷启动期间的分块发现完成，但不在用户已开始工作后再补一次刷新。
+    crate::bridge::wait_for_native_probe(websocket_url, std::time::Duration::from_secs(8)).await?;
     let probe = "JSON.stringify({ready:window.__codexPlusNativeFastAssetPatchReady===true,compiled:window.__codexPlusNativeFastCompiled==='v1',failed:['unsupported','failed'].includes(window.__codexPlusNativeFastPatchState)})";
     let state = crate::bridge::evaluate_script(websocket_url, probe).await?;
     let state = native_module_launch_state(&state);

@@ -108,20 +108,50 @@
     const namespace = await import(url);
     const modules = namespace.__webpack_require__?.m;
     if (!modules || typeof modules !== "object") throw new Error("rspack-modules-unavailable");
-    for (let attempt = 0; ; attempt++) {
-      const factories = Object.entries(modules).flatMap(([key, factory]) => {
-        if (typeof factory !== "function") return [];
+    // 仅在这次发现期间缓存。冷启动时分块陆续到达，原工厂没变就不用反复展开整份源码。
+    const sources = new WeakMap();
+    const deadline = performance.now() + 5000;
+    let previous = null;
+    let delay = 100;
+    for (let attempt = 0; ;) {
+      const factories = [];
+      let sliceStarted = performance.now();
+      let yielded = false;
+      for (const key of Object.keys(modules)) {
+        const factory = modules[key];
+        if (typeof factory !== "function") continue;
         const original = factory.__codexPlusNativeFastOriginal ?? factory;
-        if (typeof original !== "function") return [];
-        const source = Function.prototype.toString.call(original);
-        return (features.fast && relevant(source) || features.picker && source.includes("onSelectDefault:") && source.includes("?.modelHostId??")) ? [{ key, source }] : [];
-      });
-      // 冷启动时入口已经执行，界面分块仍可能在加载；短暂等待，不执行工厂或触发额外请求。
-      if (features.picker && !planPickerFactory(factories)) return factories;
-      const planned = features.fast ? planFactories(factories.filter(factory => relevant(factory.source))) : null;
-      if (attempt + 1 >= attempts
-        || !planned || planned.ok || !["incomplete-gates", "invalid-factories"].includes(planned.diagnostics.reason)) return factories;
-      await new Promise(resolve => setTimeout(resolve, 100));
+        if (typeof original !== "function") continue;
+        let source = sources.get(original);
+        if (source === undefined) {
+          const text = Function.prototype.toString.call(original);
+          source = (features.fast && relevant(text) || features.picker && text.includes("onSelectDefault:") && text.includes("?.modelHostId??")) ? text : null;
+          sources.set(original, source);
+          if (performance.now() - sliceStarted >= 8) {
+            await new Promise(resolve => setTimeout(resolve, 0));
+            yielded = true;
+            sliceStarted = performance.now();
+          }
+        }
+        if (source !== null) factories.push({ key, source });
+      }
+      // 让出主线程时可能有分块替换。用缓存重新读一遍，确保校验的是同一时刻的模块表。
+      if (yielded) {
+        if (performance.now() >= deadline) throw new Error("rspack-modules-unavailable");
+        continue;
+      }
+      // 同一个键也可能被替换，不能只看模块数量。最后一次的校验由 prepare 完成。
+      if (++attempt >= attempts || performance.now() >= deadline) return factories;
+      if (!previous || previous.length !== factories.length
+        || factories.some(({ key, source }, i) => key !== previous[i].key || source !== previous[i].source)) {
+        if (features.picker && !planPickerFactory(factories)) return factories;
+        const planned = features.fast ? planFactories(factories.filter(factory => relevant(factory.source))) : null;
+        if (!planned || planned.ok || !["incomplete-gates", "invalid-factories"].includes(planned.diagnostics.reason)) return factories;
+        previous = factories;
+        delay = 100;
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.min(delay, Math.max(0, deadline - performance.now()))));
+      delay = Math.min(delay * 2, 500);
     }
   }
 

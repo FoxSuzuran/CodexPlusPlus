@@ -126,6 +126,31 @@ test("Rspack cold-start discovery waits for lazy factories without invoking them
   assert.equal(rspack.planFactories(found).ok, true);
 });
 
+test("Rspack cold start expands each unchanged factory only once, including non-candidates", async (t) => {
+  const url = 'data:text/javascript,' + encodeURIComponent(
+    'export const __webpack_require__={m:{UI(e,t){return "readServiceTier"},other(e,t){return null}}};'
+  );
+  const { m } = (await import(url)).__webpack_require__;
+  const reads = new Map();
+  const original = Function.prototype.toString;
+  t.mock.method(Function.prototype, "toString", function () {
+    if (this === m.UI || this === m.other) reads.set(this, (reads.get(this) || 0) + 1);
+    return original.call(this);
+  });
+  const found = await rspack.readFactories(url, 3);
+  assert.deepEqual(found.map(f => f.key), ["UI"]);
+  assert.equal(reads.get(m.UI), 1);
+  assert.equal(reads.get(m.other), 1);
+});
+
+test("Rspack cold start notices same-key replacements and removed factories", async () => {
+  const source = `export const __webpack_require__={m:{UI(e,t){},obsolete(e,t){return "readServiceTier"}}};
+    setTimeout(()=>{delete __webpack_require__.m.obsolete;Object.assign(__webpack_require__.m,{${fixtures().map(f=>f.source).join(",")}})},10);`;
+  const found = await rspack.readFactories('data:text/javascript,' + encodeURIComponent(source), 4);
+  assert.deepEqual(found.map(f => f.key), ["UI", "Request", "Queue"]);
+  assert.equal(rspack.planFactories(found).ok, true);
+});
+
 test("Rspack rejects invalid, shadowed and already patched factories", () => {
   assert.equal(rspack.planFactories([...fixtures(), fixtures()[0]]).ok, false);
   assert.equal(rspack.planFactories([{ key: "UI", source: "Other(e,t){}" }]).ok, false);

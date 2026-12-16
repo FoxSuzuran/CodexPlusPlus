@@ -47,6 +47,8 @@ fn preload_and_launch_alone_make_a_valid_package() {
     assert!(document.contains("window.__early = codexPlusPreload.id;"));
     assert!(document.contains("\"id\":\"early\""));
     assert!(document.contains("__codexPlusPreloadErrors"), "每个拓展各自 try/catch");
+    assert!(document.contains("document.readyState === 'loading' && !document.documentElement"));
+    assert!(document.contains("window.__codexPlusPreloadedAtDocumentStart = true"));
 
     let launches = manager.enabled_launches().unwrap();
     assert_eq!(launches.len(), 1);

@@ -65,13 +65,21 @@ static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(100);
 /// 同一目标再次安装 Bridge 时，旧会话会在下一次消息循环中退出并关闭 socket，
 /// 避免多份 CDP 会话同时应答同一个页面请求。不同目标互不影响。
 static NEXT_BRIDGE_GENERATION: AtomicU64 = AtomicU64::new(1);
-static CURRENT_BRIDGE_GENERATIONS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, u64>>> =
+static CURRENT_BRIDGE_GENERATIONS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, BridgeGeneration>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 #[derive(Clone)]
 struct BridgeGeneration {
     target: String,
     id: u64,
+    native_probe: tokio::sync::watch::Sender<NativeProbe>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeProbe {
+    Pending,
+    Ready,
+    Failed,
 }
 
 type PendingBridgeCall = Pin<Box<dyn Future<Output = CompletedBridgeCall> + Send>>;
@@ -86,6 +94,7 @@ fn next_bridge_generation(target: &str) -> BridgeGeneration {
     BridgeGeneration {
         target: target.to_string(),
         id: NEXT_BRIDGE_GENERATION.fetch_add(1, Ordering::SeqCst),
+        native_probe: tokio::sync::watch::channel(NativeProbe::Pending).0,
     }
 }
 
@@ -96,16 +105,15 @@ fn publish_bridge_generation(generation: &BridgeGeneration) -> bool {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if generations
             .get(&generation.target)
-            .is_some_and(|current| *current > generation.id)
+            .is_some_and(|current| current.id > generation.id)
         {
             return false;
         }
-        generations.insert(generation.target.clone(), generation.id)
+        generations.insert(generation.target.clone(), generation.clone())
     };
-    if let Some(old_id) = previous {
-        if old_id != generation.id {
-            release_capture_generation(old_id);
-        }
+    if let Some(old) = previous.filter(|old| old.id != generation.id) {
+        old.native_probe.send_replace(NativeProbe::Failed);
+        release_capture_generation(old.id);
     }
     true
 }
@@ -115,7 +123,32 @@ fn bridge_generation_is_current(generation: &BridgeGeneration) -> bool {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&generation.target)
-        .is_some_and(|current| *current == generation.id)
+        .is_some_and(|current| current.id == generation.id)
+}
+
+fn current_bridge_generation(target: &str) -> Option<BridgeGeneration> {
+    CURRENT_BRIDGE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(target)
+        .cloned()
+}
+
+/// 只有用户主动启动时才等可选模块。到期后保留当前页面，后台完成探测也不触发刷新。
+pub(crate) async fn wait_for_native_probe(target: &str, budget: Duration) -> anyhow::Result<()> {
+    let Some(generation) = current_bridge_generation(target) else {
+        // 激活由另一启动器管理的窗口时，本进程没有桥接，仍由原有页面状态检查决定。
+        return Ok(());
+    };
+    let mut probe = generation.native_probe.subscribe();
+    let result = *tokio::time::timeout(budget, probe.wait_for(|state| *state != NativeProbe::Pending))
+        .await
+        .context("原生模块探测超时，保留当前页面")??;
+    anyhow::ensure!(
+        result == NativeProbe::Ready && bridge_generation_is_current(&generation),
+        "原生模块不可用或桥接已更换，保留当前页面"
+    );
+    Ok(())
 }
 
 fn release_bridge_generation(generation: &BridgeGeneration) {
@@ -124,11 +157,12 @@ fn release_bridge_generation(generation: &BridgeGeneration) {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if generations
         .get(&generation.target)
-        .is_some_and(|current| *current == generation.id)
+        .is_some_and(|current| current.id == generation.id)
     {
         generations.remove(&generation.target);
     }
     drop(generations);
+    generation.native_probe.send_replace(NativeProbe::Failed);
     release_capture_generation(generation.id);
 }
 
@@ -981,21 +1015,12 @@ fn release_capture_generation(id: u64) {
 /// 平时捕获只在「模型白名单解锁 / 会话删除」开启时于桥接连接那一刻启动；这里复用该页面
 /// 当前的桥接代际，页面重载后循环随代际退出。每个代际（含启动捕获与按需捕获）最多开一次。返回是否真的新开了。
 pub fn request_app_server_client_capture(websocket_url: &str) -> bool {
-    let Some(id) = CURRENT_BRIDGE_GENERATIONS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(websocket_url)
-        .copied()
-    else {
+    let Some(generation) = current_bridge_generation(websocket_url) else {
         return false;
     };
-    if !try_claim_capture_generation(id) {
+    if !try_claim_capture_generation(generation.id) {
         return false;
     }
-    let generation = BridgeGeneration {
-        target: websocket_url.to_string(),
-        id,
-    };
     spawn_app_server_client_capture_with(websocket_url, generation, true, true);
     true
 }
@@ -1509,15 +1534,29 @@ pub async fn install_bridge(
         release_bridge_generation(&generation);
     });
 
-    if let Err(error) = native_fast::install(websocket_url, generation.clone()).await {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "bridge.native_fast_interceptor_failed",
-            json!({ "message": error.to_string() }),
-        );
-    }
-    if bridge_generation_is_current(&generation) {
-        spawn_app_server_client_capture(websocket_url, generation);
-    }
+    // 发布后桥接已可用。可选探测本身有 30 秒超时，不能占用注入的 30 秒重试预算。
+    tokio::spawn(async move {
+        if !bridge_generation_is_current(&generation) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let result = native_fast::install(&generation.target, generation.clone()).await;
+        if !bridge_generation_is_current(&generation) {
+            return;
+        }
+        let state = match result {
+            Ok(()) => NativeProbe::Ready,
+            Err(error) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "bridge.native_fast_interceptor_failed",
+                    json!({ "message": error.to_string(), "elapsed_ms": started.elapsed().as_millis() }),
+                );
+                NativeProbe::Failed
+            }
+        };
+        generation.native_probe.send_replace(state);
+        spawn_app_server_client_capture(&generation.target, generation.clone());
+    });
 
     Ok(())
 }
@@ -3087,6 +3126,36 @@ mod websocket_size_tests {
         assert!(received.is_text());
         assert_eq!(received.len(), payload_bytes);
         sender.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_probe_timeout_does_not_discard_or_reinstall_the_bridge() {
+        let target = "ws://127.0.0.1:0/devtools/page/slow-native-probe";
+        let generation = next_bridge_generation(target);
+        assert!(publish_bridge_generation(&generation));
+        assert!(wait_for_native_probe(target, Duration::from_millis(5)).await.is_err());
+        assert!(bridge_generation_is_current(&generation));
+        generation.native_probe.send_replace(NativeProbe::Ready);
+        // 探测可能在启动器开始等待前已完成。
+        wait_for_native_probe(target, Duration::from_secs(1)).await.unwrap();
+        release_bridge_generation(&generation);
+    }
+
+    #[tokio::test]
+    async fn native_probe_waiter_cannot_refresh_a_replacement_document() {
+        let target = "ws://127.0.0.1:0/devtools/page/replaced-native-probe";
+        let first = next_bridge_generation(target);
+        assert!(publish_bridge_generation(&first));
+        let next = next_bridge_generation(target);
+        let waiting = wait_for_native_probe(target, Duration::from_secs(5));
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(publish_bridge_generation(&next));
+        next.native_probe.send_replace(NativeProbe::Ready);
+        assert!(tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap().is_err());
+        release_bridge_generation(&first);
+        wait_for_native_probe(target, Duration::from_secs(1)).await.unwrap();
+        release_bridge_generation(&next);
     }
 
     #[test]

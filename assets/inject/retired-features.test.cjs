@@ -213,6 +213,17 @@ test("force Chinese locale handles legacy managed record and late Statsig patch 
     JSON.stringify("zh-CN"),
   );
 
+  const localizedFixture = installForceChinese(forceChineseContext({
+    enabled: true,
+    current: "zh-CN",
+    bodyText: "跳转到内容\n新聊天",
+    statsig: { firstInstance: {
+      getLayer: () => ({ get: () => false }),
+    } },
+  }));
+  await localizedFixture.settled();
+  assert.deepEqual(localizedFixture.reloads, [], "已经显示中文时不因过时的开关值重载");
+
   // 同会话带着晚重载标记再次遇到未生效状态时，不再循环重载。
   const guardedFixture = installForceChinese(forceChineseContext({
     enabled: true,

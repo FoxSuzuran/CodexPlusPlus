@@ -5630,6 +5630,51 @@ async fn install_bridge_immediately_evaluates_new_document_scripts() {
 }
 
 #[tokio::test]
+async fn install_bridge_serves_the_page_while_optional_probe_is_unresponsive() {
+    ensure_bridge_test_settings();
+    let _state = crate::common::IsolatedTestState::new();
+    codex_plus_core::settings::SettingsStore::default()
+        .save(&BackendSettings {
+            enhancements_enabled: true,
+            codex_app_native_fast_unlock: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = websocket_url(listener.local_addr().unwrap());
+    let (installed, ready) = oneshot::channel();
+    let server = async {
+        let mut page = accept_async(listener.accept().await.unwrap().0).await.unwrap();
+        acknowledge_page_enable(&mut page).await;
+        for id in 1..=5 {
+            let command = recv_json(&mut page).await;
+            assert_eq!(command["id"], id);
+            send_json(&mut page, json!({"id": id, "result": {}})).await;
+        }
+        let mut probe = accept_async(listener.accept().await.unwrap().0).await.unwrap();
+        assert_eq!(recv_json(&mut probe).await["params"]["expression"], "location.protocol");
+        // 故意不响应可选探测。启动器必须先收到安装成功，页面也必须能读到设置。
+        ready.await.unwrap();
+        send_json(&mut page, json!({
+            "method": "Runtime.bindingCalled",
+            "params": {"payload": json!({
+                "id": "during-probe", "path": "status", "payload": {}
+            }).to_string()}
+        })).await;
+        assert_expression_contains_request(&recv_json(&mut page).await, "during-probe");
+    };
+    let install = async {
+        bridge::install_bridge(&url, BRIDGE_BINDING_NAME, noop_handler(), &[]).await.unwrap();
+        installed.send(()).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(server, install);
+    })
+    .await
+    .expect("an optional probe must not delay installation or renderer calls");
+}
+
+#[tokio::test]
 async fn install_bridge_returns_after_installing_and_keeps_message_pump_alive() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
         acknowledge_page_enable(&mut socket).await;

@@ -188,21 +188,22 @@
     // 检测 Codex 原生界面是否仍卡在英文首帧（#3514 / #3523 真机实测）：
     // 26.1201 首帧若在 Statsig 初始化完成或补丁落地前按 enable_i18n=false 渲染，
     // 后续即使 gate 变成 true，React memo 也不会重算拉取中文语言包，界面仍停留在英文壳。
-    const isCodexUiStuckInEnglish = () => {
+    const needsLocaleReload = () => {
       try {
         if (!/^zh(?:\b|[-_])/i.test(locale)) return false;
         const text = String(document?.body?.innerText || "");
-        if (!text) return false;
+        // 已经显示中文时，启动阶段采样到的旧开关不能再触发整页刷新。
         if (text.includes("新聊天") || text.includes("跳转到内容") || text.includes("我们要构建什么")) {
           return false;
         }
         return (
-          text.includes("Skip to content")
+          needsLatePatchReload
+          || text.includes("Skip to content")
           || text.includes("What should we build?")
           || (text.includes("New chat") && (text.includes("Projects") || text.includes("Recents")))
         );
       } catch {
-        return false;
+        return needsLatePatchReload;
       }
     };
 
@@ -218,7 +219,7 @@
       if (enabled) {
         if (currentValue === locale) {
           clearLocaleReloadMarker();
-          if (needsLatePatchReload || isCodexUiStuckInEnglish()) {
+          if (needsLocaleReload()) {
             reloadAfterLateLocalePatch(locale);
           } else {
             clearLateLocalePatchReload();
@@ -36838,10 +36839,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
    *     渲染几秒内就会长出 `<main>`，所以宽限期足够长即可区分「慢」与「卡死」。
    *   - 只在主页面做。带 `initialRoute=` 的活动悬浮层与 quick-chat 是独立页面，
    *     它们本来就没有 `<main>`，刷新只会丢上下文。
-   *   - 每次加载最多刷一次，且与上次刷新间隔不足冷却时间就不再刷；
+   *   - 可见页面连续空白才刷新，刷新后仍为空壳就停止自动重试；
    *     写不进 sessionStorage 时宁可不刷，避免退化成刷新循环。
    */
   const bootShellRecoveryStorageKey = "codexPlus.bootShellRecoveryAt";
+  const bootShellRecoveryPendingKey = "codexPlus.bootShellRecoveryPending";
   const bootShellRecoveryGraceMs = 20000;
   const bootShellRecoveryCooldownMs = 60000;
   const bootShellRecoveryPollMs = 1000;
@@ -36870,7 +36872,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function bootShellRecoveryMayReload() {
     try {
       const last = Number(window.sessionStorage.getItem(bootShellRecoveryStorageKey)) || 0;
-      return Date.now() - last >= bootShellRecoveryCooldownMs;
+      return !window.sessionStorage.getItem(bootShellRecoveryPendingKey)
+        && Date.now() - last >= bootShellRecoveryCooldownMs;
     } catch {
       // 记不下时间就无法限次，宁可不刷。
       return false;
@@ -36883,17 +36886,37 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
    */
   function installBootShellRecovery() {
     if (!bootShellRecoveryAppliesHere()) return;
+    // 同页补回桥接时沿用原来的计时，避免堆积多个刷新定时器。
+    if (window.__codexPlusBootShellRecoveryInstalled) return;
+    window.__codexPlusBootShellRecoveryInstalled = true;
     const startedAt = Date.now();
+    let emptySamples = 0;
     const timer = window.setInterval(() => {
       if (bootShellRecoverySettled()) {
         window.clearInterval(timer);
+        try {
+          window.sessionStorage.removeItem(bootShellRecoveryPendingKey);
+        } catch {}
         return;
       }
-      if (Date.now() - startedAt < bootShellRecoveryGraceMs) return;
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < bootShellRecoveryGraceMs) return;
+      if (elapsed >= bootShellRecoveryCooldownMs) {
+        window.clearInterval(timer);
+        return;
+      }
+      // 一次长帧或窗口后台限速就可能跨过整个宽限期，先给宿主几次绘制机会。
+      if (document.hidden || document.readyState === "loading" || !bootShellRecoveryStuck()) {
+        emptySamples = 0;
+        return;
+      }
+      if (++emptySamples < 3) return;
       window.clearInterval(timer);
-      if (!bootShellRecoveryStuck() || !bootShellRecoveryMayReload()) return;
+      if (!bootShellRecoveryMayReload()) return;
       try {
         window.sessionStorage.setItem(bootShellRecoveryStorageKey, String(Date.now()));
+        window.sessionStorage.setItem(bootShellRecoveryPendingKey, "1");
+        if (window.sessionStorage.getItem(bootShellRecoveryPendingKey) !== "1") return;
       } catch {
         return;
       }

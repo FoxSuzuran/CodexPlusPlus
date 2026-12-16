@@ -69,35 +69,16 @@ test("书签按会话和精确锚点定位，远端会话沿用其原生入口",
 });
 
 test("视频在主窗口背层实际绘制，系统减少动态效果、换页和清理生效", async () => {
-  const page = await browser.newPage({viewport:{width:320,height:240}});
+  const page = await browser.newPage({viewport:{width:320,height:240}, reducedMotion:"no-preference"});
   try {
     await page.setContent('<style>body{margin:0}main{height:240px;background:white;position:relative}button{position:relative}</style><main data-app-shell-main-surface><button>Content</button></main>');
     await page.addStyleTag({content:asset("dream-skin-native-shell-compat.css")});
-    await page.evaluate(async () => {
-      const canvas = document.createElement("canvas");
-      canvas.width = canvas.height = 32;
-      const brush = canvas.getContext("2d");
-      const stream = canvas.captureStream(12);
-      const recorder = new MediaRecorder(stream, {mimeType:"video/webm;codecs=vp8"});
-      const chunks = [];
-      recorder.ondataavailable = event => chunks.push(event.data);
-      const stopped = new Promise(resolve => { recorder.onstop = resolve; });
-      recorder.start();
-      for (let frame = 0; frame < 8; frame++) {
-        brush.fillStyle = frame % 2 === 0 ? "#e71018" : "#ef1522";
-        brush.fillRect(0, 0, 32, 32);
-        await new Promise(resolve => setTimeout(resolve, 90));
-      }
-      recorder.stop();
-      await stopped;
-      stream.getTracks().forEach(track => track.stop());
-      window.__CODEX_PLUS_DREAM_SKIN_ART__ = await new Promise(resolve => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.readAsDataURL(new Blob(chunks, {type:"video/webm"}));
-      });
+    // 32×32、12 fps 的 8 帧红色 VP8 样本。无头浏览器录制画布有时只返回 WebM 文件头。
+    const clip = readFileSync(path.join(__dirname, "fixtures/dream-skin-red.webm"), "base64");
+    await page.evaluate(data => {
+      window.__CODEX_PLUS_DREAM_SKIN_ART__ = `data:video/webm;base64,${data}`;
       window.state = {cleanup() { window.cleaned = true; }};
-    });
+    }, clip);
     await page.evaluate(asset("dream-skin-local-video.js"));
     const video = page.locator("main > video");
     await page.waitForFunction(() => document.querySelector("video")?.currentTime > .05);
@@ -107,9 +88,14 @@ test("视频在主窗口背层实际绘制，系统减少动态效果、换页�
     assert.equal(await page.evaluate(() => document.elementFromPoint(8, 8).tagName), "BUTTON");
     await page.emulateMedia({reducedMotion:"reduce"});
     await page.waitForFunction(() => document.querySelector("video").paused);
+    await page.emulateMedia({reducedMotion:"no-preference"});
+    await page.waitForFunction(() => !document.querySelector("video").paused);
+    await page.emulateMedia({reducedMotion:"reduce"});
+    await page.waitForFunction(() => document.querySelector("video").paused);
     await page.evaluate(() => document.querySelector("main").replaceWith(Object.assign(document.createElement("main"), {className:"main-surface"})));
     await video.waitFor({state:"attached"});
     assert.equal(await video.count(), 1);
+    assert.equal(await video.evaluate(node => node.paused), true);
     await page.evaluate(() => window.state.cleanup());
     assert.equal(await video.count(), 0);
     assert.equal(await page.evaluate(() => window.cleaned), true);

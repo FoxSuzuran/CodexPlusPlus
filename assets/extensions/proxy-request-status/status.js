@@ -316,12 +316,16 @@
     if (codexPlusProxyStatusState.running) codexPlusProxyStatusRender();
   }
 
-  /** 轮询与倒计时随拓展装卸（main.js 的 ctx.effect）：没装着时不轮询。 */
-  function startCodexPlusProxyStatus() {
-    if (codexPlusProxyStatusState.running) return;
-    codexPlusProxyStatusState.running = true;
-    codexPlusProxyStatusInstallStyle();
-    codexPlusProxyStatusRender();
+  function syncCodexPlusProxyStatusTimers() {
+    if (!codexPlusProxyStatusState.running || document.hidden) {
+      window.clearInterval(codexPlusProxyStatusState.pollTimer);
+      window.clearInterval(codexPlusProxyStatusState.tickTimer);
+      codexPlusProxyStatusState.pollTimer = 0;
+      codexPlusProxyStatusState.tickTimer = 0;
+      return;
+    }
+    if (codexPlusProxyStatusState.pollTimer) return;
+    codexPlusProxyStatusState.nowMs = Date.now();
     codexPlusProxyStatusState.pollTimer = window.setInterval(
       () => void codexPlusProxyStatusRefresh(),
       codexPlusProxyStatusPollMs,
@@ -333,13 +337,21 @@
     void codexPlusProxyStatusRefresh();
   }
 
+  /** 轮询与倒计时随拓展装卸和窗口可见性启停。 */
+  function startCodexPlusProxyStatus() {
+    if (codexPlusProxyStatusState.running) return;
+    codexPlusProxyStatusState.running = true;
+    codexPlusProxyStatusInstallStyle();
+    codexPlusProxyStatusRender();
+    document.addEventListener?.("visibilitychange", syncCodexPlusProxyStatusTimers);
+    syncCodexPlusProxyStatusTimers();
+  }
+
   /** 停用 / 热重载：停掉轮询，摘掉状态条与样式（留一个隐藏节点等于每次重载多挂一个）。 */
   function stopCodexPlusProxyStatus() {
     codexPlusProxyStatusState.running = false;
-    window.clearInterval(codexPlusProxyStatusState.pollTimer);
-    window.clearInterval(codexPlusProxyStatusState.tickTimer);
-    codexPlusProxyStatusState.pollTimer = 0;
-    codexPlusProxyStatusState.tickTimer = 0;
+    document.removeEventListener?.("visibilitychange", syncCodexPlusProxyStatusTimers);
+    syncCodexPlusProxyStatusTimers();
     codexPlusProxyStatusState.requests = [];
     document.getElementById(codexPlusProxyStatusId)?.remove();
     codexPlusProxyStatusState.lastFingerprint = "";

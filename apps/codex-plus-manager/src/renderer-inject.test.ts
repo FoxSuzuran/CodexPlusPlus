@@ -4558,6 +4558,7 @@ describe("拓展运行时内核", () => {
   it("异步内容挂载前隐藏空插槽，不使用浏览器无效的嵌套 :has", async () => {
     const slots = await readFile(new URL("../../../assets/inject/renderer-inject/92-extension-slots.js", import.meta.url), "utf8");
     assert.ok(slots.includes('.codex-plus-ui-slot:not(:has(> .codex-plus-ui-slot-item:not(:empty))){display:none}'));
+    assert.ok(slots.includes('.codex-plus-ui-slot:has(> .codex-plus-ui-slot-item:only-child > [data-hidden="true"]:only-child){display:none}'));
     assert.ok(!slots.includes(':not(:has(> [data-hidden="true"]:only-child))'), "嵌套 :has 会使整条空容器隐藏规则失效");
     assert.ok(slots.includes('.codex-plus-ui-slot-item:has(> [data-hidden="true"]:only-child){display:none}'), "保留现有单项隐藏行为");
   });
@@ -4711,6 +4712,34 @@ describe("拓展运行时内核", () => {
       h.api.scheduleMessage();
       assert.equal(h.timers.size, 0);
       assert.deepEqual(h.measured, []);
+    });
+
+    it("切换缓存会话后首帧恢复输入区插槽，重复通知不重画", async () => {
+      const h = await slotRuntime();
+      let renders = 0;
+      h.api.register({ slot: "composer.below", render: () => { renders++; } });
+      const old = h.anchor.firstChild!;
+      old.remove();
+      const card = h.anchor.appendChild(new SlotNode());
+      card.setAttribute("data-composer-surface-variant", "default");
+      const status = h.anchor.appendChild(new SlotNode());
+      status.setAttribute("data-codex-plus-ext", "user:slot-test");
+      const inserted = { target: h.anchor, previousSibling: card, addedNodes: [status] };
+      h.document.hidden = true;
+      h.api.prune([inserted]);
+      assert.equal(renders, 1);
+      h.document.hidden = false;
+      h.measured.length = 0;
+      h.api.prune([inserted, inserted]);
+      assert.equal(renders, 2);
+      assert.deepEqual(h.measured, ["composer.below"]);
+      assert.notEqual(h.anchor.lastChild, old);
+      h.api.refresh();
+      assert.equal(renders, 2);
+      h.anchor.lastChild!.remove();
+      const target = { getAttribute: () => "true", querySelector: () => h.anchor };
+      h.api.prune([{ attributeName: "data-app-shell-active-page", target }]);
+      assert.equal(renders, 3);
     });
 
     it("父树脱离后清理一次，已清理 DOM 再插回会重新渲染", async () => {

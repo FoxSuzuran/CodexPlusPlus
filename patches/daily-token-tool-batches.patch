@@ -1,0 +1,206 @@
+diff --git a/market-codex-daily-token-usage.js b/market-codex-daily-token-usage.js
+index 24c5bc5b8..826b96ccf 100644
+--- a/market-codex-daily-token-usage.js
++++ b/market-codex-daily-token-usage.js
+@@ -11,7 +11,7 @@
+   "use strict";
+
+   const VERSION = "1.4.19";
+-  const CAPTURE_REVISION = "host-daily-v4";
++  const CAPTURE_REVISION = "host-daily-v5";
+   const API_KEY = "__codexDailyTokenUsage";
+   const SOURCE_API_KEY = "__codexTokenUsage";
+   const STORAGE_KEY = "__codexDailyTokenUsageV1";
+@@ -1079,13 +1079,11 @@
+     if (!event) return false;
+
+     const now = Number.isFinite(event.timestamp) ? event.timestamp : Date.now();
+-    cleanupRecentToolCallKeys(now);
+     const persistedEventKey = toolCallEventKey(event);
+     const dedupeKey =
+       persistedEventKey ||
+       `${event.kind}|${event.namespace}|${event.name}|${event.source}|${Math.floor(now / TOOL_CALL_DEDUPE_WINDOW_MS)}`;
+-    if (recentToolCallKeys.has(dedupeKey)) return false;
+-    recentToolCallKeys.set(dedupeKey, now);
++    if (seenToolCallKey(dedupeKey, now)) return false;
+
+     const dateKey = getDateKey(now);
+     const day = state.days[dateKey] || { turns: {}, updatedAt: 0 };
+@@ -1990,24 +1988,28 @@
+     return { dateKey: clampDateKey(dateKey), size: blob.size, type: blob.type };
+   }
+
+-  const recentCaptureKeys = new Map();
+-  const recentToolCallKeys = new Map();
+-
+-  function cleanupRecentCaptureKeys(now = Date.now()) {
+-    for (const [key, timestamp] of recentCaptureKeys) {
+-      if (now - timestamp > CAPTURE_DEDUPE_WINDOW_MS * 4) {
+-        recentCaptureKeys.delete(key);
++  // 事件时间可以乱序。最早一条尚未过期时，整批记录都无需遍历。
++  function createRecentKeyFilter(windowMs) {
++    const keys = new Map();
++    const lifetime = windowMs * 4;
++    let oldest = Infinity;
++    return (key, now) => {
++      if (now - oldest > lifetime) {
++        oldest = Infinity;
++        for (const [id, timestamp] of keys) {
++          if (now - timestamp > lifetime) keys.delete(id);
++          else if (timestamp < oldest) oldest = timestamp;
++        }
+       }
+-    }
++      if (keys.has(key)) return true;
++      keys.set(key, now);
++      if (now < oldest) oldest = now;
++      return false;
++    };
+   }
+
+-  function cleanupRecentToolCallKeys(now = Date.now()) {
+-    for (const [key, timestamp] of recentToolCallKeys) {
+-      if (now - timestamp > TOOL_CALL_DEDUPE_WINDOW_MS * 4) {
+-        recentToolCallKeys.delete(key);
+-      }
+-    }
+-  }
++  const seenCaptureKey = createRecentKeyFilter(CAPTURE_DEDUPE_WINDOW_MS);
++  const seenToolCallKey = createRecentKeyFilter(TOOL_CALL_DEDUPE_WINDOW_MS);
+
+   function requestUrl(input) {
+     if (typeof input === "string") return input;
+@@ -2473,13 +2475,11 @@
+         model: candidate.model || modelForConversationKey(threadId)?.model || previous.model };
+       source += ":app-server";
+     }
+-    cleanupRecentCaptureKeys(now);
+     const signature = usageSignature(candidate.usage);
+     const dedupeKey = candidate.id
+       ? `id:${candidate.id}|${signature}`
+       : `near:${signature}|${Math.floor(now / CAPTURE_DEDUPE_WINDOW_MS)}`;
+-    if (recentCaptureKeys.has(dedupeKey)) return false;
+-    recentCaptureKeys.set(dedupeKey, now);
++    if (seenCaptureKey(dedupeKey, now)) return false;
+
+     const conversationKey = normalizeConversationKey(candidate.conversationKey || currentConversationIdFromDom());
+     const isCumulative = candidate.cumulative === true;
+@@ -5607,7 +5607,7 @@
+   }
+
+   function scheduleMountRoot() {
+-    if (destroyed || layoutRaf) return;
++    if (destroyed || layoutRaf || document.visibilityState === "hidden") return;
+     const run = () => {
+       layoutRaf = 0;
+       mountRoot();
+@@ -5616,7 +5616,7 @@
+   }
+
+   function scheduleDomToolScan(delayMs = 120) {
+-    if (destroyed || domToolScanTimer) return;
++    if (destroyed || domToolScanTimer || document.visibilityState === "hidden") return;
+     domToolScanTimer = window.setTimeout(() => {
+       domToolScanTimer = null;
+       if (document.visibilityState === "hidden") return;
+@@ -5768,7 +5768,7 @@
+   }
+
+   function mountRoot() {
+-    if (!root || destroyed || !document.body) return;
++    if (!root || destroyed || !document.body || document.visibilityState === "hidden") return;
+     const previewOpen = isImagePreviewOpen();
+     if (root.hidden !== previewOpen) root.hidden = previewOpen;
+     if (previewOpen) {
+@@ -6056,14 +6056,9 @@
+     if (pollTimer) window.clearInterval(pollTimer);
+     if (midnightTimer) window.clearTimeout(midnightTimer);
+     if (historyBackfillTimer) window.clearTimeout(historyBackfillTimer);
+-    if (domToolScanTimer) window.clearTimeout(domToolScanTimer);
++    cancelDomWork();
+     if (closeTimer) window.clearTimeout(closeTimer);
+     if (shareFeedbackTimer) window.clearTimeout(shareFeedbackTimer);
+-    if (layoutRaf) {
+-      if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(layoutRaf);
+-      else window.clearTimeout(layoutRaf);
+-      layoutRaf = 0;
+-    }
+     observer?.disconnect();
+     resizeObserver?.disconnect();
+     resizeObservedNodes.clear();
+@@ -6185,7 +6180,7 @@
+
+   function changesChromeLayout(record) {
+     const target = record.target;
+-    if (record.attributeName === "data-app-shell-active-page") return true;
++    if (record.attributeName === "data-app-shell-active-page" || record.attributeName === "data-image-preview-toolbar") return true;
+     if (target.closest?.(INACTIVE_PAGE_SELECTOR)) return false;
+     // 会话行和回合的高度变化无需重新扫描标题栏。弹出菜单、弹窗和图片预览仍走原路径。
+     if (target.closest?.('[data-app-action-sidebar-thread-id], [data-virtualized-turn]')
+@@ -6202,17 +6197,36 @@
+   }
+
+   function changesDomTools(record) {
++    if (record.type === "attributes" && record.attributeName !== "data-testid"
++        && record.attributeName !== "data-app-shell-active-page"
++        && record.attributeName !== "data-above-composer-conversation-id") return false;
+     const target = record.target;
+     if (target.closest?.(INACTIVE_PAGE_SELECTOR)) return false;
+     if (record.attributeName === "data-app-shell-active-page" || record.attributeName === "data-above-composer-conversation-id") return true;
+     if (record.attributeName === "data-testid") return !!target.matches?.(DOM_TOOL_SELECTOR);
+-    if (record.type === "attributes" || target.closest?.(DOM_TOOL_SELECTOR)) return false;
++    if (target.closest?.(DOM_TOOL_SELECTOR)) return false;
+     return Array.prototype.some.call(record.addedNodes, (node) =>
+       node.matches?.(DOM_TOOL_SELECTOR) || node.querySelector?.(DOM_TOOL_SELECTOR));
+   }
+
++  function cancelDomWork() {
++    if (domToolScanTimer) {
++      window.clearTimeout(domToolScanTimer);
++      domToolScanTimer = null;
++    }
++    if (layoutRaf) {
++      if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(layoutRaf);
++      else window.clearTimeout(layoutRaf);
++      layoutRaf = 0;
++    }
++  }
++
+   function onVisibilityChange() {
+-    if (document.visibilityState === "hidden") return;
++    if (document.visibilityState === "hidden") {
++      cancelDomWork();
++      return;
++    }
++    scheduleMountRoot();
+     hostNextActive = 0;
+     scheduleDomToolScan(0);
+     pollHostUsage();
+@@ -6229,17 +6243,22 @@
+     refresh();
+
+     observer = new MutationObserver((records) => {
+-      const external = records.filter((record) => !root?.contains(record.target) && !panel?.contains(record.target)
+-        && !record.target.closest?.('[contenteditable="true"], textarea'));
+-      if (external.some(changesChromeLayout)) scheduleMountRoot();
+-      if (external.some(changesDomTools)) scheduleDomToolScan();
++      if (document.visibilityState === "hidden") return;
++      // 待执行的任务读取最新 DOM，同一批变更仅查找到两个任务都已排队为止。
++      for (const record of records) {
++        if (layoutRaf && domToolScanTimer) break;
++        const target = record.target;
++        if (root?.contains(target) || panel?.contains(target) || target.closest?.('[contenteditable="true"], textarea')) continue;
++        if (!layoutRaf && changesChromeLayout(record)) scheduleMountRoot();
++        if (!domToolScanTimer && changesDomTools(record)) scheduleDomToolScan();
++      }
+     });
+     observer.observe(document.documentElement, {
+       childList: true,
+       subtree: true,
+       attributes: true,
+       attributeFilter: ["aria-hidden", "class", "data-state", "hidden", "inert", "style",
+-        "data-app-shell-active-page", "data-above-composer-conversation-id", "data-testid"],
++        "data-app-shell-active-page", "data-above-composer-conversation-id", "data-testid", "data-image-preview-toolbar"],
+     });
+     document.addEventListener("pointerdown", handleDocumentPointerDown, true);
+     window.addEventListener("resize", handleWindowResize);

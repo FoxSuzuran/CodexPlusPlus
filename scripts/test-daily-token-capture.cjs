@@ -346,6 +346,46 @@ test("100 tool cards in one turn use one lookup and keep independent identities"
   assert.equal(queries, 1);
 });
 
+test("daily deduplication preserves expiry boundaries and out-of-order timestamps", () => {
+  const model = new Map();
+  const script = source.replace("    __test: {", "    __test: { createRecentKeyFilter,");
+  const seen = fixture("{}", "application/json", script).api.__test.createRecentKeyFilter(3000);
+  function check(key, now) {
+    for (const [id, time] of model) if (now - time > 12000) model.delete(id);
+    const duplicate = model.has(key);
+    if (!duplicate) model.set(key, now);
+    assert.equal(seen(key, now), duplicate, `${key} at ${now}`);
+  }
+  check("first", 20000);
+  check("earlier", 1000);
+  check("earlier", 13000);
+  check("earlier", 13001);
+  check("first", 32000);
+  check("first", 32001);
+  for (let i = 0; i < 5000; i++) {
+    check(`key-${i % 89}`, 40000 + 57 * i - ((i * 131) % 15000));
+  }
+});
+
+test("replaying a large tool batch skips expiry walks and preserves the event count", () => {
+  const script = source.replace("    const keys = new Map();", `    const keys = new Map();
+    keys[Symbol.iterator] = function* () {
+      window.visited = (window.visited || 0) + keys.size;
+      yield* this.entries();
+    };`);
+  assert.notEqual(script, source);
+  const { api, window } = fixture("{}", "application/json", script);
+  const t = Date.now();
+  const record = (id, timestamp) => api.__test.recordToolCall({ name: "exec_command", id, timestamp });
+  for (let i = 0; i < 1024; i++) assert.equal(record(`call-${i}`, t), true);
+  for (let i = 0; i < 1024; i++) assert.equal(record(`call-${i}`, t + 12000), false);
+  assert.equal(window.visited || 0, 0);
+  assert.equal(record("next", t + 12001), true);
+  assert.equal(window.visited, 1024);
+  const days = Object.values(api.__test.getRawState().days);
+  assert.equal(days.reduce((sum, day) => sum + Object.keys(day.toolEvents).length, 0), 1025);
+});
+
 test("host notifications are coalesced and a background session can finish while the active one is idle", async () => {
   const f = fixture(), reads = [], sessions = ["a", "b"].map(id => ({ id, updatedAt: Date.now() }));
   let input = 10;

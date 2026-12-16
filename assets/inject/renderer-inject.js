@@ -44439,6 +44439,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       .codex-plus-ui-slot{display:flex;flex-direction:column;gap:6px;min-width:0}
       /* 异步渲染前的空插槽不占间距；:has() 不能嵌套。 */
       .codex-plus-ui-slot:not(:has(> .codex-plus-ui-slot-item:not(:empty))){display:none}
+      .codex-plus-ui-slot:has(> .codex-plus-ui-slot-item:only-child > [data-hidden="true"]:only-child){display:none}
       .codex-plus-ui-slot-item:has(> [data-hidden="true"]:only-child){display:none}
       .codex-plus-ui-slot-item:empty{display:none}
       [data-codex-plus-ui-slot="composer.above"]{margin:0 0 8px}
@@ -44726,6 +44727,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     "activity.after",
   ];
   const codexPlusUiSlotVersions = new Map();
+  const codexPlusComposerStatusSlots = new Set(["composer.above", "composer.below"]);
   // 只为资源撤销保留挂载记录；渲染位置仍现查 DOM，不复用这些节点。
   const codexPlusUiSlotCleanups = new Map();
 
@@ -44735,6 +44737,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       if (!nodes) {
         nodes = [];
         for (const node of document.querySelectorAll(selector)) {
+          if (codexPlusComposerStatusSlots.has(slot) && node.closest?.('[data-app-shell-active-page="false"]')) continue;
           if (!isExtensionUiNode(node) && visibleElement(node)) nodes.push(node);
         }
         batch?.set(selector, nodes);
@@ -44883,11 +44886,23 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function pruneRemovedCodexPlusUiSlots(mutations) {
     if (!codexPlusUiSlotsRendered && !codexPlusUiSlotCleanups.size) return false;
     const repairs = new Map();
+    let restoreComposer = false;
     for (const mutation of mutations || []) {
+      // 回切缓存页不会新增输入框。首帧前恢复上下插槽，避免等到 200 ms 后才改变消息区高度。
+      if (!restoreComposer && !document.hidden) {
+        const target = mutation.target;
+        if (mutation.attributeName === "data-app-shell-active-page") {
+          restoreComposer = target.getAttribute(mutation.attributeName) === "true"
+            && !!target.querySelector("[data-codex-composer-root]");
+        } else if (mutation.previousSibling?.hasAttribute?.("data-composer-surface-variant")) {
+          const node = mutation.addedNodes?.[0];
+          restoreComposer = !!node?.hasAttribute?.("data-codex-plus-ext") && !node.hasAttribute("data-codex-plus-ui-slot");
+        }
+      }
       for (const node of mutation.removedNodes || []) {
         if (node.nodeType !== 1 || node.isConnected) continue;
         const containers = node.matches?.("[data-codex-plus-slot-item]") ? [node] : [];
-        containers.push(...node.querySelectorAll("[data-codex-plus-slot-item]"));
+        if (node.childElementCount !== 0) containers.push(...node.querySelectorAll("[data-codex-plus-slot-item]"));
         containers.forEach(codexPlusRunSlotCleanup);
         // 原生只删了插槽、锚点还在时补回；整块页面离开不为旧插槽另排扫描。
         const parent = mutation.target;
@@ -44898,6 +44913,13 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           if (!repairs.has(slot)) repairs.set(slot, new Set());
           repairs.get(slot).add(node.hasAttribute("data-codex-plus-ui-slot") ? parent : parent.parentElement);
         }
+      }
+    }
+    if (restoreComposer) {
+      for (const item of codexPlusRegistry.slots.values()) {
+        if (!codexPlusComposerStatusSlots.has(item.slot)) continue;
+        refreshCodexPlusUiSlots(codexPlusComposerStatusSlots);
+        break;
       }
     }
     for (const [slot, parents] of repairs) {

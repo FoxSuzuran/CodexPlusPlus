@@ -13,8 +13,8 @@
    * 完整 turn 记录，只在进入会话和收到 `turn/completed` 时读取一次 `/thread-usage-history`，
    * 不参与秒级轮询。
    *
-   * 节点放进公开插槽 composer.below 给的容器（输入框下方、卡片外）；没有插槽容器时紧跟在
-   * 输入卡片（[data-composer-surface-variant]）之后。旧版 Codex 没有这个属性，退回旧类名或输入框所在的 form，
+   * 节点放进公开插槽 composer.below 给的容器（输入框下方、卡片外）；插槽就绪前挂在同一输入框根节点。
+   * 旧版 Codex 没有 [data-composer-surface-variant]，退回旧类名或输入框所在的 form，
    * 会话 id 退回 Codex++ 认的当前会话，挂不上时写诊断日志（issue #2753）。
    * 节点带 data-codex-plus-ext，扫描调度器会把它排除在
    * 自喂循环之外（issue #1960）。
@@ -303,12 +303,12 @@
    * 可见 assistant 自己的 conversation id 是当前对话最直接的标识。
    */
   function codexPlusUsageVisibleConversationId() {
-    const nodes = [...(document.querySelectorAll?.("[data-response-annotation-conversation]") || [])]
-      .filter((node) => codexPlusUsageVisible(node))
-      .reverse();
-    for (const node of nodes) {
+    const nodes = document.querySelectorAll?.("[data-response-annotation-conversation]") || [];
+    // 只需最新可见的有效会话。不要为回退查找测量缓存页和所有历史消息。
+    for (let index = nodes.length - 1; index >= 0; index--) {
+      const node = nodes[index];
       const id = codexPlusUsageValidThreadId(node.getAttribute("data-response-annotation-conversation"));
-      if (id) return id;
+      if (id && !node.closest?.('[data-app-shell-active-page="false"]') && codexPlusUsageVisible(node)) return id;
     }
     return "";
   }
@@ -456,7 +456,7 @@
 
   /**
    * 状态栏放在哪：main.js 经公开的 composer.below 插槽登记了容器时放进卡片所在输入框的那个容器，
-   * 否则（插槽还没画出来、旧版页面）紧跟在输入卡片后面。
+   * 插槽尚未挂载时也留在其父层，避免临时撑高原生输入卡片、触发消息区重新测量。
    */
   function codexPlusUsageSlotHost(card) {
     const root = card?.closest?.("[data-codex-composer-root]");
@@ -464,7 +464,7 @@
     for (const container of codexPlusUsageState.slotHosts || []) {
       if (container.isConnected && root.contains(container)) return container;
     }
-    return null;
+    return root;
   }
 
   function codexPlusUsageNodePlaced(node, card) {
@@ -496,7 +496,7 @@
     if (node) {
       // 只切属性、不摘节点：新会话在第一条 token 事件写出前会反复走空数据路径，
       // 每秒增删一次节点既浪费又会让 Codex 的 MutationObserver 空转。
-      node.dataset.hidden = "true";
+      if (node.dataset.hidden !== "true") node.dataset.hidden = "true";
     }
     codexPlusUsageState.lastFingerprint = "";
   }
@@ -872,23 +872,21 @@
     codexPlusUsageState.badgesDirty = false;
     const bundle = codexPlusUsageState.turnUsage.get(threadId);
     const byTurn = bundle?.byTurn instanceof Map ? bundle.byTurn : new Map();
-    const rows = [...scope.querySelectorAll(".turn-action-controls")]
-      .filter((row) => row.querySelector("[data-assistant-message-sent-time]")
-        || row.closest("[data-local-conversation-final-assistant]"));
-    const rowTurns = new Map();
+    const rows = [];
     const latestByTurn = new Map();
-    for (const row of rows) {
+    for (const row of scope.querySelectorAll(".turn-action-controls")) {
+      const time = row.querySelector("[data-assistant-message-sent-time]");
+      if (!time && !row.closest("[data-local-conversation-final-assistant]")) continue;
       const turnId = row.closest("[data-content-search-turn-key]")
         ?.getAttribute("data-content-search-turn-key")
         || row.closest("[data-response-update-turn]")
           ?.getAttribute("data-response-update-turn")
         || "";
-      rowTurns.set(row, turnId);
+      rows.push({ row, time, turnId });
       if (turnId) latestByTurn.set(turnId, row);
     }
     const text = codexPlusUsageText();
-    for (const row of rows) {
-      const turnId = rowTurns.get(row) || "";
+    for (const { row, time, turnId } of rows) {
       const isLatestRow = turnId ? latestByTurn.get(turnId) === row : false;
       const usage = isLatestRow ? byTurn.get(turnId)?.usage : null;
       const badges = [...row.querySelectorAll("[data-codex-plus-turn-usage]")];
@@ -904,7 +902,6 @@
         badge.dataset.codexPlusTurnUsage = turnId;
         badge.setAttribute("role", "note");
       }
-      const time = row.querySelector("[data-assistant-message-sent-time]");
       if (badge.parentElement !== row || badge.nextElementSibling !== time) {
         row.insertBefore(badge, time || null);
       }
@@ -1067,7 +1064,7 @@
   }
 
   function codexPlusUsageSchedule(delay) {
-    if (!codexPlusUsageState.running) return;
+    if (!codexPlusUsageState.running || document.hidden) return;
     clearTimeout(codexPlusUsageState.timer);
     codexPlusUsageState.timer = window.setTimeout(codexPlusUsageTick, delay);
   }
@@ -1166,8 +1163,16 @@
     const selector = `[data-codex-composer-root], ${codexPlusUsageCardSelector}, [data-above-composer-conversation-id], ${codexPlusUsageLegacyCardSelector}`;
     const badgeTargets = ".turn-action-controls, [data-assistant-message-sent-time], [data-codex-plus-turn-usage]";
     codexPlusUsageState.observer = new MutationObserver((records) => {
+      if (document.hidden) {
+        codexPlusUsageState.badgesDirty = true;
+        return;
+      }
       let relevant = false;
       for (const record of records) {
+        if (relevant && codexPlusUsageState.badgesDirty) break;
+        // 高频文字增量与操作栏、输入框无关，跳过沿祖先查找。
+        if (record.type === "childList" && record.addedNodes.length + record.removedNodes.length === 1
+            && (record.addedNodes[0] || record.removedNodes[0]).nodeType === 3) continue;
         if (record.target?.closest?.("[data-codex-plus-ext]")) continue;
         if (record.attributeName === "data-app-shell-active-page") {
           relevant = codexPlusUsageState.badgesDirty = true;
@@ -1257,11 +1262,8 @@
       codexPlusUsageSchedule(codexPlusUsageIdleIntervalMs);
       return;
     }
-    // 页面不可见时不拉数据，但保留轮询，切回来下一拍就会刷新。
-    if (document.hidden) {
-      codexPlusUsageSchedule(codexPlusUsageIdleIntervalMs);
-      return;
-    }
+    // 恢复前台由 visibilitychange 立即定位并重新拉取。
+    if (document.hidden) return;
     // 同一会话的消息角标在轮询返回后补挂，避免一次读数前后各遍历一次消息。
     const placement = codexPlusUsageSyncPlacement(false);
     if (!placement) {
@@ -1288,10 +1290,7 @@
       }
     }
     if (!codexPlusUsageState.running) return;
-    if (document.hidden) {
-      codexPlusUsageSchedule(codexPlusUsageIdleIntervalMs);
-      return;
-    }
+    if (document.hidden) return;
     codexPlusUsageRemember(threadId, update);
     if (codexPlusUsageState.threadId !== threadId) return;
     const current = codexPlusUsageSyncPlacement();
@@ -1324,6 +1323,7 @@
     codexPlusUsageState.running = true;
     codexPlusUsageInstallStyle();
     if (!codexPlusUsageState.observer) codexPlusUsageObserve();
+    document.addEventListener?.("visibilitychange", codexPlusUsageVisibilityChanged);
     codexPlusUsageSyncDom();
     codexPlusUsageSchedule(600);
   }
@@ -1334,8 +1334,21 @@
     codexPlusUsageSchedule(0);
   }
 
+  function codexPlusUsageVisibilityChanged() {
+    if (!codexPlusUsageState.running) return;
+    if (!document.hidden) {
+      syncCodexPlusUsageStatusLine();
+      return;
+    }
+    cancelAnimationFrame(codexPlusUsageState.placementFrame);
+    codexPlusUsageState.placementFrame = 0;
+    clearTimeout(codexPlusUsageState.timer);
+    codexPlusUsageState.timer = 0;
+  }
+
   function stopCodexPlusUsageStatusLine() {
     codexPlusUsageState.running = false;
+    document.removeEventListener?.("visibilitychange", codexPlusUsageVisibilityChanged);
     clearTimeout(codexPlusUsageState.timer);
     codexPlusUsageState.timer = 0;
     codexPlusUsageState.observer?.disconnect();

@@ -129,6 +129,8 @@ function functions(source, names) {
       composer.append(status);
       let callback, layouts = 0, toolScans = 0;
       const MutationObserver = class { constructor(fn) { callback = fn; } };
+      // Count requested callbacks independently. The full-browser test also exercises pending work.
+      const layoutRaf = 0, domToolScanTimer = null;
       const scheduleMountRoot = () => { layouts++; };
       const scheduleDomToolScan = () => { toolScans++; };
       eval(`let observer;${script}`);

@@ -16,7 +16,7 @@ function inputs(dir) {
   };
 }
 
-async function replay(browser, before, sources, format = "normal") {
+async function replay(browser, before, sources, format = "normal", priorRelease = false) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
@@ -50,7 +50,7 @@ async function replay(browser, before, sources, format = "normal") {
       const clear = id => timers.delete(id);
       const clock = { setTimeout:set, setInterval:set, clearTimeout:clear, clearInterval:clear };
       Object.defineProperty(document, "hidden", {get: () => hidden});
-      const engine = new Function("codexPlusRegistry", "visibleElement", `
+      const engine = slots && new Function("codexPlusRegistry", "visibleElement", `
         const codexPlusExtensionItems = map => Array.from(map.values());
         const markCodexPlusExtensionNode = node => node.dataset.codexPlusExt = "slot-test";
         const isExtensionUiNode = node => !!node.closest("[data-codex-plus-ext]");
@@ -75,13 +75,15 @@ async function replay(browser, before, sources, format = "normal") {
       const plus = {extension:fn=>fn(ctx), currentSession:()=>({id:"thread-0"}), currentSessionId:()=>"thread-0"};
       const load = (source, expose) => new Function("codexPlus","window","setTimeout","clearTimeout",source+"\nreturn "+expose)(
         plus, clock, set, clear);
-      const meter = load(usage, `({state:codexPlusUsageState,sync:codexPlusUsageSyncDom,
+      const meter = engine && load(usage, `({state:codexPlusUsageState,sync:codexPlusUsageSyncDom,
         visibleId:codexPlusUsageVisibleConversationId, id:codexPlusUsageStatusLineId})`);
-      load(proxy, "codexPlusProxyStatusState");
-      engine.refresh();
-      const observer = new MutationObserver(records => engine.prune(records));
-      observer.observe(document.body, {childList:true,subtree:true,attributes:true,
-        attributeFilter:["data-app-shell-active-page","data-codex-composer-root"]});
+      const observer = engine && new MutationObserver(records => engine.prune(records));
+      if (engine) {
+        load(proxy, "codexPlusProxyStatusState");
+        engine.refresh();
+        observer.observe(document.body, {childList:true,subtree:true,attributes:true,
+          attributeFilter:["data-app-shell-active-page","data-codex-composer-root"]});
+      }
       const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve(performance.now())));
       await frame();
       const pages = [...document.querySelectorAll("main")];
@@ -105,25 +107,30 @@ async function replay(browser, before, sources, format = "normal") {
         await Promise.resolve();
         lookup.push(performance.now()-start);
         intervals.push((await frame())-start);
-        const slot = '[data-codex-plus-ui-slot="composer.below"] #'+meter.id;
-        if (current.querySelector(slot)) initial.beforePaint++;
+        const slot = meter && '[data-codex-plus-ui-slot="composer.below"] #'+meter.id;
+        if (slot && current.querySelector(slot)) initial.beforePaint++;
         const top = pane.querySelector("[data-codex-composer-root]");
         const first = top.getBoundingClientRect().height;
         measured = 0;
-        engine.refresh();
+        engine?.refresh();
         initial.remeasure += measured;
         await frame();
         const delta = Math.abs(first-top.getBoundingClientRect().height);
         if (delta>.1) initial.lateShift++;
         initial.maxShift = Math.max(initial.maxShift, delta);
         initial.switches++;
+        check(document.activeElement === editor, "lost focus");
+        if (!engine) {
+          check(!document.querySelector("[data-codex-plus-ui-slot]"), "slot in control page");
+          continue;
+        }
         check(current.querySelector(slot), "late slot");
         check(!prior.querySelector("[data-codex-plus-ui-slot]"), "old slot");
-        check(document.activeElement === editor, "lost focus");
         check(meter.state.threadId === "thread-"+(i%pages.length), "wrong thread");
       }
       initial.switchFrameMs = summary(intervals);
       initial.focusAndObserversMs = summary(lookup);
+      if (!engine) return { ...initial, control:true };
       const host = pages[0].querySelector('[data-codex-plus-ui-slot="composer.above"]');
       const info = document.createElement("div");
       info.dataset.hidden="true";
@@ -161,7 +168,12 @@ async function replay(browser, before, sources, format = "normal") {
     }, sources);
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({before, format, ...stats}));
-    if (before) {
+    if (stats.control) {
+      assert.equal(sources.control, true);
+      assert.equal(stats.switches, 20);
+      assert.equal(stats.lateShift, 0);
+      assert.equal(stats.beforePaint, 0);
+    } else if (before && !priorRelease) {
       assert.equal(stats.lookupReads, 250);
       assert.equal(stats.hiddenTimers, 3);
       assert.ok(stats.lateShift > 0 && stats.beforePaint < 20);
@@ -171,7 +183,7 @@ async function replay(browser, before, sources, format = "normal") {
       assert.equal(stats.lateShift, 0);
       assert.equal(stats.beforePaint, 20);
       assert.ok(stats.emptyHidden);
-      assert.equal(stats.resumed, 3);
+      assert.equal(stats.resumed, before ? 3 : 2, "check the number of resumed timers with no active request");
     }
   } finally { await page.close(); }
 }
@@ -179,11 +191,21 @@ async function replay(browser, before, sources, format = "normal") {
 (async () => {
   const browser = await chromium.launch({channel:"msedge",headless:true});
   try {
-    const baseline = process.env.SWITCH_BASELINE;
+    // SWITCH_BASELINE 对应修复前的旧版，SWITCH_2912_BASELINE 对应已修复首帧跳动的自用版。
+    const previous = process.env.SWITCH_2912_BASELINE;
+    const baseline = previous || process.env.SWITCH_BASELINE;
+    const control = process.env.SWITCH_CONTROL === "1";
     const formats = process.env.SWITCH_STRESS === "1" ? ["normal","spans","text"] : ["normal"];
     for (const format of formats) {
-      const order = !baseline ? [false] : formats.length === 1 ? [true,false] : [true,false,false,true];
-      for (const before of order) await replay(browser, before, inputs(before ? baseline : null), format);
+      // 相同页面、切换顺序和输入框聚焦，仅去掉插槽引擎以及两条状态栏。
+      if (control) {
+        for (const bare of [true,false,false,true]) {
+          await replay(browser, false, bare ? {control:true} : inputs(), format);
+        }
+        continue;
+      }
+      const order = !baseline ? [false] : !previous && formats.length === 1 ? [true,false] : [true,false,false,true];
+      for (const before of order) await replay(browser, before, inputs(before ? baseline : null), format, !!previous);
     }
   } finally { await browser.close(); }
 })().catch(error => {console.error(error);process.exitCode=1;});

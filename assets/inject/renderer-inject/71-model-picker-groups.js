@@ -644,7 +644,7 @@
    * 直接找挂在 popper 里、可见的 `[data-model-picker-view]`：菜单一关它就从 DOM 里
    * 消失，天然就是"开着/关着"的判据。同时排除宫格视图——宫格下折叠没有意义。
    */
-  function codexPlusModelPickerMenu() {
+  function codexPlusModelPickerCurrentList() {
     const roots = document.querySelectorAll("[data-model-picker-view]");
     for (const root of roots) {
       // 实测列表视图的值是 `simple`；只排除宫格。
@@ -653,8 +653,8 @@
       // （display:none），仍然连着 —— 那种情况不能当成关闭，否则回来时补丁已经
       // 被拆掉、要等一轮才重建，看上去就是"分组闪一下没了"。
       if (!root.isConnected) continue;
-      if (!codexPlusModelPickerListIn(root)) continue;
-      return root;
+      const list = codexPlusModelPickerListIn(root);
+      if (list) return list;
     }
     return null;
   }
@@ -2248,8 +2248,10 @@
    */
   function codexPlusModelPickerEscapeKeydown(event) {
     const state = codexPlusModelPickerGroupsState;
-    const list = state.activeList;
-    if (!list?.isConnected) return;
+    if (!state.hasActiveList) return;
+    const list = event.target?.closest?.("[data-codex-plus-model-groups]")
+      || event.target?.closest?.("[data-codex-plus-model-shell]")?.querySelector("[data-codex-plus-model-groups]");
+    if (!list?.isConnected || !state.observedLists.has(list)) return;
     const container = codexPlusModelPickerContainer(list);
     if (!container.contains(event.target)) return;
     const inSearch = !!event.target?.classList?.contains?.("codex-plus-model-search-input");
@@ -2323,7 +2325,8 @@
     header.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      const currentList = event.currentTarget.closest("[data-codex-plus-model-groups]") || codexPlusModelPickerGroupsState.activeList;
+      const currentList = event.currentTarget.closest("[data-codex-plus-model-groups]")
+        || event.currentTarget.closest("[data-codex-plus-model-shell]")?.querySelector("[data-codex-plus-model-groups]");
       if (!currentList?.isConnected) return;
       if (codexPlusModelPickerGroupsState.viewMode === "list") {
         const collapsed = codexPlusModelPickerGroupsState.collapsed;
@@ -2360,7 +2363,9 @@
     fav.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      const currentList = codexPlusModelPickerGroupsState.activeList || list;
+      const currentList = event.currentTarget.closest("[data-codex-plus-model-groups]")
+        || event.currentTarget.closest("[data-codex-plus-model-shell]")?.querySelector("[data-codex-plus-model-groups]");
+      if (!currentList?.isConnected) return;
       codexPlusModelPickerNavigate(currentList, codexPlusModelPickerFavScope);
     });
     const sep = codexPlusModelPickerElement("span", "codex-plus-model-rail-sep");
@@ -2722,7 +2727,7 @@
       return nodes.some((node) => node.nodeType === 1 && !node.closest?.(`[data-codex-plus-ext="${codexPlusModelPickerGroupsExtMark}"]`));
     });
     if (!changed) return false;
-    const list = codexPlusModelPickerList(codexPlusModelPickerMenu());
+    const list = codexPlusModelPickerCurrentList();
     if (!list) return false;
     const rows = codexPlusModelPickerRows(list);
     const groups = codexPlusModelPickerUniqueGroupIds(
@@ -2830,8 +2835,7 @@
       state.observer = null;
       return;
     }
-    const menu = codexPlusModelPickerMenu();
-    const list = menu ? codexPlusModelPickerList(menu) : null;
+    const list = codexPlusModelPickerCurrentList();
     if (!list) {
       codexPlusModelPickerReportUnrecognized();
       if (state.hasActiveList) {
@@ -2941,7 +2945,7 @@
       };
     },
     groupsFor: (container = document) => {
-      const list = codexPlusModelPickerList(container.querySelector?.('[data-model-picker-view]') ? container : codexPlusModelPickerMenu() || container);
+      const list = container === document ? codexPlusModelPickerCurrentList() : codexPlusModelPickerList(container);
       if (!list) return [];
       return codexPlusModelPickerUniqueGroupIds(
         codexPlusModelPickerGroups(codexPlusModelPickerRows(list)),
@@ -2954,9 +2958,13 @@
       clearTimeout(state.rescanTimer);
       document.removeEventListener("visibilitychange", codexPlusModelPickerVisibilityChanged);
       state.observer?.disconnect();
-      state.activeList?.removeEventListener("keydown", codexPlusModelPickerNavigationKeydown, true);
-      state.activeList?.removeEventListener("click", codexPlusModelPickerRecordClick, true);
-      state.activeList?.removeEventListener("pointerover", codexPlusModelPickerHoverRow, true);
+      document.querySelectorAll("[data-codex-plus-model-groups]").forEach((list) => {
+        list.removeEventListener("keydown", codexPlusModelPickerNavigationKeydown, true);
+        list.removeEventListener("click", codexPlusModelPickerRecordClick, true);
+        list.removeEventListener("pointerover", codexPlusModelPickerHoverRow, true);
+        list.removeAttribute(codexPlusModelPickerRecentsHookAttr);
+        list.removeAttribute(codexPlusModelPickerHoverHookAttr);
+      });
       window.removeEventListener("keydown", codexPlusModelPickerEscapeKeydown, true);
       state.observer = null;
       state.hasActiveList = false;

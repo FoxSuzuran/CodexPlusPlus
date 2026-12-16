@@ -1773,3 +1773,13 @@ html[data-dream-skin="active"] [role="dialog"] [data-testid="image-preview-dismi
 html[data-dream-skin="active"] [role="dialog"]:has([data-testid="image-preview-dismiss-area"] table) [data-testid="image-preview-dismiss-area"] [class~="bg-inherit"] {
   background: transparent !important;
 }
+
+/* Settings cards in the 2.9.13 shell lose their native inset and rounding. */
+html[data-dream-skin="active"] [data-settings-panel]
+  [class~="[[data-settings-panel]_&]:[--settings-row-padding-inline:0px]"] {
+  --settings-row-padding-inline: clamp(12px, 1rem, 20px) !important;
+}
+html[data-dream-skin="active"] [data-settings-panel]
+  [class~="group/settings"] .rounded-2xl.border[class~="[[data-settings-panel]_&]:rounded-none"] {
+  border-radius: var(--radius-2xl, 1rem) !important;
+}

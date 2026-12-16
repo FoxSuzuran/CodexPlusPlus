@@ -36,7 +36,7 @@ fn bundled_target_renderers_and_styles_match_verified_hashes() {
         ),
         (
             "assets/inject/upstream/dream-skin/windows/dream-skin.css",
-            "4812B8713BC9F52FE1CC90C4C78A5264A157196F8429D18FEB6F0A980569A170",
+            "0CFCFB0443A53107E16AD2A249447368FE275C2438B7661F6489DF062902EE77",
         ),
         (
             "assets/inject/upstream/dream-skin/macos/renderer-inject.js",
@@ -44,7 +44,7 @@ fn bundled_target_renderers_and_styles_match_verified_hashes() {
         ),
         (
             "assets/inject/upstream/dream-skin/macos/dream-skin.css",
-            "14F866B81D87D7986E6C843609B34A5A2C643F364BCA47D728C7CAE5B42DFCE1",
+            "2AD8B1701861FCD1620F34B772211484072B96BBA5E292047EAC76614100D285",
         ),
         (
             "assets/inject/upstream/cidala-tiger/windows/renderer-inject.js",

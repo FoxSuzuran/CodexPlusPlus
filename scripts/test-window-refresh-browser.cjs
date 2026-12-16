@@ -138,6 +138,17 @@ async function replay(browser, before, scripts, mixed) {
       }
       if (!before) {
         assert(!stats.heartbeatWrites && !stats.heartbeatPageQueries, "idle heartbeat");
+        const workspace = document.createElement("div");
+        workspace.setAttribute("data-app-shell-workspace", "");
+        workspace.innerHTML = `<div data-codex-plus-workspace-page class="codex-plus-page-overlay"><span data-codex-backend-status></span></div>`;
+        document.body.append(workspace);
+        document.documentElement.setAttribute("data-codex-plus-page-open", "");
+        backend.fail(3); backend.render();
+        assert(workspace.querySelector("span").dataset.status === "degraded", "workspace page heartbeat");
+        backend.fail(0); backend.render();
+        assert(workspace.querySelector("span").dataset.status === "ok", "workspace page recovery");
+        workspace.remove();
+        document.documentElement.removeAttribute("data-codex-plus-page-open");
         one("#navigation").id = "rail";
         one("#rail").innerHTML = '<span class="codex-plus-sidebar-nav-status"></span>';
         backend.render();

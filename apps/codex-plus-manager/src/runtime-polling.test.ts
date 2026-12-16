@@ -29,6 +29,7 @@ function harness(code: string) {
   const filterRef = { current: { model: "first" } };
   const context = {
     document, filterRef, filterArgs: filterRef.current, range: "all", agentScope: "all", modelFilter: "", autoRefresh: true,
+    sinceMs: null, usageRangeBounds: () => ({ sinceMs: null, untilMs: null }),
     USAGE_REFRESH_MS: 30_000, REQUEST_LOG_POLL_MS: 2000, REQUEST_LOG_LIMIT: 100, entries: [],
     t: (text: string) => text, errorText: String,
     isTauri: () => false,
@@ -82,7 +83,7 @@ test("request log filter changes supersede an older read and its error", async (
   page.filterRef.current = { model: "second" };
   const next = page.load();
   assert.equal(page.requests.length, 2);
-  assert.deepEqual(page.requests[1].args, { model: "second" });
+  assert.deepEqual({ ...(page.requests[1].args as object) }, { model: "second", sinceMs: null, untilMs: null });
   page.requests[1].resolve({ status: "ok", entries: ["new"], more: true, oldestMs: 1 });
   await next;
   const updates = page.updates.length;

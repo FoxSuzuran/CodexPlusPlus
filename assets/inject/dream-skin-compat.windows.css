@@ -1,5 +1,12 @@
 /* Personal Home composer geometry; keep task-route popovers unchanged. */
 html[data-dream-skin="active"] [data-codex-composer-root][data-composer-placement="home"]
+  [data-composer-home-utility-bar-position="above"] {
+  box-sizing: border-box;
+  width: 100% !important;
+  margin-inline: 0 !important;
+}
+
+html[data-dream-skin="active"] [data-codex-composer-root][data-composer-placement="home"]
   :is(.composer-surface-chrome, [class*="_ComposerLayoutRoot_"], [data-composer-surface-variant][data-composer-radius-variant]) {
   border-radius: 22px !important;
 }

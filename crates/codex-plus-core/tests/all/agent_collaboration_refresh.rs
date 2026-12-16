@@ -9,9 +9,11 @@ const vm = require('node:vm');
 const source = process.argv[1];
 const mode = process.argv[2];
 const uuid = '01a14973-0aa5-72a1-850f-79e8462acfc1';
-const names = ['list_agents','delegate_task','delegate_to_deepseek','delegate_to_claude_code','delegate_to_codex','delegate_to_antigravity','send_task','get_task','wait_task','list_tasks','cancel_task'];
+const creator = mode.startsWith('creator-');
+const service = creator ? 'codex_plus_extensions' : 'codex_plus_collaboration';
+const names = creator ? ['codexpp_extension_guide','codexpp_extension_read','codexpp_extension_write','codexpp_extension_publish_check'] : ['list_agents','delegate_task','delegate_to_deepseek','delegate_to_claude_code','delegate_to_codex','delegate_to_antigravity','send_task','get_task','wait_task','list_tasks','cancel_task'];
 const tools = Object.fromEntries(names.map(name => [name,{name,inputSchema:{type:'object'}}]));
-const item = runtimeStatus => ({name:'codex_plus_collaboration',runtimeStatus,tools,toolsError:null});
+const item = runtimeStatus => ({name:service,runtimeStatus,tools,toolsError:null});
 const key = ['mcp','servers','status','local','full'];
 const calls = [];
 const cacheCalls = [];
@@ -46,11 +48,16 @@ const client = {
       return {};
     }
     assert.equal(method,'mcpServerStatus/list');
-    assert.equal(params.serverName,'codex_plus_collaboration');
+    assert.equal(params.serverName,service);
     assert.equal(params.detail,'toolsAndAuthOnly');
     assert.equal(params.limit,100);
     if (mode==='status-error') throw new Error('FAKE_SECRET_STATUS must never escape');
     if (params.threadId) assert.equal(params.threadId,uuid);
+    if (params.threadId && mode==='creator-old') {
+      const old = {...tools};
+      delete old.codexpp_extension_publish_check;
+      return {data:[{...item('connected'),tools:old}]};
+    }
     return {data:[item(params.threadId ? mode==='thread-not-ready' ? 'starting' : 'connected' : null)]};
   },
   __codexPlusModelOriginalSendRequest() { throw new Error('Original methods must not be used'); },
@@ -97,7 +104,7 @@ if (mode==='wrong-fiber-client-first') {
 const document = {body:root,documentElement:{},getElementById:id=>id==='root'?root:null,createElement(){throw new Error('DOM mutation forbidden');}};
 const context = {window,document,Map,Set,Promise,JSON,Object,Array,Error,setTimeout,clearTimeout};
 (async()=>{
- const report=JSON.parse(await vm.runInNewContext(source,context,{timeout:1000}));
+ const report=JSON.parse(await vm.runInNewContext(`${source}(${JSON.stringify(service)})`,context,{timeout:1000}));
  if (['no-bridge','remote-host','mismatched-entry','disposed','getter-bound','resolver-throws','resolver-returns-disposed','resolver-returns-remote'].includes(mode)) {
    assert.equal(report.status,'unavailable'); assert.equal(report.reloadSucceeded,false); assert.equal(calls.length,0);
    assert.ok(!JSON.stringify(report).includes('FAKE_SECRET_RESOLVER'));
@@ -107,7 +114,7 @@ const context = {window,document,Map,Set,Promise,JSON,Object,Array,Error,setTime
    assert.equal(report.reloadSucceeded,true);
     assert.deepEqual(calls.map(call=>call[0]),['config/mcpServer/reload','mcpServerStatus/list']);
     assert.equal(calls[1][1].threadId,['no-thread','temporary-thread'].includes(mode)?undefined:uuid);
-    assert.equal(report.toolCount,mode==='status-error'?0:11);
+    assert.equal(report.toolCount,mode==='status-error'?0:mode==='creator-old'?3:names.length);
    if (mode==='missing-query-client') {
      assert.equal(report.status,'partial'); assert.equal(report.cacheRefreshed,false); assert.equal(report.toolsReady,true); assert.equal(cacheCalls.length,0);
      assert.equal(report.message,'本机 MCP 配置已整体重读，工具已就绪；未找到 QueryClient，无法刷新 MCP 列表缓存。');
@@ -133,7 +140,7 @@ const context = {window,document,Map,Set,Promise,JSON,Object,Array,Error,setTime
      assert.deepEqual(cacheCalls.map(call=>call[0]),['invalidate','refetch']);
      assert.equal(report.cacheRefreshed,true);
      assert.deepEqual(otherQuery.state.data,{keep:true});
-      if (mode==='thread-not-ready' || mode==='status-error') {
+      if (mode==='thread-not-ready' || mode==='status-error' || mode==='creator-old') {
        assert.equal(report.status,'partial'); assert.equal(report.threadVerified,false); assert.equal(report.toolsReady,false);
      } else {
        assert.equal(report.status,'ready'); assert.equal(report.toolsReady,true); assert.equal(report.threadVerified,!['no-thread','temporary-thread'].includes(mode));
@@ -159,6 +166,12 @@ fn fixture(mode: &str) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn creator_refresh_rejects_a_connected_thread_still_serving_the_old_tools() {
+    fixture("creator-ready");
+    fixture("creator-old");
 }
 
 #[test]

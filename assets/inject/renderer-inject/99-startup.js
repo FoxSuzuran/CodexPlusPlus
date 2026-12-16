@@ -17,6 +17,16 @@
   window.addEventListener("resize", window.__codexPlusResizeHandler);
   window.__codexSessionDeleteObserver?.disconnect();
   window.__codexSessionDeleteObserver = new MutationObserver((mutations) => {
+    // 工作区被直接卸载时可能没有下一页的路由标记。
+    if (window.__codexPlusPageLayoutTargets?.overlay?.isConnected === false) runScanStep(closeCodexPlusPage);
+    // 原生工作区也可能整块替换；新节点的初始属性不会产生属性变更事件。
+    if (mutations.some(({ attributeName, addedNodes }) =>
+      attributeName === "data-rail-home-visit" || attributeName === "data-app-shell-active-page" ||
+      Array.from(addedNodes).some((node) => node.nodeType === 1 &&
+        (node.matches(codexPlusNativeActivePage) ||
+          (node.childElementCount > 0 && node.querySelector(codexPlusNativeActivePage)))))) {
+      runScanStep(installCodexPlusPageNavigationCloseHandler);
+    }
     // 先同步藏起已删会话的重建行（首帧前生效，#2791），再按原规则排扫描。
     runScanStep(() => hideDeletedSessionRowsInMutations(mutations));
     // 挂载后的微任务内对齐阅读位置，避免等待轻量扫描期间先绘制原生恢复位置。
@@ -38,7 +48,7 @@
       // persisted UUID without replacing the DOM node. Re-scan those rows so the
       // action button and its delete reference are rebuilt from the canonical ID.
       attributes: true,
-      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id", "data-app-shell-active-page", "data-codex-composer-root", "data-model-picker-view"],
+      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id", "data-rail-home-visit", "data-app-shell-active-page", "data-codex-composer-root", "data-model-picker-view"],
     });
   };
   startSessionDeleteObserver();
@@ -49,6 +59,16 @@
   window.__codexSessionActionTriggerClickHandler = null;
   // 所有分片就绪后挂出扩展 API，再通知用户脚本启动。
   installCodexPlusBuiltinServices();
+  window.__codexPlusUserScripts.inventoryChanged = codexPlusRuntimeInventoryChanged;
+  window.__codexPlusUserScripts.publishedChanged = () => {
+    const { mine, community } = codexPlusExtensionSources;
+    mine.loading = mine.loaded = community.loaded = false;
+    clearCodexPlusExtensionReadmes();
+    codexPlusRuntimeInventoryChanged();
+    if (codexPlusActiveEntry() === "extensions" && codexPlusExtensionsFilter === "mine") {
+      void loadCodexPlusPublished(true);
+    }
+  };
   window.codexPlus = buildCodexPlusExtensionApi();
   window.dispatchEvent(new Event("codex-plus-extension-api-ready"));
   // 同页重复注入：已经在跑的用户脚本还挂在上一代内核上，请求一次重载把它们搬过来（只在不会整页刷新时才做，

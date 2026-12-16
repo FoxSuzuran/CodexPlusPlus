@@ -5,7 +5,7 @@
     {
       "file": "assets/inject/upstream/dream-skin/windows/dream-skin.css",
       "upstreamSha256": "6cd518f4f4a2a17ccb7f4bfcf03ecf73fb3f74e9d8f3c9788751aba06f46c828",
-      "sha256": "4812b8713bc9f52fe1cc90c4c78a5264a157196f8429d18feb6f0a980569a170"
+      "sha256": "0cfcfb0443a53107e16ad2a249447368fe275c2438b7661f6489df062902ee77"
     },
     {
       "file": "assets/inject/upstream/dream-skin/windows/renderer-inject.js",
@@ -15,7 +15,7 @@
     {
       "file": "assets/inject/upstream/dream-skin/macos/dream-skin.css",
       "upstreamSha256": "04c15844ddca795157e2dcf81f184d04798dc32895bc5eb3697660522bf7343e",
-      "sha256": "14f866b81d87d7986e6c843609b34a5a2c643f364bca47d728c7cae5b42dfce1"
+      "sha256": "2ad8b1701861fcd1620f34b772211484072b96bba5e292047eac76614100d285"
     },
     {
       "file": "assets/inject/upstream/dream-skin/macos/renderer-inject.js",

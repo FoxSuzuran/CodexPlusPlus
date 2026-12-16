@@ -28,6 +28,7 @@ for (const platform of ["windows", "macos"]) {
   const compatibility = platform === "windows" ? await read("assets/inject/dream-skin-compat.windows.css") : "";
   // Native sidebar sizing writes root.style; alpha already has its own stable marker.
   const css = baseCss.replaceAll('[style*="--ds-upload-panel-alpha:"]', '[data-dream-upload-alpha="true"]')
+    + "\n" + await read("assets/inject/dream-skin-settings-compat.css")
     + (compatibility ? `\n${compatibility}` : "");
   if (css.split(":has(*)").length !== 2 ||
       !css.includes("[data-app-shell-main-content-top-fade]:not(:has(*))")) {

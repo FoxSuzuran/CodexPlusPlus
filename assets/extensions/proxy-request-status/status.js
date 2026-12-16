@@ -30,6 +30,8 @@
     running: false,
     pollTimer: 0,
     tickTimer: 0,
+    identityObserver: null,
+    clock: null,
     lastFingerprint: "",
     requests: [],
     nowMs: Date.now(),
@@ -166,6 +168,8 @@
     if (node && node.dataset.idle) delete node.dataset.idle;
     codexPlusProxyStatusState.lastFingerprint = "";
     codexPlusProxyStatusState.shownThreadId = "";
+    codexPlusProxyStatusState.clock = null;
+    codexPlusProxyStatusStopTick();
   }
 
   /**
@@ -186,6 +190,7 @@
       return;
     }
     if (node.dataset.idle !== "true") node.dataset.idle = "true";
+    state.clock = null;
   }
 
   function codexPlusProxyStatusFormatDuration(ms) {
@@ -193,6 +198,38 @@
     const minutes = Math.floor(totalSeconds / 60);
     const seconds = totalSeconds % 60;
     return minutes > 0 ? `${minutes}m${String(seconds).padStart(2, "0")}s` : `${seconds}s`;
+  }
+
+  function codexPlusProxyStatusStopTick() {
+    const state = codexPlusProxyStatusState;
+    if (!state.tickTimer) return;
+    window.clearInterval(state.tickTimer);
+    state.tickTimer = 0;
+  }
+
+  function codexPlusProxyStatusTick() {
+    const state = codexPlusProxyStatusState;
+    if (!state.running || document.hidden) return;
+    state.nowMs = Date.now();
+    if (!state.requests.length) return codexPlusProxyStatusIdle();
+    // 只改正在显示的秒数。重新获取当前挂载点，切换会话、原生重建或旧布局都走完整校验。
+    const node = document.getElementById(codexPlusProxyStatusId);
+    const anchor = (node?.closest("[data-codex-plus-ui-slot]") || node)?.nextElementSibling;
+    if (!state.clock || !node?.isConnected || node.dataset.hidden !== "false" || node.dataset.idle ||
+        !anchor?.matches('[data-codex-composer-root][data-composer-placement="thread"]') ||
+        !anchor.closest('[data-app-shell-active-page="true"]') ||
+        codexPlusProxyStatusThreadId(anchor) !== state.shownThreadId) {
+      return codexPlusProxyStatusRender();
+    }
+    state.lastShownAtMs = state.nowMs;
+    const clock = state.clock;
+    const value = codexPlusProxyStatusFormatDuration(state.nowMs - clock.start);
+    if (value === clock.parts[clock.index]) return;
+    const label = node.querySelector(".codex-plus-proxy-meta")?.firstChild;
+    if (!label) return codexPlusProxyStatusRender();
+    clock.parts[clock.index] = value;
+    label.data = clock.parts.join(" · ");
+    state.lastFingerprint = "";
   }
 
   function codexPlusProxyStatusRender() {
@@ -238,6 +275,9 @@
     if (!node) return;
     codexPlusProxyStatusState.shownThreadId = threadId;
     codexPlusProxyStatusState.lastShownAtMs = codexPlusProxyStatusState.nowMs;
+    if (codexPlusProxyStatusState.pollTimer && !codexPlusProxyStatusState.tickTimer) {
+      codexPlusProxyStatusState.tickTimer = window.setInterval(codexPlusProxyStatusTick, codexPlusProxyStatusTickMs);
+    }
     const text = codexPlusProxyStatusText();
     const phase = String(request.phase || "");
     // 「请求避震」退避重试的次数（默认关闭，开着才会大于 0）。换了聚合成员、或改写请求后重发
@@ -260,6 +300,7 @@
     const meta = [];
     if (request.model) meta.push(String(request.model));
     const startedAtMs = Number(request.startedAtMs) || 0;
+    codexPlusProxyStatusState.clock = startedAtMs > 0 ? { start: startedAtMs, index: meta.length, parts: meta } : null;
     if (startedAtMs > 0) meta.push(codexPlusProxyStatusFormatDuration(codexPlusProxyStatusState.nowMs - startedAtMs));
     const estimated = Number(request.estimatedOutputTokens) || 0;
     if (phase === "generating" && estimated > 0) meta.push(`~${estimated > 999 ? `${(estimated / 1000).toFixed(1)}k` : estimated} tok`);
@@ -313,15 +354,19 @@
     } finally {
       codexPlusProxyStatusState.inFlight = false;
     }
-    if (codexPlusProxyStatusState.running) codexPlusProxyStatusRender();
+    if (codexPlusProxyStatusState.running) {
+      codexPlusProxyStatusState.nowMs = Date.now();
+      codexPlusProxyStatusRender();
+    }
   }
 
   function syncCodexPlusProxyStatusTimers() {
     if (!codexPlusProxyStatusState.running || document.hidden) {
       window.clearInterval(codexPlusProxyStatusState.pollTimer);
-      window.clearInterval(codexPlusProxyStatusState.tickTimer);
+      codexPlusProxyStatusStopTick();
       codexPlusProxyStatusState.pollTimer = 0;
-      codexPlusProxyStatusState.tickTimer = 0;
+      codexPlusProxyStatusState.identityObserver?.disconnect();
+      codexPlusProxyStatusState.identityObserver = null;
       return;
     }
     if (codexPlusProxyStatusState.pollTimer) return;
@@ -330,10 +375,19 @@
       () => void codexPlusProxyStatusRefresh(),
       codexPlusProxyStatusPollMs,
     );
-    codexPlusProxyStatusState.tickTimer = window.setInterval(() => {
-      codexPlusProxyStatusState.nowMs = Date.now();
-      codexPlusProxyStatusRender();
-    }, codexPlusProxyStatusTickMs);
+    // 其他会话仍在回复时无需运行秒表，原生切页标记变化后立即重判归属。
+    if (document.body && typeof MutationObserver === "function") {
+      const state = codexPlusProxyStatusState;
+      state.identityObserver = new MutationObserver(() => {
+        if (!state.running || document.hidden || !state.requests.length) return;
+        state.nowMs = Date.now();
+        codexPlusProxyStatusRender();
+      });
+      state.identityObserver.observe(document.body, {
+        subtree: true, attributes: true,
+        attributeFilter: ["data-app-shell-active-page", "data-above-composer-conversation-id", "data-composer-placement"],
+      });
+    }
     void codexPlusProxyStatusRefresh();
   }
 
@@ -353,6 +407,8 @@
     document.removeEventListener?.("visibilitychange", syncCodexPlusProxyStatusTimers);
     syncCodexPlusProxyStatusTimers();
     codexPlusProxyStatusState.requests = [];
+    codexPlusProxyStatusState.clock = null;
+    codexPlusProxyStatusState.shownThreadId = "";
     document.getElementById(codexPlusProxyStatusId)?.remove();
     codexPlusProxyStatusState.lastFingerprint = "";
     document.getElementById(codexPlusProxyStatusStyleId)?.remove();

@@ -96,13 +96,13 @@ function functions(script) {
       <div data-above-composer-conversation-id="local:thread-fixture"></div>
       <div data-composer-surface-variant><textarea></textarea></div></div></div>`);
     const proxyStatus = await page.evaluate(async script => {
-      const intervals = [];
+      const intervals = new Map();
       let requests = [], rectReads = 0;
       const originalRect = Element.prototype.getBoundingClientRect;
       Element.prototype.getBoundingClientRect = function () { rectReads++; return originalRect.call(this); };
       const scope = {
-        setInterval: callback => (intervals.push(callback), intervals.length),
-        clearInterval() {}, setTimeout: setTimeout.bind(window), clearTimeout: clearTimeout.bind(window),
+        setInterval(callback, delay) { intervals.set(delay, callback); return delay; },
+        clearInterval(id) { intervals.delete(id); }, setTimeout: setTimeout.bind(window), clearTimeout: clearTimeout.bind(window),
       };
       const runtime = new Function("window", "fetchRequests", script + `
         codexPlusProxyStatusHost.call = fetchRequests;
@@ -111,12 +111,13 @@ function functions(script) {
       `)(scope, async () => ({ status: "ok", requests }));
       const observer = new MutationObserver(() => {});
       observer.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
-      const tick = intervals[1];
+      const tick = () => intervals.get(500)?.();
       try {
         await new Promise(resolve => setTimeout(resolve, 0));
         await runtime.refresh();
         observer.takeRecords();
         const idleReads = rectReads;
+        if (intervals.has(500)) throw new Error("idle status starts its clock");
         for (let i = 0; i < 5; i++) tick();
         const idleWrites = observer.takeRecords().length;
         if (rectReads !== idleReads || idleWrites) throw new Error("idle proxy status scans layout or writes DOM");
@@ -125,6 +126,7 @@ function functions(script) {
         await runtime.refresh();
         let node = document.getElementById("codex-plus-proxy-request-status");
         if (!node || node.dataset.hidden === "true") throw new Error("active request is missing");
+        if (!intervals.has(500)) throw new Error("active status clock missing");
         observer.takeRecords();
         for (let i = 0; i < 5; i++) tick();
         if (observer.takeRecords().length) throw new Error("unchanged proxy status rewrites DOM");
@@ -143,6 +145,7 @@ function functions(script) {
           .setAttribute("data-above-composer-conversation-id", "local:other-thread");
         tick();
         if (node.dataset.hidden !== "true") throw new Error("request leaked into another conversation");
+        if (intervals.has(500)) throw new Error("background status clock still active");
         observer.takeRecords();
         for (let i = 0; i < 5; i++) tick();
         if (observer.takeRecords().length) throw new Error("hidden proxy status repeats attribute writes");

@@ -80,6 +80,7 @@ const installAttachment = `
   const syncNativeSessionActionStyle=()=>{},installNativeSessionActionStyleSync=()=>{};
   const setTimeout=()=>0,archivedPageRows=()=>[],attachArchivedPageDeleteButton=()=>{};
   const runCodexPlusScanSteps=()=>{},removeLegacyCodexServiceTierBadges=()=>{};
+  const runScanStep=step=>step(),syncLocalContinuationButton=()=>{};
   const refreshCodexNativeFastShortcuts=()=>{},scheduleThreadScrollSync=()=>{};
   const refreshCodexModelWhitelistFromScan=()=>{};
   ${['removeActionGroups','sessionInlineActionsMissing','attachButton','tryAttachButton',

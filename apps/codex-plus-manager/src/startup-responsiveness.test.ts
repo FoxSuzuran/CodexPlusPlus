@@ -50,6 +50,7 @@ function settingsContext() {
     settingsRef: { current: { settings: saved } },
     mergeRotatedAuthContents, rebaseSettingsEdits,
     normalizeSettings: (value: unknown) => value,
+    webSearchSettingsValidationMessage: () => "", webSearchSettingsIssue: () => null,
     backendSettingsEqual: (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right),
     agentPetSettingsIssue: () => null, agentPetValidationMessage: () => "",
     dictationSettingsIssue: () => null, dictationSettingsValidationMessage: () => "",
@@ -208,12 +209,13 @@ test("pending-link events refresh imports, theme requests and extension installs
     refreshPendingProviderImport: () => calls.push("provider"),
     refreshPendingDreamSkinCommunity: () => calls.push("theme"),
     refreshPendingExtensionInstall: () => calls.push("extension"),
+    refreshPendingResourceImport: () => calls.push("resource"),
   });
   await setImmediate();
   changed();
   stop();
   changed();
-  assert.deepEqual(calls, ["provider", "theme", "extension", "stop"]);
+  assert.deepEqual(calls, ["provider", "theme", "extension", "resource", "stop"]);
 });
 
 test("updater displays real progress, unknown totals and writing stages, then removes its listener", async () => {
@@ -318,7 +320,7 @@ test("startup requests no advertisements and a stalled overview does not delay l
   for (const name of [
     "checkUpdate", "refreshOverview", "refreshTools", "refreshSettings",
     "refreshRelay", "refreshEnvConflicts", "refreshProviderSyncTargets",
-    "refreshPendingProviderImport", "refreshPendingDreamSkinCommunity", "refreshPendingExtensionInstall",
+    "refreshPendingProviderImport", "refreshPendingDreamSkinCommunity", "refreshPendingExtensionInstall", "refreshPendingResourceImport",
   ]) {
     context[name] = () => {
       called.push(name);

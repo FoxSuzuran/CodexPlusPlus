@@ -44,6 +44,8 @@ for (const tab of ["home", "extensions", "userScripts", "sponsor"]) {
       renderCodexPlusExtensionMenuRows: () => "", renderCodexPlusExtensionsDetail: () => "",
       escapeHtml: (text: string) => text, codexPlusActiveEntry: () => "home",
       closeCodexPlusPage() {}, applyCodexPlusTheme() {}, applyCodexPlusZoom() {},
+      navigateCodexPlusPage: () => false, mountCodexPlusPage: (node: unknown) => overlays.push(node),
+      mountCodexPlusExtensionDetail() {}, codexPlusExtensionMenuToggle() {},
       handleExtensionIconError() {}, handleExtensionIconLoad() {},
       observeCodexPlusPageLayout() {}, installCodexPlusPageLayout() {},
       setCodexPlusSidebarNavActive() {}, renderCodexPlusMenu() {}, refreshCodexPlusBackendToggles() {},

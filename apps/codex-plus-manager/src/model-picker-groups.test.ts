@@ -502,12 +502,12 @@ it("观察器忽略自身属性但响应原生选中与结构变化", async () =
     disconnect() {}
   }
   const needs = new Function(
-    "codexPlusModelPickerGroupsExtMark", "codexPlusModelPickerList", "codexPlusModelPickerMenu",
+    "codexPlusModelPickerGroupsExtMark", "codexPlusModelPickerCurrentList",
     "codexPlusModelPickerRows", "codexPlusModelPickerGroups", "codexPlusModelPickerDefaultProviderName",
     "codexPlusModelPickerUniqueGroupIds", "codexPlusModelPickerFingerprint", "codexPlusModelPickerHeadersIntact",
     "codexPlusModelPickerGroupsState",
     `${functionSource(source, "codexPlusModelPickerNeedsRescan")}\nreturn codexPlusModelPickerNeedsRescan;`,
-  )("model-groups", () => list, () => ({}), () => [], () => [{}], () => "",
+  )("model-groups", () => list, () => [], () => [{}], () => "",
     (groups: unknown) => groups, () => "new", () => true, state);
   const observe = new Function(
     "document", "codexPlusModelPickerGroupsState", "codexPlusModelPickerClear", "MutationObserver",
@@ -569,6 +569,25 @@ it("左侧图标栏支持上下方向键与 Home/End，保留 Enter 激活", asy
   assert.deepEqual(press("Enter", 0), { prevented: false, stopped: true }, "保留按钮原生激活");
 });
 
+it("识别菜单和获取列表只遍历一次模型行，下一次扫描重新读取", async () => {
+  const source = await readShard();
+  let reads = 0;
+  let list = { contains: () => true };
+  const view = {
+    getAttribute: () => "simple", isConnected: true,
+    querySelectorAll() { reads++; return [{ parentElement: list }]; },
+  };
+  const find = new Function("document", `${functionSource(source, "codexPlusModelPickerListIn")}
+    ${functionSource(source, "codexPlusModelPickerCurrentList")}; return codexPlusModelPickerCurrentList;`)({
+    querySelectorAll: () => [{ ...view, getAttribute: () => "grid" }, view],
+  });
+  assert.equal(find(), list);
+  assert.equal(reads, 1);
+  list = { contains: () => true };
+  assert.equal(find(), list);
+  assert.equal(reads, 2);
+});
+
 it("提前捕获 Escape 先清空搜索词，空搜索或菜单外按键继续交给原生", async () => {
   const source = await readShard();
   const child = {};
@@ -579,7 +598,10 @@ it("提前捕获 Escape 先清空搜索词，空搜索或菜单外按键继续�
     contains: (target: unknown) => target === child || target === input || target === list,
     querySelector: (selector: string) => selector === ".codex-plus-model-search-input" ? input : null,
   };
-  const state = { activeGroupId: "b", activeList: list as typeof list | null, searchQuery: "claude" };
+  const state = { activeGroupId: "b", hasActiveList: true, observedLists: new WeakSet([list]), searchQuery: "claude" };
+  const closest = (selector: string) => selector === "[data-codex-plus-model-groups]" ? list : null;
+  Object.assign(input, { closest });
+  Object.assign(child, { closest });
   let synced = 0;
   const keydown = new Function(
     "codexPlusModelPickerGroupsState", "codexPlusModelPickerContainer",
@@ -619,7 +641,9 @@ it("提前捕获 Escape 先清空搜索词，空搜索或菜单外按键继续�
   list.isConnected = false;
   passthrough({}, "已断开的菜单不能响应旧事件");
   list.isConnected = true;
-  state.activeList = null;
+  state.observedLists = new WeakSet();
+  passthrough({}, "重建后旧菜单不再响应按键");
+  state.hasActiveList = false;
   passthrough({}, "没有活动菜单时不拦截 Escape");
 });
 

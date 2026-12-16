@@ -925,7 +925,8 @@ async fn isolated(name: &str) -> bool {
         .env(crate::paths::STATE_DIR_ENV, temp.path().join("state"))
         .env("CODEX_HOME", temp.path().join("home"))
         .kill_on_drop(true);
-    // 与上游 695ce56df 一致。仅未优化的隔离测试子进程用常驻 helper 的栈预算。
+    // 未优化的网关任务在 Windows/Linux 的默认测试栈上会溢出。仅测试子进程
+    // 对齐常驻 helper 的 8 MiB 线程栈，release 测试仍使用原有栈预算。
     if cfg!(debug_assertions) {
         command.env("RUST_MIN_STACK", "8388608");
     }
@@ -1007,7 +1008,8 @@ async fn gateway_ws_cancelled_handshake_refunds_rpm_and_never_records_success() 
     let upstream = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         use tokio::io::AsyncReadExt;
-        // 等握手真正写出后才取消，避免只测到 TCP 连接阶段。
+        // accept 只表示 TCP 已连接。等握手请求真正到达再通知客户端取消，
+        // 否则客户端可能在网关写入 GET 前就断开，测到的是连接阶段取消。
         let mut method = [0; 4];
         socket.read_exact(&mut method).await.unwrap();
         assert_eq!(&method, b"GET ");

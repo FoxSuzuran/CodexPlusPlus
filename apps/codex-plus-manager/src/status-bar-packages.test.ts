@@ -108,6 +108,7 @@ test("切换会话时用量栏先挂在输入框根节点，插槽就绪后复�
   mount(card);
   h.slots[0].render({ container: slot });
   assert.equal(mount(card), node);
+  assert.deepEqual([...parents], [root, slot]);
   const legacy = { parentElement: {}, closest: () => null, insertAdjacentElement: (where: string, child: unknown) => {
     assert.equal(where, "afterend");
     assert.equal(child, node);
@@ -172,7 +173,7 @@ test("请求状态条：经 composer.above 插槽挂载、提供 codexpp.proxySt
   assert.equal(h.scope.codexPlusProxyStatusState.running, true);
   assert.deepEqual(h.legacyDisposed, ["proxy"], "先停掉旧版注入里的内置请求状态条");
   assert.ok(h.styles.has("codex-plus-proxy-request-status-style"));
-  assert.equal(h.timers.size, 2, "轮询与倒计时两个定时器");
+  assert.equal(h.timers.size, 1, "等到当前会话显示状态后才开启秒表");
 
   // 装上时立刻问一次；超时交给 ctx.call，不再自己拼 Promise.race。
   await new Promise((resolve) => setImmediate(resolve));

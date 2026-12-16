@@ -21,6 +21,9 @@ codexPlus.extension((ctx) => {
   let stopFrame = null;
   let stopSync = null;
   let syncing = false;
+  let catchUp = false;
+  let dragFrame = 0;
+  let savedPosition = position;
 
   const node = (tag, className) => {
     const element = document.createElement(tag);
@@ -128,21 +131,29 @@ codexPlus.extension((ctx) => {
     return { width, height, petSize, petHeight: petSize * RATIO };
   }
 
-  function place(next, persist = false) {
-    const { width, height, petSize, petHeight } = viewportSize();
+  function boundedPosition(next, { width, height, petSize, petHeight }) {
     const defaultPosition = { x: width - petSize - 28, y: height - petHeight - 164 };
     const candidate = next && Number.isFinite(next.x) && Number.isFinite(next.y) ? next : defaultPosition;
     const minX = Math.min(GAP, Math.max(0, width - petSize));
     const minY = Math.min(TOP, Math.max(0, height - petHeight));
-    position = {
+    return {
       x: Math.max(minX, Math.min(candidate.x, width - petSize - GAP)),
       y: Math.max(minY, Math.min(candidate.y, height - petHeight - GAP)),
     };
-    root.style.width = `${petSize}px`;
-    root.style.height = `${petHeight}px`;
-    root.style.left = `${position.x}px`;
-    root.style.top = `${position.y}px`;
-    if (persist) ctx.storage.set("position", position);
+  }
+
+  function place(next, persist = false) {
+    const viewport = viewportSize();
+    position = boundedPosition(next, viewport);
+    const { petSize, petHeight } = viewport;
+    if (root.style.width !== `${petSize}px`) root.style.width = `${petSize}px`;
+    if (root.style.height !== `${petHeight}px`) root.style.height = `${petHeight}px`;
+    if (root.style.left !== `${position.x}px`) root.style.left = `${position.x}px`;
+    if (root.style.top !== `${position.y}px`) root.style.top = `${position.y}px`;
+    if (persist && (savedPosition?.x !== position.x || savedPosition?.y !== position.y)) {
+      ctx.storage.set("position", position);
+      savedPosition = position;
+    }
   }
 
   function updateLabel() {
@@ -193,12 +204,12 @@ codexPlus.extension((ctx) => {
     step();
   }
 
-  function feed(amount = 1) {
+  function feed(amount = 1, animate = true) {
     if (disposed || !Number.isSafeInteger(amount) || amount <= 0) return;
     bites = Math.min(Number.MAX_SAFE_INTEGER, bites + amount);
     ctx.storage.set("bites", bites);
     updateLabel();
-    if (visible && !document.hidden) {
+    if (animate && visible && !document.hidden) {
       // 请求数完整保留，视觉上只补一口，避免突发请求积压成长队。
       queued = 1;
       playNext();
@@ -212,7 +223,7 @@ codexPlus.extension((ctx) => {
   }
 
   // epoch 区分后台重启；计数差值补齐并发请求，也避免快照和推送重复喂饭。
-  function receive(payload, baseline = false) {
+  function receive(payload, baseline = false, animate = true) {
     if (disposed || !payload || typeof payload.epoch !== "string" ||
         !Number.isSafeInteger(payload.count) || payload.count < 0) return;
     if (retiredEpochs.has(payload.epoch)) return;
@@ -226,11 +237,28 @@ codexPlus.extension((ctx) => {
     }
     const delta = Math.max(0, payload.count - seen);
     seen = Math.max(seen, payload.count);
-    root.dataset.requestCount = String(seen);
-    if (!baseline && delta) feed(delta);
+    if (root.dataset.requestCount !== String(seen)) root.dataset.requestCount = String(seen);
+    if (!baseline && delta) feed(delta, animate);
   }
 
-  async function sync() {
+  function canPoll() {
+    return !disposed && visible && !document.hidden;
+  }
+
+  function syncVisibility() {
+    stopSync?.();
+    stopSync = null;
+    if (!canPoll()) {
+      finishDrag();
+      clearAnimation();
+      return;
+    }
+    // 推送一直计数。重新显示只补齐漏掉的计数，不重播隐藏期间的动画。
+    if (syncing) catchUp = true;
+    else void sync(false);
+  }
+
+  async function sync(animate = true) {
     if (syncing || disposed) return;
     syncing = true;
     const epochBeforeCall = epoch;
@@ -238,28 +266,45 @@ codexPlus.extension((ctx) => {
       const snapshot = await ctx.backend.call("getState");
       if (disposed) return;
       // 请求发出后若已收到新后台事件，不能让迟到的旧快照切回旧 epoch。
-      if (epoch === epochBeforeCall || snapshot?.epoch === epoch) receive(snapshot, epoch === null);
-      root.dataset.connected = "true";
+      if (epoch === epochBeforeCall || snapshot?.epoch === epoch) receive(snapshot, epoch === null, animate && !catchUp);
+      if (root.dataset.connected !== "true") root.dataset.connected = "true";
     } catch {
       if (!disposed) root.dataset.connected = "false";
     } finally {
       syncing = false;
-      if (!disposed) stopSync = ctx.setTimeout(sync, 15000);
+      const again = catchUp;
+      catchUp = false;
+      if (canPoll()) {
+        if (again) void sync(false);
+        else stopSync = ctx.setTimeout(sync, 15000);
+      }
     }
   }
 
   function finishDrag(event) {
     if (!drag || (event && event.pointerId !== drag.pointerId)) return;
-    const { pointerId, moved } = drag;
+    if (dragFrame) window.cancelAnimationFrame(dragFrame);
+    dragFrame = 0;
+    const { pointerId, moved, next } = drag;
     drag = null;
-    root.dataset.dragging = "false";
+    if (moved) {
+      root.dataset.dragging = "false";
+      root.style.transform = "";
+      place(next, true);
+    }
     suppressClick = moved;
     if (pet.hasPointerCapture?.(pointerId)) pet.releasePointerCapture(pointerId);
-    if (moved) ctx.storage.set("position", position);
+  }
+
+  function paintDrag() {
+    dragFrame = 0;
+    if (!drag || disposed) return;
+    const { x, y } = boundedPosition(drag.next, viewportSize());
+    root.style.transform = `translate3d(${x - drag.originX}px, ${y - drag.originY}px, 0)`;
   }
 
   ctx.listen(pet, "pointerdown", (event) => {
-    if (event.button !== 0 || event.isPrimary === false) return;
+    if (drag || event.button !== 0 || event.isPrimary === false) return;
     suppressClick = false;
     drag = {
       pointerId: event.pointerId, x: event.clientX, y: event.clientY,
@@ -272,9 +317,13 @@ codexPlus.extension((ctx) => {
     const dx = event.clientX - drag.x;
     const dy = event.clientY - drag.y;
     if (!drag.moved && Math.hypot(dx, dy) < 4) return;
-    drag.moved = true;
-    root.dataset.dragging = "true";
-    place({ x: drag.originX + dx, y: drag.originY + dy });
+    if (!drag.moved) {
+      drag.moved = true;
+      root.dataset.dragging = "true";
+    }
+    // 拖动中每帧只提交最后一次位移。松手时即便尚未绘制也能落到目标位置。
+    drag.next = { x: drag.originX + dx, y: drag.originY + dy };
+    if (!dragFrame) dragFrame = window.requestAnimationFrame(paintDrag);
   });
   ctx.listen(pet, "pointerup", finishDrag);
   ctx.listen(pet, "pointercancel", finishDrag);
@@ -293,6 +342,7 @@ codexPlus.extension((ctx) => {
     const direction = directions[event.key];
     if (!direction) return;
     event.preventDefault();
+    finishDrag();
     const step = event.shiftKey ? 24 : 8;
     place({ x: position.x + direction[0] * step, y: position.y + direction[1] * step }, true);
   });
@@ -306,13 +356,7 @@ codexPlus.extension((ctx) => {
     finishDrag();
     place(position, true);
   });
-  ctx.listen(document, "visibilitychange", () => {
-    if (document.hidden) {
-      finishDrag();
-      clearAnimation();
-    }
-    else playNext();
-  });
+  ctx.listen(document, "visibilitychange", syncVisibility);
 
   ctx.registerMenuItem({
     label: "米饭桌宠",
@@ -321,19 +365,18 @@ codexPlus.extension((ctx) => {
       visible = !!next;
       root.hidden = !visible;
       ctx.storage.set("visible", visible);
-      if (!visible) {
-        finishDrag();
-        clearAnimation();
-      }
+      syncVisibility();
     },
   });
   ctx.registerMenuItem({
     label: "喂一口米饭",
     buttonLabel: "喂一口",
     onActivate: ({ close }) => {
+      const wasHidden = !visible;
       visible = true;
       root.hidden = false;
       ctx.storage.set("visible", true);
+      if (wasHidden) syncVisibility();
       feedManual();
       close();
     },

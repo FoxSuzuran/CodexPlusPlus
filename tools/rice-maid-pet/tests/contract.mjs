@@ -234,7 +234,15 @@ function rendererHarness(options = {}) {
       return element;
     },
   };
-  const window = { innerWidth: options.width ?? 1200, innerHeight: options.height ?? 900 };
+  const window = {
+    innerWidth: options.width ?? 1200, innerHeight: options.height ?? 900,
+    requestAnimationFrame(run) {
+      const id = ++nextTimer;
+      timers.set(id, { at: now + 16, run });
+      return id;
+    },
+    cancelAnimationFrame(id) { timers.delete(id); },
+  };
   const track = (cleanup) => {
     cleanups.push(cleanup);
     return cleanup;
@@ -574,6 +582,52 @@ await check("dragging persists position without accidentally feeding", async () 
   harness.dispatch(harness.pet, "keydown", { key: "ArrowLeft", shiftKey: true });
   assert.equal(harness.storage.get("position").x, before.left - 84);
   harness.dispose();
+});
+
+await check("drag writes at most once per frame and a pending move survives blur", async () => {
+  const h = rendererHarness();
+  await flush();
+  const before = h.bounds();
+  h.dispatch(h.pet, "pointerdown", {clientX:500,clientY:400});
+  for (let x=499;x>=200;x--) h.dispatch(h.pet, "pointermove", {clientX:x,clientY:300});
+  assert.deepEqual(h.bounds(), before);
+  assert.equal(h.timers.size,2);
+  await h.advance(16);
+  assert.equal(h.root.style.transform, "translate3d(-300px, -100px, 0)");
+  h.dispatch(h.pet, "pointermove", {clientX:230, clientY:190});
+  h.dispatch(h.window, "blur");
+  assert.equal(h.timers.size,1);
+  assert.equal(h.root.style.transform, "");
+  assert.deepEqual(h.storage.get("position"), {x:before.left-270,y:before.top-210});
+  h.dispose();
+});
+
+await check("resume during a pending snapshot coalesces recovery and never replays hidden bites", async () => {
+  let resolve;
+  const h = rendererHarness({getState:()=>new Promise(done=>{ resolve=done; })});
+  resolve({epoch:"first", count:10});
+  await flush();
+  await h.advance(15000);
+  const pending = resolve;
+  for (const hidden of [true,false,true,false]) {
+    h.document.hidden = hidden;
+    h.dispatch(h.document, "visibilitychange");
+  }
+  assert.equal(h.calls.length,2);
+  pending({epoch:"first",count:13});
+  await flush();
+  assert.equal(h.calls.length,3);
+  resolve({epoch:"first",count:15});
+  await flush();
+  assert.equal(h.root.dataset.bites,"5");
+  assert.equal(h.root.dataset.phase,"idle");
+  assert.equal(h.timers.size,1);
+  h.document.hidden=true;
+  h.dispatch(h.document, "visibilitychange");
+  await h.advance(60000);
+  assert.equal(h.timers.size,0);
+  assert.equal(h.calls.length,3);
+  h.dispose();
 });
 
 await check("stored positions and resized tiny viewports remain bounded", async () => {

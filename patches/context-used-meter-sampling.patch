@@ -1,0 +1,299 @@
+diff --git a/market-codex-context-used-meter.js b/market-codex-context-used-meter.js
+index f8d2a9fee..40b60eb6f 100644
+--- a/market-codex-context-used-meter.js
++++ b/market-codex-context-used-meter.js
+@@ -9,7 +9,7 @@
+   const UI_STATE_STORAGE_KEY = "__codexContextMeterUiState";
+   const PROVIDER_SUMMARY_KEY = "__codexContextMeterProviderSummary";
+   const PROVIDER_SUMMARY_EVENT = "codex-context-meter-provider-summary";
+-  const SCRIPT_VERSION = 102;
++  const SCRIPT_VERSION = 104;
+   const UPDATE_INTERVAL_MS = 5000;
+   const SLOW_SCAN_INTERVAL_MS = UPDATE_INTERVAL_MS;
+   const CONTEXT_USAGE_BACKGROUND_SAMPLE_INTERVAL_MS = UPDATE_INTERVAL_MS;
+@@ -192,6 +192,7 @@
+   window[INSTALL_KEY] = true;
+
+   const state = {
++    disposed: false,
+     activeConversationId: null,
+     lastReading: null,
+     readingsByConversationId: new Map(),
+@@ -214,6 +215,7 @@
+     inlineBefore: null,
+     inlineMountCache: null,
+     inlineMountPending: false,
++    inlineMountRetryUntil: 0,
+     inlineMountLookupAt: 0,
+     uiState: DEFAULT_FLOATING_UI,
+     contextMenu: null,
+@@ -1239,13 +1241,17 @@
+       state.inlineHost = null;
+       state.inlineBefore = null;
+       state.inlineMountCache = null;
++      if (!state.inlineMountPending) state.inlineMountRetryUntil = Date.now() + SWITCH_RETRY_WINDOW_MS;
+       state.inlineMountPending = true;
+       if (root.parentNode !== document.body) document.body.appendChild(root);
+       if (root.dataset.placement !== "inline") root.dataset.placement = "inline";
+       if (!root.hidden) root.hidden = true;
+       applyFloatingUiState(root);
+       closeSpendHistory();
+-      scheduleUpdate(SWITCH_RETRY_INTERVAL_MS);
++      // 旧版或设置页面可能一直没有挂载点。短期重试后由结构变化和已有周期更新接手。
++      if (Date.now() < state.inlineMountRetryUntil && hasThreadContentSurface()) {
++        scheduleUpdate(SWITCH_RETRY_INTERVAL_MS);
++      }
+       return;
+     }
+
+@@ -2262,17 +2268,22 @@
+
+   // 多个工作区可同时标为活动。只取有会话滚动区的当前页面，不保留 DOM 引用。
+   function findMountedConversationId() {
++    state.localUsageId = null;
++    let local = true;
+     const markers = document.querySelectorAll(
+       '[data-app-shell-active-page="true"] .thread-scroll-container [data-above-composer-conversation-id]'
+     );
+     let id = null;
+     for (const marker of markers) {
+       if (marker.closest('[hidden], [data-app-shell-active-page="false"], [data-codex-plus-ext]')) continue;
+-      const next = normalizeConversationUuid(marker.getAttribute("data-above-composer-conversation-id"));
++      const raw = marker.getAttribute("data-above-composer-conversation-id");
++      const next = normalizeConversationUuid(raw);
+       if (!next || (markers.length > 1 && !marker.closest(".thread-scroll-container").getClientRects().length)) continue;
+       if (id && id !== next) return null;
++      if (raw.toLowerCase() !== next && raw.toLowerCase() !== `local:${next}`) local = false;
+       id = next;
+     }
++    state.localUsageId = local ? id : null;
+     return id;
+   }
+
+@@ -3402,6 +3413,7 @@
+     const conversationId = rememberContextUsageReading(reading, fallbackConversationId);
+     if (!conversationId || !Number.isFinite(reading.used)) return null;
+
++    if (reading.source === lastConfirmedSource) return conversationId;
+     const previousUsed = state.lastAnimatedUsedByConversationId.get(conversationId);
+     if (Number.isFinite(previousUsed) && reading.used > previousUsed) {
+       const deltaTokens = reading.used - previousUsed;
+@@ -3489,7 +3501,26 @@
+     return null;
+   }
+
+-  // 读取顺序按稳定性排列：app signal > 结构化 React 状态 > window 缓存。
++  // 复用内置状态栏已按会话缓存的快照，不增加日志读取。只接受当前已挂载的本机会话。
++  const lastConfirmedSource = "codexpp.usage (last confirmed)";
++  function readSharedUsage(id) {
++    if (!id || !usageReader || mountedConversationId() !== id || state.localUsageId !== id) return null;
++    try {
++      const service = usageReader.get("codexpp.usage");
++      if (service?.measurementVersion !== 1) return null;
++      const sample = service.cached(id);
++      if (!Number.isSafeInteger(sample?.contextTokens) || sample.contextTokens < 0 ||
++          !Number.isSafeInteger(sample.modelContextWindow) || sample.modelContextWindow <= 0 ||
++          sample.contextTokens > sample.modelContextWindow) return null;
++      return parseStatusContextUsageObject({
++        usedTokens: sample.contextTokens, contextWindow: sample.modelContextWindow,
++      }, sample.stale === false ? "codexpp.usage" : lastConfirmedSource, id);
++    } catch {
++      return null;
++    }
++  }
++
++  // 原生信号优先。近期快照可直接复用，旧快照只在其他来源均缺失时作为上次记录。
+   function detectReading() {
+     state.scanGeneration += 1;
+     const activeConversationId = updateActiveConversationId();
+@@ -3507,7 +3538,7 @@
+     }
+
+     const cachedReading = state.readingsByConversationId.get(activeConversationId) || null;
+-    const fallbackReading =
++    let fallbackReading =
+       state.lastReading && state.lastReading.conversationId && conversationIdsMatch(activeConversationId, state.lastReading.conversationId)
+         ? state.lastReading
+         : cachedReading;
+@@ -3521,12 +3552,24 @@
+       inSwitchRetryWindow ||
+       now - state.lastScanAt >= SLOW_SCAN_INTERVAL_MS;
+     const appSignalReading = scanAppSignalContextUsage(activeConversationId);
+-    if (appSignalReading && !shouldRunStatusScan) {
++    // 已取得当前会话的原生读数，无需再从 React 和全局对象中寻找旧副本。
++    if (appSignalReading && conversationIdsMatch(appSignalReading.conversationId, activeConversationId)) {
+       state.switchRetryUntil = 0;
+       clearRetryUpdate();
+       return appSignalReading;
+     }
+
++    const shared = readSharedUsage(activeConversationId);
++    if (shared && shared.source !== lastConfirmedSource) {
++      state.switchRetryUntil = 0;
++      clearRetryUpdate();
++      return shared;
++    }
++    // 切到远端、缓存被逐出或服务卸载后，不沿用此前的本机快照。
++    if (fallbackReading?.source === lastConfirmedSource || fallbackReading?.source === "codexpp.usage") {
++      fallbackReading = shared;
++      if (!shared) state.lastReading = null;
++    }
+     if (!shouldRunStatusScan) {
+       if (shouldWaitForAppSignalModules(now)) {
+         scheduleUpdate(APP_SIGNAL_IMPORT_GRACE_MS);
+@@ -3564,12 +3607,6 @@
+       }
+     }
+
+-    if (appSignalReading) {
+-      state.switchRetryUntil = 0;
+-      clearRetryUpdate();
+-      return appSignalReading;
+-    }
+-
+     if (shouldWaitForAppSignalModules(now)) {
+       scheduleUpdate(APP_SIGNAL_IMPORT_GRACE_MS);
+       return state.lastReading;
+@@ -3581,9 +3618,7 @@
+       clearRetryUpdate();
+     }
+
+-    if (fallbackReading) return fallbackReading;
+-
+-    return null;
++    return fallbackReading || shared || null;
+   }
+
+   function rememberReading(reading, fallbackConversationId) {
+@@ -3594,6 +3629,19 @@
+   }
+
+   function updateMeter() {
++    if (state.disposed) return;
++    if (document.hidden) {
++      // 保留每五秒的数据采样，后台不挂载或更新浮窗，也不播放消费动画。
++      if (!document.body || !hasThreadContentSurface()) return;
++      const reading = detectReading();
++      if (reading) {
++        const id = reading.conversationId || state.activeConversationId;
++        rememberReading(reading, id);
++        recordContextUsageDelta(reading, id, { showEffect: false });
++        sampleKnownConversationContextUsage(id);
++      }
++      return;
++    }
+     installStyle();
+
+     if (!document.body) return;
+@@ -3620,7 +3668,7 @@
+     if (!reading) {
+       if (state.waitingForAppSignalModules) {
+         scheduleUpdate(APP_SIGNAL_IMPORT_GRACE_MS);
+-        if (contextCard.dataset.known === "true" && value.textContent !== "Context Left --") return;
++        if (state.lastReading && contextCard.dataset.known === "true" && value.textContent !== "Context Left --") return;
+         hideMeter(root, contextCard, value, fill, "Waiting for Codex context usage signal.");
+         return;
+       }
+@@ -3683,6 +3731,7 @@
+   }
+
+   function scheduleUpdate(delayMs = MUTATION_UPDATE_DELAY_MS) {
++    if (state.disposed || document.hidden) return;
+     const delay = Math.max(0, Number(delayMs) || 0);
+     const dueAt = Date.now() + delay;
+     if (state.pendingUpdate && state.pendingUpdateDueAt <= dueAt) return;
+@@ -3714,7 +3763,7 @@
+   }
+
+   function scheduleRetryUpdate() {
+-    if (state.retryTimer || Date.now() >= state.switchRetryUntil) return;
++    if (state.disposed || document.hidden || state.retryTimer || Date.now() >= state.switchRetryUntil) return;
+
+     state.retryTimer = window.setTimeout(() => {
+       state.retryTimer = 0;
+@@ -3742,8 +3791,24 @@
+     delete window.__codexContextMeterPostMessagePatched;
+   }
+
++  function onMeterVisibilityChange() {
++    if (state.disposed) return;
++    window.clearTimeout(state.pendingUpdate);
++    state.pendingUpdate = state.pendingUpdateDueAt = 0;
++    clearRetryUpdate();
++    invalidateThreadContentCache();
++    state.activeConversationIdLookupAt = 0;
++    if (document.hidden) {
++      clearSpendEffects();
++      return;
++    }
++    state.lastScanAt = 0;
++    scheduleUpdate(0);
++  }
++
+   function installObserver() {
+     if (state.observer) return;
++    document.addEventListener("visibilitychange", onMeterVisibilityChange);
+
+     state.navigationListener = handlePotentialNavigation;
+     document.addEventListener("pointerdown", state.navigationListener, true);
+@@ -3751,8 +3816,17 @@
+     document.addEventListener("keydown", state.navigationListener, true);
+
+     state.observer = new MutationObserver((mutations) => {
++      if (state.disposed) return;
++      if (document.hidden) {
++        invalidateThreadContentCache();
++        state.activeConversationIdLookupAt = 0;
++        return;
++      }
+       if (mutations.some(record => record.attributeName === "data-app-shell-active-page" ||
++          record.attributeName === "data-codex-intelligence-trigger" ||
++          record.attributeName === "data-codex-composer-root" ||
+           record.attributeName === "data-above-composer-conversation-id")) {
++        state.inlineMountRetryUntil = Date.now() + SWITCH_RETRY_WINDOW_MS;
+         state.activeConversationIdLookupAt = 0;
+         invalidateThreadContentCache();
+         scheduleUpdate(NAVIGATION_UPDATE_DELAY_MS);
+@@ -3778,6 +3852,8 @@
+         "data-app-action-sidebar-thread-active",
+         "data-app-action-sidebar-thread-id",
+         "data-app-shell-active-page",
++        "data-codex-intelligence-trigger",
++        "data-codex-composer-root",
+         "data-above-composer-conversation-id",
+       ],
+       childList: true,
+@@ -3785,11 +3861,22 @@
+     });
+   }
+
++  let usageReader = null;
++  try {
++    usageReader = window.codexPlus?.extension?.(() => {}, { id: "context-used-meter-reader" }) || null;
++  } catch {
++    // 旧宿主没有共享用量服务，沿用原生读数。
++  }
+   window[API_KEY] = {
+     version: SCRIPT_VERSION,
+     refresh: updateMeter,
+     setProviderSummary,
+     destroy() {
++      if (state.disposed) return;
++      state.disposed = true;
++      usageReader?.dispose?.();
++      usageReader = null;
++      document.removeEventListener("visibilitychange", onMeterVisibilityChange);
+       window.clearInterval(state.timer);
+       window.clearTimeout(state.pendingUpdate);
+       window.clearTimeout(state.historyCloseTimer);
+@@ -3845,6 +3932,10 @@
+     },
+   };
+
++  if (window.__codexPlusUserScripts?.currentKey) {
++    const instance = window[API_KEY];
++    window.__codexPlusUserScripts.registerCleanup?.(() => instance.destroy());
++  }
+   restoreLegacyCaptureHooks();
+   installStyle();
+   installProviderSummaryListener();

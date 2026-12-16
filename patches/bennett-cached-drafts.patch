@@ -1,0 +1,178 @@
+diff --git a/market-bennett-ui-improvements.js b/market-bennett-ui-improvements.js
+index edf4dfe23..bd81b348f 100644
+--- a/market-bennett-ui-improvements.js
++++ b/market-bennett-ui-improvements.js
+@@ -2315,10 +2315,25 @@ const FEATURES = {
+       scanFrame = requestAnimationFrame(() => void scanEditors());
+     }
+
+-    const observer = new MutationObserver(scheduleScan);
++    // 预览仅在编辑区、文件导航或其挂载位置改变时需要重新发现。
++    const previewSelector = "[data-editor-search-surface], .cm-editor, nav";
++    const affectsPreview = (record) => {
++      if (record.type === "attributes") return true;
++      const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
++      if (target?.closest(previewSelector)) return true;
++      const touches = (node) => node.nodeType === 1 &&
++        (node.matches(previewSelector) || (node.childElementCount && node.querySelector(previewSelector)));
++      return Array.prototype.some.call(record.addedNodes, touches) ||
++        Array.prototype.some.call(record.removedNodes, touches);
++    };
++    const observer = new MutationObserver((records) => {
++      if (!scanFrame && records.some(affectsPreview)) scheduleScan();
++    });
+     observer.observe(document.documentElement, {
+       childList: true,
+       subtree: true,
++      attributes: true,
++      attributeFilter: ["data-editor-search-surface"],
+     });
+
+     window.__bennettMarkdownPreviewMath = {
+@@ -2437,10 +2452,7 @@ const FEATURES = {
+       return false;
+     };
+     const CANDIDATE_SELECTOR = 'button, a, [role="button"], [role="menuitem"]';
+-    const scanRoot = (root) => {
+-      const candidates = [];
+-      if (root instanceof Element && root.matches(CANDIDATE_SELECTOR)) candidates.push(root);
+-      if (root?.querySelectorAll) candidates.push(...root.querySelectorAll(CANDIDATE_SELECTOR));
++    const scanCandidates = (candidates) => {
+       for (const el of candidates) {
+         if (isInsideOurShell(el)) continue;
+         const t = normText(el);
+@@ -2460,27 +2472,32 @@ const FEATURES = {
+     const pendingRoots = new Set();
+     const flushPendingRoots = () => {
+       scanTimer = 0;
+-      const roots = Array.from(pendingRoots);
++      const candidates = new Set();
++      for (const root of pendingRoots) {
++        if (!root.isConnected) continue;
++        const owner = root.closest(CANDIDATE_SELECTOR);
++        if (owner) candidates.add(owner);
++        if (!root.childElementCount) continue;
++        for (const node of root.querySelectorAll(CANDIDATE_SELECTOR)) candidates.add(node);
++      }
+       pendingRoots.clear();
+-      for (const root of roots) scanRoot(root);
++      scanCandidates(candidates);
+     };
+     const scheduleRoots = (records) => {
+       for (const record of records) {
++        if (!record.addedNodes.length) continue;
++        const owner = record.target.closest?.(CANDIDATE_SELECTOR);
++        if (owner) pendingRoots.add(owner);
++        // 成批追加的普通代码片段没有按钮，不能因为数量多就改扫整个页面。
+         for (const node of record.addedNodes) {
+-          const root = node instanceof Element ? node : node.parentElement;
+-          if (root instanceof Element) pendingRoots.add(root);
++          if (!(node instanceof Element) || (!node.childElementCount && !node.matches(CANDIDATE_SELECTOR))) continue;
++          pendingRoots.add(node);
+         }
+       }
+-      if (!pendingRoots.size) return;
+-      if (pendingRoots.size > 40) {
+-        pendingRoots.clear();
+-        pendingRoots.add(document.documentElement);
+-      }
+-      if (scanTimer) window.clearTimeout(scanTimer);
+-      scanTimer = window.setTimeout(flushPendingRoots, 100);
++      if (pendingRoots.size && !scanTimer) scanTimer = window.setTimeout(flushPendingRoots, 100);
+     };
+
+-    scanRoot(document);
++    scanCandidates(document.querySelectorAll(CANDIDATE_SELECTOR));
+     const obs = new MutationObserver(scheduleRoots);
+     obs.observe(document.documentElement, { childList: true, subtree: true });
+
+@@ -4604,6 +4621,8 @@ const FEATURES = {
+       '[data-codexpp^="nav-page-"]',
+     ].join(", ");
+     const OBSERVER_OPTIONS = {
++      attributes: true,
++      attributeFilter: ["data-app-shell-active-page"],
+       characterData: true,
+       childList: true,
+       subtree: true,
+@@ -5084,14 +5103,7 @@ const FEATURES = {
+       return text ? `${section}:${text}` : "";
+     };
+
+-    const isSlashSearchActive = () =>
+-      Array.from(document.querySelectorAll('.ProseMirror[contenteditable="true"]')).some(
+-        (editor) => {
+-          if (!(editor instanceof HTMLElement)) return false;
+-          const text = normText(editor);
+-          return text.startsWith("/") && text.length > 1;
+-        },
+-      );
++    const isSlashSearchActive = () => hasSlashEditor(true);
+
+     const refreshFavoriteViews = () => {
+       document
+@@ -5534,11 +5546,39 @@ const FEATURES = {
+       });
+     };
+
+-    const hasSlashPrefix = (editor) => /^\s*\//.test(editor.textContent || "");
+-    const isSlashQueryActive = () =>
+-      Array.from(document.querySelectorAll('.ProseMirror[contenteditable="true"]')).some(
+-        (editor) => editor instanceof HTMLElement && hasSlashPrefix(editor),
+-      );
++    // 缓存页中的草稿不能唤醒当前页的命令菜单。只读到首个非空白字符。
++    const inactivePage = '[data-app-shell-active-page="false"]';
++    const hasSlashPrefix = (editor, search = false) => {
++      if (editor.closest(inactivePage)) return false;
++      let slash = false;
++      for (let node = editor.firstChild; node;) {
++        if (node.nodeType === 3) {
++          const index = node.data.search(/\S/);
++          if (index >= 0) {
++            if (slash) return true;
++            if (node.data[index] !== "/") return false;
++            if (!search || /\S/.test(node.data.slice(index + 1))) return true;
++            slash = true;
++          }
++        }
++        if (node.firstChild) node = node.firstChild;
++        else {
++          while (node !== editor && !node.nextSibling) node = node.parentNode;
++          if (node === editor) break;
++          node = node.nextSibling;
++        }
++      }
++      return false;
++    };
++    const hasSlashEditor = (search) => {
++      const focused = document.activeElement?.closest(editorSelector);
++      if (focused && hasSlashPrefix(focused, search)) return true;
++      for (const editor of document.querySelectorAll(editorSelector)) {
++        if (editor !== focused && editor instanceof HTMLElement && hasSlashPrefix(editor, search)) return true;
++      }
++      return false;
++    };
++    const isSlashQueryActive = () => hasSlashEditor(false);
+
+     const isEmptySlashMenu = (menu) =>
+       isSlashQueryActive() &&
+@@ -5934,6 +5974,10 @@ const FEATURES = {
+     const relevantSelector = `${overlaySelector}, ${homeSelector}, ${NAV_NOISE_SELECTOR}, ${editorSelector}`;
+     const touchesSlashUi = (record) => {
+       const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
++      if (record.attributeName === "data-app-shell-active-page") {
++        return target?.getAttribute(record.attributeName) === "true" && !!target.querySelector(editorSelector);
++      }
++      if (target?.closest(inactivePage)) return false;
+       if (target?.closest(overlaySelector)) return true;
+       const editor = target?.closest(editorSelector);
+       if (editor) return hasSlashPrefix(editor);
+@@ -5953,7 +5997,7 @@ const FEATURES = {
+       if (isSlashQueryActive()) scheduleSlashWork();
+     }
+     observer = new MutationObserver((records) => {
+-      if (!disposed && !document.hidden && records.some(touchesSlashUi)) scheduleSlashWork();
++      if (!disposed && !document.hidden && !(scanFrame && activeSlashTimer) && records.some(touchesSlashUi)) scheduleSlashWork();
+     });
+     observer.observe(document.body, OBSERVER_OPTIONS);
+     document.addEventListener("input", onComposerInput, true);

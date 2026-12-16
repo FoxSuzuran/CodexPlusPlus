@@ -26,6 +26,8 @@ const document = {
 };
 const context = vm.createContext({
   document, window: {}, console,
+  selectors: { sidebarThread: "[data-sidebar-fixture]", appHeader: "[data-header-fixture]",
+    archiveNav: "[data-archive-fixture]", pluginNavButton: "[data-plugin-fixture]" },
   setTimeout(fn) { const id = ++nextId; timers.set(id, fn); return id; },
   clearTimeout(id) { timers.delete(id); },
   requestAnimationFrame(fn) { const id = ++nextId; frames.set(id, fn); return id; },
@@ -36,9 +38,6 @@ const context = vm.createContext({
   installDictationSupportPatch() { counters.dictation++; return Promise.resolve(); },
   scanLightweight() { counters.light++; },
   scanDeferred() { counters.deferred++; },
-  pruneSessionMoreMenus() {},
-  pruneRemovedSessionActions() { return false; },
-  pruneRemovedCodexPlusUiSlots() { return false; },
 });
 vm.runInContext(`${init}\n${runStep}\n${scan}\n${scheduling}`, context);
 const flush = queue => {
@@ -156,7 +155,6 @@ check("virtualized turn mounting and shell output do not schedule a whole-window
   refs.turn = make(["[data-turn-key]", '[data-testid="conversation-turn"]'], refs.scroller);
   refs.side = make(["[data-sidebar-fixture]"]);
   Object.assign(context, {
-    selectors: { sidebarThread: "[data-sidebar-fixture]", appHeader: "[data-header-fixture]" },
     codexPluginMarketplacePatchEnabled: () => false,
     nodeOrAncestorLooksLikeCodexUserBubble: () => false,
     nodeLooksLikeCodexUserBubble: () => false,

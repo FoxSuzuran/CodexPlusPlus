@@ -160,6 +160,11 @@
       window.__codexSessionDeleteDeferredRaf = 0;
       return;
     }
+    // 后台错过的多轮拓展补刷只需针对当前页面执行一次。
+    if (typeof codexPlusCatchUpOnResume !== "undefined" && codexPlusCatchUpOnResume) {
+      codexPlusCatchUpOnResume = false;
+      codexPlusRefreshExtensionHostsNow();
+    }
     // Hidden mutations describe one current DOM, not a history to replay.
     if (window.__codexSessionDeleteScanPending) {
       clearTimeout(window.__codexSessionDeleteScanTimer);

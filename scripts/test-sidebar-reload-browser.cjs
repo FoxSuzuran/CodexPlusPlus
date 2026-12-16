@@ -1,0 +1,176 @@
+// 运行真实按钮、菜单、布局和事件代码。只在隔离页面使用合成会话，不执行删除或导出。
+const fs = require("node:fs");
+const path = require("node:path");
+const assert = require("node:assert/strict");
+const { chromium } = require("playwright");
+
+const current = path.join(__dirname, "../assets/inject/renderer-inject.js");
+const baseline = process.env.RAIL_BASELINE;
+function runtime(filename) {
+  const source = fs.readFileSync(filename, "utf8");
+  return [
+    "actionGroupFromRow", "nativeActionButtonsFromRow", "syncActionGroupLayout", "syncActionGroupLayouts",
+    "syncActionGroupsLayout", "removeActionGroups", "closeSessionMoreMenu", "disposeSessionMoreMenu",
+    "sessionInlineActionsMissing", "pruneSessionMoreMenus", "pruneRemovedSessionActions",
+    "closeSessionMoreMenus", "installSessionMoreMenuKeydown", "toggleSessionMoreMenu",
+    "installSessionMoreMenuAutoClose", "installActionButtonEvents", "refreshActionButton",
+    "sessionRefFromRow", "sessionRowActionContext", "isClientNewThreadId", "normalizedCodexThreadUuid",
+    "attachButton", "tryAttachButton", "refreshExtensionSessionRows",
+  ].map(name => {
+    const match = source.match(new RegExp(`^  function ${name}\\([^]*?^  \\}`, "m"));
+    assert.ok(match, name);
+    return match[0];
+  }).join("\n");
+}
+
+async function replay(browser, before, size) {
+  const page = await browser.newPage({viewport:{width:1440,height:900}});
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const session = await page.context().newCDPSession(page);
+  await session.send("Performance.enable");
+  const layoutCount = async () => (await session.send("Performance.getMetrics"))
+    .metrics.find(m => m.name==="LayoutCount").value;
+  try {
+    const row = i => `<div class="row" data-app-action-sidebar-thread-id="local:00000000-1111-2222-3333-${String(i).padStart(12,"0")}">
+      <span class="title">Thread ${i}</span>
+      <span>${"<span> </span>".repeat(22)}</span>
+      <button class="native" aria-label="Pin thread">P</button></div>`;
+    await page.setContent(`<style>
+      aside {width:320px;max-height:820px;overflow:auto}
+      .row {height:30px;position:relative;box-sizing:border-box;padding-left:28px}
+      .title {max-width:var(--codex-session-title-max-width);overflow:hidden;display:inline-block}
+      .native {position:absolute;right:6px;top:4px;width:20px;height:20px}
+      .actions {display:flex;position:absolute;right:var(--codex-session-actions-right,28px);top:4px}
+      .actions button {width:22px;height:20px}
+      .menu {position:fixed;top:0;left:330px}
+    </style><aside>${Array.from({length:size},(_,i)=>row(i)).join("")}</aside>
+    <main>${"<div><span>reply</span></div>".repeat(1500)}</main>`);
+    await page.evaluate(source=>{
+      const callbacks = [], events = [];
+      let items=[], menuQueries=0, hostLookups=0, cleanups=0, scheduled=0, notifications=0;
+      const query=document.querySelectorAll.bind(document);
+      document.querySelectorAll=selector=>{
+        if (selector===".menu") menuQueries++;
+        return query(selector);
+      };
+      const rows=()=>Array.from(query(".row"));
+      const helpers = {
+        selectors:{threadTitle:".title"}, actionGroupClass:"actions", moreButtonClass:"more",
+        actionButtonClass:"action", moreMenuClass:"menu", codexActionGroupVersion:"fixture",
+        setTimeout(fn){scheduled++;callbacks.push(fn);return scheduled;},
+        sessionRows:rows, sessionRowActionItems:()=>items,
+        sessionHostIdFromRow(row){hostLookups++;return row.dataset.host;},
+        installMoreButtonEvents(row,button,fn){button.addEventListener("click",fn);},
+        configureSvgActionButton(button,label){button.textContent=label;},
+        applyNativeSessionActionStyle(){}, syncNativeSessionActionStyle(){}, installNativeSessionActionStyleSync(){},
+        stopActionButtonEvent(){}, releaseDeleteFocus(){}, showActionButtonTooltip(){}, hideActionButtonTooltip(){},
+        positionSessionMoreMenu(){}, updateSessionMoreMenuDirection(){},
+        ellipsisIconSvg:()=>"",sessionRowActionIconMarkup:()=>"",
+        runCodexPlusExtensionCallback:(key,method,fn)=>fn(),
+        archivedPageRows:()=>[],attachArchivedPageDeleteButton(){},
+        appendCodexPlusExtensionRowActions(menu){
+          const action=document.createElement("button");
+          action.dataset.codexPlusExtensionItem="export";
+          action.__codexPlusRowActionCleanup=()=>cleanups++;
+          menu.appendChild(action);
+        },
+      };
+      const api=new Function(...Object.keys(helpers),`${source}
+        return {refreshExtensionSessionRows,pruneRemovedSessionActions,closeSessionMoreMenus};`)(...Object.values(helpers));
+      const observer=new MutationObserver(records=>{
+        notifications++;
+        api.pruneRemovedSessionActions(records);
+      });
+      observer.observe(document.body,{childList:true,subtree:true});
+      const inline={id:"delete",label:"D",placement:"inline",onActivate:({row,button,session_id,title})=>{
+        events.push({connected:button.isConnected,matched:row.contains(button),session_id,title});
+      }};
+      const more={id:"export",label:"E"};
+      window.reloadTest={
+        async refresh(mode) {
+          if (mode==="attach") items=[inline,more];
+          if (mode==="rebuild") items=[inline,more,{id:"move",label:"M"}];
+          if (mode==="dispose") items=[];
+          scheduled=menuQueries=hostLookups=notifications=0;
+          const t=performance.now();
+          api.refreshExtensionSessionRows();
+          const syncMs=performance.now()-t;
+          await Promise.resolve();
+          while(callbacks.length){
+            callbacks.shift()();
+            await Promise.resolve();
+          }
+          const ms=performance.now()-t;
+          return {
+            syncMs:+syncMs.toFixed(2),ms:+ms.toFixed(2),scheduled,menuQueries,hostLookups,notifications,cleanups,
+            groups:query(".actions").length,menus:query(".menu").length,
+            stable:query('.actions[data-codex-action-layout-stable="true"]').length,
+            failures:window.__codexSessionDeleteAttachButtonFailures?.length||0,
+          };
+        },
+        interact(){
+          const [row,other]=rows();
+          const changed="00000000-1111-2222-3333-555555555555";
+          row.dataset.appActionSidebarThreadId="local:"+changed;
+          row.querySelector(".title").textContent="rebuilt";
+          row.querySelector('[data-codex-plus-row-action="delete"]').click();
+          const changes=new MutationObserver(()=>{});
+          changes.observe(document.body,{attributes:true,subtree:true,attributeFilter:["aria-expanded","hidden"]});
+          row.querySelector(".more").click();
+          const openWrites=changes.takeRecords().length;
+          const first=query(".menu:not([hidden])").length;
+          other.querySelector(".more").click();
+          const second=query(".menu:not([hidden])").length;
+          window.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+          const restored=document.activeElement===other.querySelector(".more");
+          const closed=query(".menu:not([hidden])").length;
+          changes.disconnect();
+          return {first,second,closed,restored,openWrites,events,changed};
+        },
+      };
+    },runtime(before?baseline:current));
+    const results={before,size};
+    for (const stage of ["attach","stable","rebuild","dispose"]) {
+      const start=await layoutCount();
+      const row=await page.evaluate(mode=>window.reloadTest.refresh(mode),stage);
+      row.layouts=(await layoutCount())-start;
+      assert.equal(row.failures,0);
+      assert.equal(row.groups,stage==="dispose"?0:size);
+      assert.equal(row.menus,row.groups);
+      assert.equal(row.stable,row.groups);
+      if (!before) {
+        assert.ok(row.layouts<=10,JSON.stringify(row));
+        assert.ok(row.menuQueries<=3);
+        assert.equal(row.scheduled,stage==="attach"||stage==="rebuild"?1:0);
+        assert.equal(row.hostLookups,0);
+      }
+      if (before && stage==="attach") assert.ok(row.layouts>size);
+      results[stage]=row;
+      if (stage==="rebuild") {
+        const {first,second,closed,restored,events,changed,openWrites}=await page.evaluate(()=>window.reloadTest.interact());
+        assert.deepEqual([first,second,closed,restored],[1,1,0,true]);
+        assert.equal(events.length,1);
+        assert.equal(events[0].session_id,changed);
+        assert.equal(events[0].title,"rebuilt");
+        results.openWrites=openWrites;
+        if (!before) {
+          assert.ok(events[0].connected && events[0].matched);
+          assert.equal(openWrites,2);
+        }
+      }
+    }
+    assert.equal(results.dispose.cleanups,2*size);
+    assert.deepEqual(errors,[]);
+    console.log(JSON.stringify(results));
+  } finally {await session.detach(); await page.close();}
+}
+
+(async()=>{
+  const browser=await chromium.launch({channel:"msedge",headless:true});
+  try {
+    for(const size of [77,160]){
+      for(const before of baseline?[true,false,false,true]:[false]) await replay(browser,before,size);
+    }
+  } finally {await browser.close();}
+})().catch(error=>{console.error(error);process.exitCode=1;});

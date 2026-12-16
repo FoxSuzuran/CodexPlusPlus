@@ -251,6 +251,7 @@ function attachButtonFixture(id: string) {
     installMoreButtonEvents() {},
     installSessionMoreMenuAutoClose() {},
     installActionButtonEvents() {},
+    refreshActionButton() {},
     syncNativeSessionActionStyle() {},
     installNativeSessionActionStyleSync() {},
     syncActionGroupLayout() {},

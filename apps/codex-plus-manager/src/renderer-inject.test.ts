@@ -314,6 +314,9 @@ describe("session row action buttons", () => {
       this.parentElement = null;
     }
     cloneNode(): FakeElement { return this; }
+    contains(other: FakeElement): boolean {
+      return this === other || this.children.some(child => child.contains(other));
+    }
     addEventListener(name: string, callback: unknown) { this.listeners.set(name, callback); }
     removeEventListener(name: string) { this.listeners.delete(name); }
     matches(selector: string): boolean {
@@ -1644,7 +1647,9 @@ return { title: title.textContent, body: body.innerHTML };`)(activeTab) as { tit
     assert.deepEqual(pageNav("extensions"), { title: "拓展", body: "items:extensions" });
     assert.deepEqual(pageNav("home"), { title: "Codex++", body: "items:home" });
     // 统一刷新确实是无参调用，这条默认值才有意义。
-    assert.match(renderer, /for \(const refresh of \[\s*refreshCodexPlusPageNav,/);
+    const refresh = segment(renderer, "  function codexPlusRefreshExtensionHostsNow(", "  function refreshCodexPlusExtensionMenu(");
+    assert.match(refresh, /hosts = \[\s*refreshCodexPlusPageNav,/);
+    assert.match(refresh, /for \(const refresh of hosts\)[\s\S]*refresh\?\.\(\)/);
   });
 
   it("rebuilds nav entries left by an earlier injection so their stale handlers stop opening the old page", async () => {

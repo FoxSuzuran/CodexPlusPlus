@@ -28036,8 +28036,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (!archivePageHintVisible()) return [];
     const rows = Array.from(document.querySelectorAll("button")).filter((button) => /^(?:取消归档|Unarchive)$/i.test((button.textContent || "").trim())).map(archiveRowFromUnarchiveButton).filter(Boolean);
     rows.forEach((row) => {
-      row.dataset.codexArchivePageRow = "true";
-      row.setAttribute("data-codex-archive-page-row", "true");
+      if (row.dataset.codexArchivePageRow !== "true") row.dataset.codexArchivePageRow = "true";
     });
     return rows;
   }
@@ -28081,7 +28080,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return "";
   }
 
-  function sessionRefFromRow(row) {
+  function sessionRefFromRow(row, { idOnly = false } = {}) {
     const href = row.getAttribute("href") || row.querySelector("a")?.getAttribute("href") || "";
     const idMatch = href.match(/(?:session|conversation|thread)[=/:-]([A-Za-z0-9_.-]+)/i) || href.match(/([A-Za-z0-9_-]{8,})$/);
     const codexThreadId = row.getAttribute("data-app-action-sidebar-thread-id") || "";
@@ -28101,6 +28100,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         || codexThreadId
         || hrefId
         || fallbackId;
+    // 挂载行按钮只需会话标识。执行操作时仍从最新节点读取标题并核对宿主归属。
+    if (idOnly) return { session_id: sessionId };
     const titleNode = row.querySelector(`${selectors.threadTitle}, .truncate.select-none, .truncate.text-base`);
     const rawTitle = (titleNode?.textContent || (titleNode ? "" : (row.textContent || "Untitled session")));
     const title = (titleNode ? rawTitle : rawTitle.replace(/\s*(导出|删除|移动|移出项目)(\s*(导出|删除|移动|移出项目))*$/g, "")).trim().slice(0, 160);
@@ -38734,10 +38735,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function removeActionGroups(row) {
-    document.querySelectorAll(`.${moreMenuClass}`).forEach((menu) => {
-      if (menu.__codexSessionMoreRow === row) disposeSessionMoreMenu(menu);
+    // 菜单在 body 下，按现有组的双向归属关系回收。脱离的组由移除观察器兜底。
+    row.querySelectorAll(`.${actionGroupClass}`).forEach((group) => {
+      const menu = group.__codexSessionMoreMenu;
+      if (menu?.__codexSessionMoreRow === row) disposeSessionMoreMenu(menu);
+      group.remove();
     });
-    row.querySelectorAll(`.${actionGroupClass}`).forEach((group) => group.remove());
   }
 
   function closeSessionMoreMenu(menu, { refocus = false } = {}) {
@@ -38800,10 +38803,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const actionSelector = `.${actionGroupClass}, .${moreButtonClass}, [data-codex-plus-row-action], ${menuSelector}`;
     for (const mutation of mutations || []) {
       for (const node of mutation.removedNodes) {
-        if (node.nodeType !== 1 || (!node.matches(actionSelector) && !node.querySelector(actionSelector))) continue;
+        if (node.nodeType !== 1 || (!node.matches(actionSelector) && (node.childElementCount === 0 || !node.querySelector(actionSelector)))) continue;
         relevantRemoval = true;
         if (node.matches(menuSelector)) removedMenus.add(node);
-        node.querySelectorAll(menuSelector).forEach((menu) => removedMenus.add(menu));
+        if (node.childElementCount !== 0) node.querySelectorAll(menuSelector).forEach((menu) => removedMenus.add(menu));
       }
     }
     // 同步移动和按钮克隆替换在观察器回调前已完成，只依据最终连接状态判断。
@@ -38863,7 +38866,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   function closeSessionMoreMenus(exceptMenu = null) {
     document.querySelectorAll(`.${moreMenuClass}`).forEach((menu) => {
-      if (menu !== exceptMenu) {
+      if (menu !== exceptMenu && (!menu.hidden || menu.__codexSessionMoreKeyCleanup)) {
         closeSessionMoreMenu(menu);
       }
     });
@@ -38931,6 +38934,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const group = menu.__codexSessionMoreGroup || menu.closest?.(`.${actionGroupClass}`);
     let closeTimer = null;
     const closeIfOutside = () => {
+      if (menu.hidden) return;
       window.clearTimeout(closeTimer);
       closeTimer = window.setTimeout(() => {
         closeTimer = null;
@@ -39003,12 +39007,21 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     tooltip.style.top = `${Math.max(8, top)}px`;
   }
 
-  function refreshActionButton(originalButton, row, onActivate) {
-    if (!originalButton.isConnected) return;
-    const replacement = originalButton.cloneNode(true);
-    installActionButtonEvents(row, replacement, onActivate);
-    originalButton.replaceWith(replacement);
-    return replacement;
+  function refreshActionButton(button, row, activate) {
+    // 保留原生挂载后的克隆替换。同一轮共用一次任务，避免每个按钮都单独触发移除观察器。
+    if (!refreshActionButton.pending) {
+      const pending = refreshActionButton.pending = [];
+      setTimeout(() => {
+        refreshActionButton.pending = null;
+        for (const { button, row, activate } of pending) {
+          if (!button.isConnected || !row.contains(button) || document.activeElement === button) continue;
+          const replacement = button.cloneNode(true);
+          installActionButtonEvents(row, replacement, activate);
+          button.replaceWith(replacement);
+        }
+      }, 0);
+    }
+    refreshActionButton.pending.push({ button, row, activate });
   }
 
   // 会话行图标按钮的线性图标统一画在 16 栅格上，线宽 1.05、圆角端点：与 Codex
@@ -39177,10 +39190,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function attachButton(row, pendingLayouts) {
-    const ref = sessionRefFromRow(row);
+    const actions = sessionRowActionItems();
+    if (!actions.length) {
+      if (actionGroupFromRow(row)) removeActionGroups(row);
+      if (row.dataset.codexDeleteRow !== "false") row.dataset.codexDeleteRow = "false";
+      return;
+    }
+    const ref = sessionRefFromRow(row, { idOnly: true });
     const uncreated = !ref.session_id && isClientNewThreadId(row.getAttribute("data-app-action-sidebar-thread-id"));
-    const items = sessionRowActionItems().filter((item) => ref.session_id
-      || (uncreated && item.scriptKey === "builtin:session-delete"));
+    const items = ref.session_id ? actions : actions.filter((item) => uncreated && item.scriptKey === "builtin:session-delete");
     const inlineItems = items.filter((item) => item.placement === "inline");
     // 菜单指纹：项变了（拓展注册 / 注销）就整组重建；空串表示没有菜单项，不渲染「…」按钮。
     const moreMenuKey = items.filter((item) => item.placement !== "inline").map((item) => `ext:${item.id}`).join("|");
@@ -39188,7 +39206,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const needsMoreMenu = !!moreMenuKey;
     if (!inlineItems.length && !needsMoreMenu) {
       removeActionGroups(row);
-      row.dataset.codexDeleteRow = "false";
+      if (row.dataset.codexDeleteRow !== "false") row.dataset.codexDeleteRow = "false";
       return;
     }
     const existingGroup = actionGroupFromRow(row);
@@ -39203,8 +39221,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return;
     }
     removeActionGroups(row);
-    row.dataset.codexDeleteRow = "false";
-    row.dataset.codexDeleteRow = "true";
+    if (row.dataset.codexDeleteRow !== "true") row.dataset.codexDeleteRow = "true";
     const group = document.createElement("div");
     group.className = actionGroupClass;
     group.setAttribute("data-codex-plus-ext", "session-actions");
@@ -39260,14 +39277,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       }
       applyNativeSessionActionStyle(button);
       const activate = (event) => {
-        stopActionButtonEvent(row, button, event);
+        const currentButton = event.currentTarget || button;
+        stopActionButtonEvent(row, currentButton, event);
         if (typeof item.onActivate !== "function") return;
         runCodexPlusExtensionCallback(item.scriptKey, "rowAction.onActivate", () =>
-          item.onActivate(sessionRowActionContext(row, { button, event })));
+          item.onActivate(sessionRowActionContext(row, { button: currentButton, event })));
       };
       installActionButtonEvents(row, button, activate);
       group.appendChild(button);
-      setTimeout(() => refreshActionButton(button, row, activate), 0);
+      refreshActionButton(button, row, activate);
     });
     row.appendChild(group);
     // 先套上原生按钮外观再量布局，避免尺寸在测量后才变化。
@@ -40325,11 +40343,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const scriptKey = codexPlusCurrentExtensionScriptKey(options);
     const id = `${scriptKey}:${kind}:${options.id || codexPlusExtensionIdSeed()}`;
     const dispose = registerCodexPlusExtension(kind, registry, id, definition, scriptKey);
-    // 注册后立刻让所有入口重画一次，否则用户要等下一次 scan 才看得到新项。
-    codexPlusRefreshExtensionHosts();
+    // 注册和撤销同步更新归属入口，避免把无关的消息、侧栏和输入区一起重画。
+    codexPlusRefreshExtensionHosts(kind);
     return () => {
       dispose();
-      codexPlusRefreshExtensionHosts();
+      codexPlusRefreshExtensionHosts(kind);
     };
   }
 
@@ -40345,8 +40363,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
    * 每个消息都可能有消费方尚未初始化（例如浮层面板按需注入、overlay 未打开），
    * 所以逐项 try/catch，任何一个不存在或抛错都不影响其余。
    */
-  function codexPlusRefreshExtensionHosts() {
-    codexPlusRefreshExtensionHostsNow();
+  function codexPlusRefreshExtensionHosts(kind) {
+    codexPlusRefreshExtensionHostsNow(kind);
     scheduleCodexPlusExtensionHostsCatchUp();
   }
 
@@ -40356,22 +40374,48 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
    * 各刷新按指纹幂等，界面没变时不动 DOM。
    */
   let codexPlusExtensionHostsCatchUpTimers = [];
+  let codexPlusCatchUpQueued = false;
+  let codexPlusCatchUpOnResume = false;
   function scheduleCodexPlusExtensionHostsCatchUp() {
-    for (const timer of codexPlusExtensionHostsCatchUpTimers) clearTimeout(timer);
-    codexPlusExtensionHostsCatchUpTimers = [500, 2000, 5000].map((delay) => setTimeout(codexPlusRefreshExtensionHostsNow, delay));
+    if (codexPlusCatchUpQueued) return;
+    codexPlusCatchUpQueued = true;
+    Promise.resolve().then(() => {
+      codexPlusCatchUpQueued = false;
+      const current = () => typeof codexPlusInjectionStillCurrent !== "function" || codexPlusInjectionStillCurrent();
+      if (!current()) return;
+      for (const timer of codexPlusExtensionHostsCatchUpTimers) clearTimeout(timer);
+      codexPlusExtensionHostsCatchUpTimers = [500, 2000, 5000].map((delay) => setTimeout(() => {
+        if (!current()) return;
+        if (document.hidden) codexPlusCatchUpOnResume = true;
+        else codexPlusRefreshExtensionHostsNow();
+      }, delay));
+    });
   }
 
-  function codexPlusRefreshExtensionHostsNow() {
-    for (const refresh of [
-      refreshCodexPlusPageNav,
-      refreshCodexPlusRailNavigation,
-      refreshCodexPlusComposerActions,
-      refreshCodexPlusMessageSlots,
-      refreshCodexPlusSidePanels,
-      refreshCodexPlusUiSlots,
-      refreshExtensionSessionRows,
-      refreshCodexPlusExtensionMenu,
-    ]) {
+  function codexPlusRefreshExtensionHostsNow(kind) {
+    let hosts;
+    switch (kind) {
+      case "composerAction": hosts = [refreshCodexPlusComposerActions]; break;
+      case "messageAction":
+      case "messageDecoration": hosts = [refreshCodexPlusMessageSlots]; break;
+      case "rowAction": hosts = [refreshExtensionSessionRows]; break;
+      case "slot": hosts = [refreshCodexPlusUiSlots]; break;
+      case "sidePanel": hosts = [refreshCodexPlusSidePanels]; break;
+      case "menuItem": hosts = [refreshCodexPlusExtensionMenu]; break;
+      default:
+        // 页面和导航入口相互依赖。启动补刷也要覆盖所有晚于注册挂载的区域。
+        hosts = [
+          refreshCodexPlusPageNav,
+          refreshCodexPlusRailNavigation,
+          refreshCodexPlusComposerActions,
+          refreshCodexPlusMessageSlots,
+          refreshCodexPlusSidePanels,
+          refreshCodexPlusUiSlots,
+          refreshExtensionSessionRows,
+          refreshCodexPlusExtensionMenu,
+        ];
+    }
+    for (const refresh of hosts) {
       try {
         refresh?.();
       } catch {}
@@ -40398,15 +40442,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (typeof refreshCodexPlusSettingsNav === "function") refreshCodexPlusSettingsNav();
   }
 
-  /** 会话行按钮重画：让扫描在下一轮把这些行重建，从而带上拓展的项。 */
+  /** 合并新建按钮组的布局测量，避免重载拓展时逐行读写触发重排（#3686）。 */
   function refreshExtensionSessionRows() {
     try {
-      sessionRows().forEach((row) => {
-        // 「…」按钮只在有菜单项时出现：拓展注册 / 注销会话行操作后立刻按新指纹
-        // 重建（或摘掉）这一行的按钮组，不用等下一次扫描。
-        tryAttachButton(row);
-      });
-      syncActionGroupsLayout();
+      const layouts = [];
+      for (const row of sessionRows()) tryAttachButton(row, layouts);
+      if (layouts.length) syncActionGroupLayouts(layouts);
       archivedPageRows().forEach(attachArchivedPageDeleteButton);
     } catch {}
   }
@@ -44692,10 +44733,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const scriptKey = codexPlusCurrentExtensionScriptKey(options);
     const id = `${scriptKey}:sidePanel:${options.id || codexPlusExtensionIdSeed()}`;
     const dispose = registerCodexPlusExtension("sidePanel", codexPlusRegistry.sidePanels, id, definition, scriptKey);
-    codexPlusRefreshExtensionHosts();
+    codexPlusRefreshExtensionHosts("sidePanel");
     const handle = () => {
       dispose();
-      codexPlusRefreshExtensionHosts();
+      codexPlusRefreshExtensionHosts("sidePanel");
     };
     handle.open = () => openCodexPlusSidePanel(id);
     handle.close = () => (codexPlusOpenSidePanelState?.id === id ? closeCodexPlusSidePanel() : false);
@@ -45077,11 +45118,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const scriptKey = codexPlusCurrentExtensionScriptKey(options);
     const id = `${scriptKey}:slot:${options.id || codexPlusExtensionIdSeed()}`;
     const dispose = registerCodexPlusExtension("slot", codexPlusRegistry.slots, id, definition, scriptKey);
-    codexPlusRefreshExtensionHosts();
+    codexPlusRefreshExtensionHosts("slot");
     const handle = () => {
       dispose();
       codexPlusUiSlotVersions.delete(id);
-      codexPlusRefreshExtensionHosts();
+      codexPlusRefreshExtensionHosts("slot");
     };
     handle.refresh = () => {
       codexPlusUiSlotVersions.set(id, (codexPlusUiSlotVersions.get(id) || 0) + 1);
@@ -52822,10 +52863,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   /**
    * 按设置开关注册 / 撤销一项会话行操作（只用公开 ctx 接口）：读到、改了设置时重新判断，开着就注册、关了就撤销。
+   * 后端设置尚未返回时不提前按本地默认值注册，避免后台已关闭时启动 / 重注入先装再撤（#3686）。
    */
   function codexPlusRowActionWhen(ctx, enabled, definition) {
     let dispose = null;
     const sync = () => {
+      if (typeof codexPlusBackendSettingsLoaded === "undefined" || codexPlusBackendSettingsLoaded !== true) return;
       const wanted = !!enabled();
       if (wanted && !dispose) dispose = ctx.registerRowAction(definition, { id: definition.id });
       else if (!wanted && dispose) {
@@ -53085,8 +53128,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
   }
   /**
-   * 内置拓展「粘贴修复」：在 document 捕获阶段拦截 paste，text/plain 非空时阻止默认行为并用
-   * execCommand('insertText') 插入纯文本，避免 Codex 把 Word 复制的内容识别为附件。
+   * 内置拓展「粘贴修复」：在 document 捕获阶段提取纯文本，避免 Codex 把 Word 复制的内容识别为附件。
    *
    * 监听经 ctx.listen 挂上，拓展停用 / 被顶替时随卸载摘掉；热重注入时旧实例先卸载，不会重复挂。
    * 开关：读到后端设置前按启动时注入的 window.__CODEX_PLUS_PASTE_FIX__（settings.codexAppPasteFix），
@@ -53102,6 +53144,23 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       : window.__CODEX_PLUS_PASTE_FIX__?.enabled === true;
   }
 
+  function codexPlusPasteController(editor) {
+    // 仅使用绑定到当前输入框的控制器，避免缓存会话或并排编辑器收到粘贴。
+    for (let host = editor; host; host = host.parentElement) {
+      const key = Object.keys(host).find(name => name.startsWith("__reactFiber$"));
+      if (!key) continue;
+      for (let fiber = host[key]; fiber; fiber = fiber.return) {
+        const props = fiber.memoizedProps;
+        for (const controller of [props?.composerController, props?.editor]) {
+          if (controller?.view?.dom === editor && !controller.view.isDestroyed &&
+              typeof controller.insertTextAtSelection === "function") return controller;
+        }
+      }
+      break;
+    }
+    return null;
+  }
+
   function codexPlusPasteFixHandler(event) {
     if (!codexPlusPasteFixEnabled()) return;
     const clipboard = event.clipboardData;
@@ -53112,6 +53171,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     // 长文本放行：让 Codex 自己决定是否转成附件
     if (text.length > codexPlusPasteFixMaxInlineLength) {
       console.log("[PasteFix]", `text too long (${text.length} chars); letting Codex handle it`);
+      return;
+    }
+    const editor = event.target?.closest?.(".ProseMirror");
+    if (editor) {
+      const controller = codexPlusPasteController(editor);
+      // 多行 insertText 会在 Chromium 逐行拆分 DOM。整段只替换一次选区。
+      if (!controller || !controller.view.editable || controller.view.composing || event.isComposing ||
+          editor.getAttribute?.("contenteditable") === "false") return;
+      controller.insertTextAtSelection(text.replace(/\r\n?/g, "\n"));
+      event.preventDefault();
+      event.stopImmediatePropagation();
       return;
     }
     event.preventDefault();
@@ -54923,6 +54993,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       cancelAnimationFrame(window.__codexSessionDeleteDeferredRaf);
       window.__codexSessionDeleteDeferredRaf = 0;
       return;
+    }
+    // 后台错过的多轮拓展补刷只需针对当前页面执行一次。
+    if (typeof codexPlusCatchUpOnResume !== "undefined" && codexPlusCatchUpOnResume) {
+      codexPlusCatchUpOnResume = false;
+      codexPlusRefreshExtensionHostsNow();
     }
     // Hidden mutations describe one current DOM, not a history to replay.
     if (window.__codexSessionDeleteScanPending) {

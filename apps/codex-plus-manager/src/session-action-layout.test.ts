@@ -34,25 +34,79 @@ it("forces one batched layout from the existing resize frame", async () => {
   assert.match(startup, /syncActionGroupsLayout\(true\)/);
   assert.doesNotMatch(startup, /sessionRows\(\)\.forEach|delete group\.dataset\.codexActionLayoutStable/);
 });
-it("lays out extension rows after attachment and preserves stable groups on catch-up", () => {
-  const rows = Array.from({ length: 160 }, () => ({
-    group: { dataset: { codexActionLayoutStable: "true" } },
-  }));
-  let attached = 0;
-  let layouts = 0;
+it("batches changed extension rows and leaves stable groups alone on catch-up (#3686)", () => {
+  const rows = Array.from({ length: 160 }, () => ({ ready: false }));
+  const batches: number[] = [];
+  let archived = 0;
   const refresh = new Function(
-    "sessionRows", "tryAttachButton", "actionGroupFromRow", "syncActionGroupsLayout",
+    "sessionRows", "tryAttachButton", "syncActionGroupLayouts",
     "archivedPageRows", "attachArchivedPageDeleteButton",
     `${extract("refreshExtensionSessionRows")}; return refreshExtensionSessionRows;`,
   )(
     () => rows,
-    () => attached++,
-    (row: typeof rows[number]) => row.group,
-    () => { assert.equal(attached, rows.length); layouts++; },
-    () => [],
-    () => {},
+    (row: typeof rows[number], layouts: unknown[]) => {
+      if (!row.ready) layouts.push(row);
+      row.ready = true;
+    },
+    (entries: unknown[]) => batches.push(entries.length),
+    () => [{}],
+    () => { archived++; },
   );
   refresh();
-  assert.equal(layouts, 1);
-  assert.ok(rows.every(row => row.group.dataset.codexActionLayoutStable === "true"));
+  refresh();
+  rows[7].ready = rows[99].ready = false;
+  refresh();
+  assert.deepEqual(batches, [160, 2]);
+  assert.equal(archived, 3);
+});
+
+it("refreshes the affected host immediately, combines retries and catches up once on resume", async () => {
+  const calls: string[] = [];
+  const timers = new Map<number, () => void>();
+  const document = { hidden: false };
+  let current = true, scheduled = 0;
+  const hooks = {
+    refreshCodexPlusPageNav: () => calls.push("page"),
+    refreshCodexPlusRailNavigation: () => calls.push("rail"),
+    refreshCodexPlusComposerActions: () => calls.push("composer"),
+    refreshCodexPlusMessageSlots: () => calls.push("messages"),
+    refreshCodexPlusSidePanels: () => calls.push("panels"),
+    refreshCodexPlusUiSlots: () => calls.push("slots"),
+    refreshExtensionSessionRows: () => calls.push("rows"),
+    refreshCodexPlusExtensionMenu: () => calls.push("menu"),
+    codexPlusInjectionStillCurrent: () => current,
+    setTimeout: (callback: () => void) => {
+      timers.set(++scheduled, callback);
+      return scheduled;
+    },
+    clearTimeout: (id: number) => timers.delete(id),
+    document,
+    window: {} as Record<string, unknown>,
+  };
+  const hosts = source.slice(source.indexOf("  function codexPlusRefreshExtensionHosts("),
+    source.indexOf("  function refreshCodexPlusExtensionMenu("));
+  const resume = source.slice(source.indexOf("  const onScanVisibilityChange = "),
+    source.indexOf('  document.addEventListener("visibilitychange", onScanVisibilityChange)'));
+  const api = new Function(...Object.keys(hooks), `${hosts}\n${resume}
+    return { refresh:codexPlusRefreshExtensionHosts, resume:onScanVisibilityChange };`)(...Object.values(hooks));
+  const kinds = ["rowAction", "slot", "sidePanel", "composerAction", "messageAction", "messageDecoration", "menuItem"];
+  for (const kind of kinds) api.refresh(kind);
+  assert.deepEqual(calls, ["rows", "slots", "panels", "composer", "messages", "messages", "menu"]);
+  await Promise.resolve();
+  assert.equal(scheduled, 3);
+  calls.length = 0;
+  document.hidden = true;
+  for (const run of timers.values()) run();
+  assert.equal(calls.length, 0);
+  document.hidden = false;
+  api.resume();
+  api.resume();
+  assert.deepEqual(calls, ["page", "rail", "composer", "messages", "panels", "slots", "rows", "menu"]);
+  api.refresh("rowAction");
+  await Promise.resolve();
+  assert.equal(timers.size, 3);
+  current = false;
+  calls.length = 0;
+  for (const run of timers.values()) run();
+  assert.equal(calls.length, 0);
 });

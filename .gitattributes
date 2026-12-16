@@ -45,6 +45,7 @@ patches/bennett-sidebar-placement.patch text eol=lf
 patches/bennett-math-performance.patch text eol=lf
 patches/bennett-settings-search-performance.patch text eol=lf
 patches/bennett-settings-search-scope.patch text eol=lf
+patches/bennett-settings-index.patch text eol=lf
 patches/bennett-project-backgrounds-performance.patch text eol=lf whitespace=-blank-at-eol
 patches/bennett-quota-visibility-performance.patch text eol=lf whitespace=-blank-at-eol
 patches/bennett-slash-scan-performance.patch text eol=lf whitespace=-blank-at-eol

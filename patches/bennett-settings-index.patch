@@ -1,0 +1,252 @@
+diff --git a/market-bennett-ui-improvements.js b/market-bennett-ui-improvements.js
+index bd81b348f..393431cc9 100644
+--- a/market-bennett-ui-improvements.js
++++ b/market-bennett-ui-improvements.js
+@@ -6267,7 +6267,8 @@ const FEATURES = {
+
+     let scheduled = false;
+     let disposed = false;
+-    let lastSidebar = null;
++    let indexDirty = true;
++    let indexedPage = null;
+     let highlightTimer = null;
+     const revealTimers = new Set();
+     const pageIndex = new Map();
+@@ -6350,12 +6351,8 @@ const FEATURES = {
+     };
+
+     const findMount = (sidebar) => {
+-      const groups = Array.from(sidebar.querySelectorAll("div")).filter(
++      const itemsGroup = Array.from(sidebar.querySelectorAll("div.flex.flex-col.gap-px")).find(
+         (node) =>
+-          node instanceof HTMLElement &&
+-          node.classList.contains("flex") &&
+-          node.classList.contains("flex-col") &&
+-          node.classList.contains("gap-px") &&
+           Array.from(node.children).some(
+             (child) =>
+               child instanceof HTMLElement &&
+@@ -6363,7 +6360,6 @@ const FEATURES = {
+               visibleLabelFor(child) === "general",
+           ),
+       );
+-      const itemsGroup = groups[0];
+       const outer = itemsGroup?.parentElement;
+       if (itemsGroup instanceof HTMLElement && outer instanceof HTMLElement) {
+         const header = Array.from(outer.children).find(
+@@ -6489,24 +6485,39 @@ const FEATURES = {
+           "section, [class*='p-3'], button[class*='p-3'], button.flex.w-full",
+         ),
+       ).filter((node) => node instanceof HTMLElement);
+-      return nodes.filter((node) => {
+-        if (root.contains(node)) return false;
++      // 按文本分组后只比较同文的后代，保留最内层设置项。
++      const byText = new Map();
++      const texts = nodes.map((node) => {
++        const text = shortText(node);
++        if (text.length >= 2) {
++          if (!byText.has(text)) byText.set(text, []);
++          byText.get(text).push(node);
++        }
++        return text;
++      });
++      return nodes.filter((node, i) => {
++        if (root.contains(node) || texts[i].length < 2) return false;
+         const rect = node.getBoundingClientRect();
+         if (rect.width < 120 || rect.height < 18) return false;
+-        const text = shortText(node);
+-        if (!text || text.length < 2) return false;
+-        return !nodes.some(
+-          (other) =>
+-            other !== node &&
+-            other instanceof HTMLElement &&
+-            node.contains(other) &&
+-            shortText(other) === text,
+-        );
++        return !byText.get(texts[i]).some(other => other !== node && node.contains(other));
+       });
+     };
+
+     const updateCurrentPageIndex = (sidebar) => {
+       const page = activePageLabel(sidebar);
++      if (!indexDirty && indexedPage === page) return;
++      indexedPage = page;
++      indexDirty = false;
++      contentObserver.disconnect();
++      const surface = mainSurface();
++      if (surface) contentObserver.observe(surface, {
++        childList: true, subtree: true, characterData: true, attributes: true,
++        attributeFilter: ["class", "hidden", "open", "aria-hidden", "data-state"],
++      });
++      contentObserver.observe(sidebar, {
++        childList: true, subtree: true, characterData: true, attributes: true,
++        attributeFilter: ["class", "aria-current", "data-state", "aria-label", "title"],
++      });
+       const items = [];
+       const seen = new Set();
+       for (const node of contentCandidates()) {
+@@ -6515,9 +6526,9 @@ const FEATURES = {
+         const key = compact(title);
+         if (!title || seen.has(key)) continue;
+         seen.add(key);
+-        items.push({ page, title, text: compact(`${title} ${text}`), node });
++        items.push({ page, title, text: compact(`${title} ${text}`) });
+       }
+-      if (items.length > 0) pageIndex.set(page, items);
++      pageIndex.set(page, items);
+     };
+
+     const contentMatches = (query) => {
+@@ -6562,9 +6573,6 @@ const FEATURES = {
+     };
+
+     const findContentTarget = (match) => {
+-      if (match.node instanceof HTMLElement && document.contains(match.node)) {
+-        return match.node;
+-      }
+       const title = compact(match.title);
+       const candidates = contentCandidates();
+       return (
+@@ -6591,8 +6599,12 @@ const FEATURES = {
+
+     const revealMatch = (match, attempts = 12) => {
+       if (disposed) return;
+-      if (lastSidebar) updateCurrentPageIndex(lastSidebar);
+-      if (scrollToMatch(match)) return;
++      if (!root.isConnected) return;
++      const sidebar = findSettingsSidebar();
++      if (!sidebar) return;
++      const active = activePageLabel(sidebar);
++      if ((active === "Settings" || compact(active) === compact(match.page) ||
++           !navForPage(sidebar, match.page)) && scrollToMatch(match)) return;
+       if (attempts <= 0) return;
+       const timer = window.setTimeout(() => {
+         revealTimers.delete(timer);
+@@ -6601,7 +6613,7 @@ const FEATURES = {
+       revealTimers.add(timer);
+     };
+
+-    const renderResults = (sidebar, matches) => {
++    const renderResults = (matches) => {
+       results.replaceChildren();
+       for (const match of matches.slice(0, 5)) {
+         const button = document.createElement("button");
+@@ -6615,7 +6627,8 @@ const FEATURES = {
+           event.preventDefault();
+           event.stopImmediatePropagation();
+           clearRevealTimers();
+-          const currentSidebar = findSettingsSidebar() || sidebar;
++          const currentSidebar = findSettingsSidebar();
++          if (!currentSidebar) return;
+           navigateToPage(currentSidebar, match.page);
+           window.setTimeout(() => revealMatch(match), 0);
+         };
+@@ -6665,12 +6678,15 @@ const FEATURES = {
+
+       const sidebar = findSettingsSidebar();
+       if (!sidebar) {
+-        lastSidebar = null;
++        indexDirty = true;
++        indexedPage = null;
++        contentObserver.disconnect();
++        clearRevealTimers();
++        if (highlightTimer) clearHighlight();
+         root.remove();
+         restoreHidden(document);
+         return;
+       }
+-      lastSidebar = sidebar;
+
+       const mount = findMount(sidebar);
+       if (!root.isConnected || root.parentElement !== mount.parent) {
+@@ -6680,12 +6696,14 @@ const FEATURES = {
+       }
+
+       updateCurrentPageIndex(sidebar);
+-      restoreHidden(sidebar);
+       const query = compact(input.value);
+-      root.dataset.empty = "false";
+-      root.dataset.hasResults = "false";
+-      results.replaceChildren();
+-      if (!query) return;
++      if (!query) {
++        restoreHidden(sidebar);
++        if (root.dataset.empty !== "false") root.dataset.empty = "false";
++        if (root.dataset.hasResults !== "false") root.dataset.hasResults = "false";
++        if (results.childElementCount) results.replaceChildren();
++        return;
++      }
+
+       const matches = contentMatches(query);
+       const matchingPages = new Set(matches.map((match) => compact(match.page)));
+@@ -6702,7 +6720,7 @@ const FEATURES = {
+       if (root.parentElement instanceof HTMLElement) {
+         syncGroupVisibility(root.parentElement, query);
+       }
+-      renderResults(sidebar, matches);
++      renderResults(matches);
+       root.dataset.empty = visibleCount === 0 && matches.length === 0 ? "true" : "false";
+     };
+
+@@ -6742,9 +6760,21 @@ const FEATURES = {
+     };
+
+     // 仅在设置入口可能出现或已挂载时刷新。结果列表自己的变更不再次触发筛选。
+-    const touchesSettings = ({ target, addedNodes, removedNodes }) => {
++    const touchesSettings = ({ target, addedNodes, removedNodes, type }) => {
+       if (root.contains(target)) return false;
+-      if (lastSidebar) return true;
++      if (indexedPage !== null) {
++        // 已挂载时内容、导航内部由局部观察器处理。只补少数外层替换。
++        if (!root.isConnected) return true;
++        for (const nodes of [addedNodes, removedNodes]) {
++          for (const node of nodes) {
++            if (node.nodeType === 1 && (node.matches(".main-surface") ||
++                (node.childElementCount && node.querySelector(".main-surface")) ||
++                node.contains(root))) return true;
++          }
++        }
++        return false;
++      }
++      if (type !== "childList") return false;
+       if (target.closest?.(SIDEBAR_SELECTOR)) return true;
+       const labels = /general|appearance|configuration|account/i;
+       for (const node of addedNodes) {
+@@ -6755,12 +6785,23 @@ const FEATURES = {
+       const control = target.closest?.("button, a");
+       return !!control && (addedNodes.length || removedNodes.length) && compact(control.textContent) === "general";
+     };
++    const invalidateIndex = () => {
++      if (disposed) return;
++      indexDirty = true;
++      schedule();
++    };
++    const onResize = () => { if (indexedPage !== null) invalidateIndex(); };
++    const contentObserver = new MutationObserver(records => {
++      if (records.some(record => !root.contains(record.target))) invalidateIndex();
++    });
+     const observer = new MutationObserver(records => {
+-      if (!disposed && !scheduled && records.some(touchesSettings)) schedule();
++      if (disposed || (scheduled && indexDirty)) return;
++      if (records.some(touchesSettings)) invalidateIndex();
+     });
+     observer.observe(document.documentElement, { childList: true, subtree: true });
+     document.addEventListener("keydown", onDocumentKeydown, true);
+-    window.addEventListener("codexpp:settings-surface", schedule);
++    window.addEventListener("codexpp:settings-surface", invalidateIndex);
++    window.addEventListener("resize", onResize);
+     schedule();
+
+     api.log.info("settings search active");
+@@ -6769,7 +6810,10 @@ const FEATURES = {
+       disposed = true;
+       observer.disconnect();
+       document.removeEventListener("keydown", onDocumentKeydown, true);
+-      window.removeEventListener("codexpp:settings-surface", schedule);
++      window.removeEventListener("codexpp:settings-surface", invalidateIndex);
++      window.removeEventListener("resize", onResize);
++      contentObserver.disconnect();
++      pageIndex.clear();
+       clearRevealTimers();
+       clearHighlight();
+       restoreHidden(document);

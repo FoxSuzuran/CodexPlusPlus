@@ -254,11 +254,11 @@
     const scriptKey = codexPlusCurrentExtensionScriptKey(options);
     const id = `${scriptKey}:${kind}:${options.id || codexPlusExtensionIdSeed()}`;
     const dispose = registerCodexPlusExtension(kind, registry, id, definition, scriptKey);
-    // 注册后立刻让所有入口重画一次，否则用户要等下一次 scan 才看得到新项。
-    codexPlusRefreshExtensionHosts();
+    // 注册和撤销同步更新归属入口，避免把无关的消息、侧栏和输入区一起重画。
+    codexPlusRefreshExtensionHosts(kind);
     return () => {
       dispose();
-      codexPlusRefreshExtensionHosts();
+      codexPlusRefreshExtensionHosts(kind);
     };
   }
 
@@ -274,8 +274,8 @@
    * 每个消息都可能有消费方尚未初始化（例如浮层面板按需注入、overlay 未打开），
    * 所以逐项 try/catch，任何一个不存在或抛错都不影响其余。
    */
-  function codexPlusRefreshExtensionHosts() {
-    codexPlusRefreshExtensionHostsNow();
+  function codexPlusRefreshExtensionHosts(kind) {
+    codexPlusRefreshExtensionHostsNow(kind);
     scheduleCodexPlusExtensionHostsCatchUp();
   }
 
@@ -285,22 +285,48 @@
    * 各刷新按指纹幂等，界面没变时不动 DOM。
    */
   let codexPlusExtensionHostsCatchUpTimers = [];
+  let codexPlusCatchUpQueued = false;
+  let codexPlusCatchUpOnResume = false;
   function scheduleCodexPlusExtensionHostsCatchUp() {
-    for (const timer of codexPlusExtensionHostsCatchUpTimers) clearTimeout(timer);
-    codexPlusExtensionHostsCatchUpTimers = [500, 2000, 5000].map((delay) => setTimeout(codexPlusRefreshExtensionHostsNow, delay));
+    if (codexPlusCatchUpQueued) return;
+    codexPlusCatchUpQueued = true;
+    Promise.resolve().then(() => {
+      codexPlusCatchUpQueued = false;
+      const current = () => typeof codexPlusInjectionStillCurrent !== "function" || codexPlusInjectionStillCurrent();
+      if (!current()) return;
+      for (const timer of codexPlusExtensionHostsCatchUpTimers) clearTimeout(timer);
+      codexPlusExtensionHostsCatchUpTimers = [500, 2000, 5000].map((delay) => setTimeout(() => {
+        if (!current()) return;
+        if (document.hidden) codexPlusCatchUpOnResume = true;
+        else codexPlusRefreshExtensionHostsNow();
+      }, delay));
+    });
   }
 
-  function codexPlusRefreshExtensionHostsNow() {
-    for (const refresh of [
-      refreshCodexPlusPageNav,
-      refreshCodexPlusRailNavigation,
-      refreshCodexPlusComposerActions,
-      refreshCodexPlusMessageSlots,
-      refreshCodexPlusSidePanels,
-      refreshCodexPlusUiSlots,
-      refreshExtensionSessionRows,
-      refreshCodexPlusExtensionMenu,
-    ]) {
+  function codexPlusRefreshExtensionHostsNow(kind) {
+    let hosts;
+    switch (kind) {
+      case "composerAction": hosts = [refreshCodexPlusComposerActions]; break;
+      case "messageAction":
+      case "messageDecoration": hosts = [refreshCodexPlusMessageSlots]; break;
+      case "rowAction": hosts = [refreshExtensionSessionRows]; break;
+      case "slot": hosts = [refreshCodexPlusUiSlots]; break;
+      case "sidePanel": hosts = [refreshCodexPlusSidePanels]; break;
+      case "menuItem": hosts = [refreshCodexPlusExtensionMenu]; break;
+      default:
+        // 页面和导航入口相互依赖。启动补刷也要覆盖所有晚于注册挂载的区域。
+        hosts = [
+          refreshCodexPlusPageNav,
+          refreshCodexPlusRailNavigation,
+          refreshCodexPlusComposerActions,
+          refreshCodexPlusMessageSlots,
+          refreshCodexPlusSidePanels,
+          refreshCodexPlusUiSlots,
+          refreshExtensionSessionRows,
+          refreshCodexPlusExtensionMenu,
+        ];
+    }
+    for (const refresh of hosts) {
       try {
         refresh?.();
       } catch {}
@@ -327,15 +353,12 @@
     if (typeof refreshCodexPlusSettingsNav === "function") refreshCodexPlusSettingsNav();
   }
 
-  /** 会话行按钮重画：让扫描在下一轮把这些行重建，从而带上拓展的项。 */
+  /** 合并新建按钮组的布局测量，避免重载拓展时逐行读写触发重排（#3686）。 */
   function refreshExtensionSessionRows() {
     try {
-      sessionRows().forEach((row) => {
-        // 「…」按钮只在有菜单项时出现：拓展注册 / 注销会话行操作后立刻按新指纹
-        // 重建（或摘掉）这一行的按钮组，不用等下一次扫描。
-        tryAttachButton(row);
-      });
-      syncActionGroupsLayout();
+      const layouts = [];
+      for (const row of sessionRows()) tryAttachButton(row, layouts);
+      if (layouts.length) syncActionGroupLayouts(layouts);
       archivedPageRows().forEach(attachArchivedPageDeleteButton);
     } catch {}
   }

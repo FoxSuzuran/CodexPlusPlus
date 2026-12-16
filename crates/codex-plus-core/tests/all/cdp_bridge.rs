@@ -2445,8 +2445,21 @@ fn injection_script_controls_plugin_patch_with_enhancement_settings() {
     let script = assets::injection_script(57321);
 
     assert!(script.contains("function codexPluginMarketplacePatchEnabled()"));
-    assert!(script.contains(
-        "return codexPlusBackendSettingsLoaded && !!codexPlusSettings().pluginMarketplaceUnlock"
+    let enabled = script
+        .split_once("function codexPluginMarketplacePatchEnabled()")
+        .unwrap()
+        .1
+        .split_once("\n  }")
+        .unwrap()
+        .0;
+    assert!(enabled.contains("!codexPlusBackendSettingsLoaded"));
+    assert!(enabled.contains("codexPlusBackendSettings.enhancementsEnabled === false"));
+    assert!(enabled.contains("__codexPlusBuiltinInactive?.has(\"plugin-market-unlock\")"));
+    assert!(
+        enabled.contains("const enabled = codexPlusBackendSettings.codexAppPluginMarketplaceUnlock")
+    );
+    assert!(enabled.contains(
+        "return typeof enabled === \"boolean\" ? enabled : !!codexPlusSettings().pluginMarketplaceUnlock"
     ));
     assert!(script.contains("if (!codexPluginMarketplacePatchEnabled()) return"));
     assert!(!script.contains("pluginPatchDisabledInRelayMode"));
@@ -3138,11 +3151,26 @@ fn injection_script_guards_temporary_new_thread_ids_before_delete() {
     assert!(script.contains("return deleteUncreatedSession(row, button);"));
     assert!(script.contains("function uncreatedSessionActionFromRow(row)"));
     // 切换会话可以改历史容器的 ID，也可以直接激活已挂载的标签页。
-    assert!(script.contains(concat!(
-        "attributeFilter: [\"data-app-action-sidebar-thread-id\", \"href\", ",
-        "\"data-above-composer-conversation-id\", \"data-app-shell-active-page\", ",
-        "\"data-model-picker-view\"]"
-    )));
+    let attributes = script
+        .split_once("window.__codexSessionDeleteObserver?.observe(")
+        .unwrap()
+        .1
+        .split_once("attributeFilter: [")
+        .unwrap()
+        .1
+        .split_once(']')
+        .unwrap()
+        .0;
+    for name in [
+        "data-app-action-sidebar-thread-id",
+        "href",
+        "data-above-composer-conversation-id",
+        "data-app-shell-active-page",
+        "data-codex-composer-root",
+        "data-model-picker-view",
+    ] {
+        assert!(attributes.contains(&format!("\"{name}\"")), "{name}");
+    }
 
     let cases = run_session_ref_contract_harness();
     assert_eq!(

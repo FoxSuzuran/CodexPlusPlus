@@ -5,10 +5,12 @@
   }
 
   function removeActionGroups(row) {
-    document.querySelectorAll(`.${moreMenuClass}`).forEach((menu) => {
-      if (menu.__codexSessionMoreRow === row) disposeSessionMoreMenu(menu);
+    // 菜单在 body 下，按现有组的双向归属关系回收。脱离的组由移除观察器兜底。
+    row.querySelectorAll(`.${actionGroupClass}`).forEach((group) => {
+      const menu = group.__codexSessionMoreMenu;
+      if (menu?.__codexSessionMoreRow === row) disposeSessionMoreMenu(menu);
+      group.remove();
     });
-    row.querySelectorAll(`.${actionGroupClass}`).forEach((group) => group.remove());
   }
 
   function closeSessionMoreMenu(menu, { refocus = false } = {}) {
@@ -71,10 +73,10 @@
     const actionSelector = `.${actionGroupClass}, .${moreButtonClass}, [data-codex-plus-row-action], ${menuSelector}`;
     for (const mutation of mutations || []) {
       for (const node of mutation.removedNodes) {
-        if (node.nodeType !== 1 || (!node.matches(actionSelector) && !node.querySelector(actionSelector))) continue;
+        if (node.nodeType !== 1 || (!node.matches(actionSelector) && (node.childElementCount === 0 || !node.querySelector(actionSelector)))) continue;
         relevantRemoval = true;
         if (node.matches(menuSelector)) removedMenus.add(node);
-        node.querySelectorAll(menuSelector).forEach((menu) => removedMenus.add(menu));
+        if (node.childElementCount !== 0) node.querySelectorAll(menuSelector).forEach((menu) => removedMenus.add(menu));
       }
     }
     // 同步移动和按钮克隆替换在观察器回调前已完成，只依据最终连接状态判断。
@@ -134,7 +136,7 @@
 
   function closeSessionMoreMenus(exceptMenu = null) {
     document.querySelectorAll(`.${moreMenuClass}`).forEach((menu) => {
-      if (menu !== exceptMenu) {
+      if (menu !== exceptMenu && (!menu.hidden || menu.__codexSessionMoreKeyCleanup)) {
         closeSessionMoreMenu(menu);
       }
     });
@@ -202,6 +204,7 @@
     const group = menu.__codexSessionMoreGroup || menu.closest?.(`.${actionGroupClass}`);
     let closeTimer = null;
     const closeIfOutside = () => {
+      if (menu.hidden) return;
       window.clearTimeout(closeTimer);
       closeTimer = window.setTimeout(() => {
         closeTimer = null;
@@ -274,12 +277,21 @@
     tooltip.style.top = `${Math.max(8, top)}px`;
   }
 
-  function refreshActionButton(originalButton, row, onActivate) {
-    if (!originalButton.isConnected) return;
-    const replacement = originalButton.cloneNode(true);
-    installActionButtonEvents(row, replacement, onActivate);
-    originalButton.replaceWith(replacement);
-    return replacement;
+  function refreshActionButton(button, row, activate) {
+    // 保留原生挂载后的克隆替换。同一轮共用一次任务，避免每个按钮都单独触发移除观察器。
+    if (!refreshActionButton.pending) {
+      const pending = refreshActionButton.pending = [];
+      setTimeout(() => {
+        refreshActionButton.pending = null;
+        for (const { button, row, activate } of pending) {
+          if (!button.isConnected || !row.contains(button) || document.activeElement === button) continue;
+          const replacement = button.cloneNode(true);
+          installActionButtonEvents(row, replacement, activate);
+          button.replaceWith(replacement);
+        }
+      }, 0);
+    }
+    refreshActionButton.pending.push({ button, row, activate });
   }
 
   // 会话行图标按钮的线性图标统一画在 16 栅格上，线宽 1.05、圆角端点：与 Codex
@@ -448,10 +460,15 @@
   }
 
   function attachButton(row, pendingLayouts) {
-    const ref = sessionRefFromRow(row);
+    const actions = sessionRowActionItems();
+    if (!actions.length) {
+      if (actionGroupFromRow(row)) removeActionGroups(row);
+      if (row.dataset.codexDeleteRow !== "false") row.dataset.codexDeleteRow = "false";
+      return;
+    }
+    const ref = sessionRefFromRow(row, { idOnly: true });
     const uncreated = !ref.session_id && isClientNewThreadId(row.getAttribute("data-app-action-sidebar-thread-id"));
-    const items = sessionRowActionItems().filter((item) => ref.session_id
-      || (uncreated && item.scriptKey === "builtin:session-delete"));
+    const items = ref.session_id ? actions : actions.filter((item) => uncreated && item.scriptKey === "builtin:session-delete");
     const inlineItems = items.filter((item) => item.placement === "inline");
     // 菜单指纹：项变了（拓展注册 / 注销）就整组重建；空串表示没有菜单项，不渲染「…」按钮。
     const moreMenuKey = items.filter((item) => item.placement !== "inline").map((item) => `ext:${item.id}`).join("|");
@@ -459,7 +476,7 @@
     const needsMoreMenu = !!moreMenuKey;
     if (!inlineItems.length && !needsMoreMenu) {
       removeActionGroups(row);
-      row.dataset.codexDeleteRow = "false";
+      if (row.dataset.codexDeleteRow !== "false") row.dataset.codexDeleteRow = "false";
       return;
     }
     const existingGroup = actionGroupFromRow(row);
@@ -474,8 +491,7 @@
       return;
     }
     removeActionGroups(row);
-    row.dataset.codexDeleteRow = "false";
-    row.dataset.codexDeleteRow = "true";
+    if (row.dataset.codexDeleteRow !== "true") row.dataset.codexDeleteRow = "true";
     const group = document.createElement("div");
     group.className = actionGroupClass;
     group.setAttribute("data-codex-plus-ext", "session-actions");
@@ -531,14 +547,15 @@
       }
       applyNativeSessionActionStyle(button);
       const activate = (event) => {
-        stopActionButtonEvent(row, button, event);
+        const currentButton = event.currentTarget || button;
+        stopActionButtonEvent(row, currentButton, event);
         if (typeof item.onActivate !== "function") return;
         runCodexPlusExtensionCallback(item.scriptKey, "rowAction.onActivate", () =>
-          item.onActivate(sessionRowActionContext(row, { button, event })));
+          item.onActivate(sessionRowActionContext(row, { button: currentButton, event })));
       };
       installActionButtonEvents(row, button, activate);
       group.appendChild(button);
-      setTimeout(() => refreshActionButton(button, row, activate), 0);
+      refreshActionButton(button, row, activate);
     });
     row.appendChild(group);
     // 先套上原生按钮外观再量布局，避免尺寸在测量后才变化。

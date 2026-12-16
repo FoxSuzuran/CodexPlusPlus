@@ -641,8 +641,7 @@
     if (!archivePageHintVisible()) return [];
     const rows = Array.from(document.querySelectorAll("button")).filter((button) => /^(?:取消归档|Unarchive)$/i.test((button.textContent || "").trim())).map(archiveRowFromUnarchiveButton).filter(Boolean);
     rows.forEach((row) => {
-      row.dataset.codexArchivePageRow = "true";
-      row.setAttribute("data-codex-archive-page-row", "true");
+      if (row.dataset.codexArchivePageRow !== "true") row.dataset.codexArchivePageRow = "true";
     });
     return rows;
   }
@@ -686,7 +685,7 @@
     return "";
   }
 
-  function sessionRefFromRow(row) {
+  function sessionRefFromRow(row, { idOnly = false } = {}) {
     const href = row.getAttribute("href") || row.querySelector("a")?.getAttribute("href") || "";
     const idMatch = href.match(/(?:session|conversation|thread)[=/:-]([A-Za-z0-9_.-]+)/i) || href.match(/([A-Za-z0-9_-]{8,})$/);
     const codexThreadId = row.getAttribute("data-app-action-sidebar-thread-id") || "";
@@ -706,6 +705,8 @@
         || codexThreadId
         || hrefId
         || fallbackId;
+    // 挂载行按钮只需会话标识。执行操作时仍从最新节点读取标题并核对宿主归属。
+    if (idOnly) return { session_id: sessionId };
     const titleNode = row.querySelector(`${selectors.threadTitle}, .truncate.select-none, .truncate.text-base`);
     const rawTitle = (titleNode?.textContent || (titleNode ? "" : (row.textContent || "Untitled session")));
     const title = (titleNode ? rawTitle : rawTitle.replace(/\s*(导出|删除|移动|移出项目)(\s*(导出|删除|移动|移出项目))*$/g, "")).trim().slice(0, 160);

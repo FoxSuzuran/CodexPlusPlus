@@ -429,10 +429,10 @@
     const scriptKey = codexPlusCurrentExtensionScriptKey(options);
     const id = `${scriptKey}:sidePanel:${options.id || codexPlusExtensionIdSeed()}`;
     const dispose = registerCodexPlusExtension("sidePanel", codexPlusRegistry.sidePanels, id, definition, scriptKey);
-    codexPlusRefreshExtensionHosts();
+    codexPlusRefreshExtensionHosts("sidePanel");
     const handle = () => {
       dispose();
-      codexPlusRefreshExtensionHosts();
+      codexPlusRefreshExtensionHosts("sidePanel");
     };
     handle.open = () => openCodexPlusSidePanel(id);
     handle.close = () => (codexPlusOpenSidePanelState?.id === id ? closeCodexPlusSidePanel() : false);
@@ -814,11 +814,11 @@
     const scriptKey = codexPlusCurrentExtensionScriptKey(options);
     const id = `${scriptKey}:slot:${options.id || codexPlusExtensionIdSeed()}`;
     const dispose = registerCodexPlusExtension("slot", codexPlusRegistry.slots, id, definition, scriptKey);
-    codexPlusRefreshExtensionHosts();
+    codexPlusRefreshExtensionHosts("slot");
     const handle = () => {
       dispose();
       codexPlusUiSlotVersions.delete(id);
-      codexPlusRefreshExtensionHosts();
+      codexPlusRefreshExtensionHosts("slot");
     };
     handle.refresh = () => {
       codexPlusUiSlotVersions.set(id, (codexPlusUiSlotVersions.get(id) || 0) + 1);

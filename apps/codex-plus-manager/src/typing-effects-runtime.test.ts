@@ -16,7 +16,7 @@ function fixture(initialMode = "rainbow") {
   const created: FakeElement[] = [];
   const drawing: string[] = [];
   const settings = { typingEffect: initialMode };
-  const measurements = { geometry: 0, canvas: 0 };
+  const measurements = { geometry: 0, canvas: 0, clears: [] as number[][] };
   let now = 100, frameId = 0, rootZoom = 1;
   const add = (map: Map<string, Set<Listener>>, name: string, handler: Listener) => {
     if (!map.has(name)) map.set(name, new Set());
@@ -24,7 +24,8 @@ function fixture(initialMode = "rainbow") {
   };
   const remove = (map: Map<string, Set<Listener>>, name: string, handler: Listener) => map.get(name)?.delete(handler);
   const drawingContext = {
-    setTransform() {}, clearRect() { drawing.push("clear"); }, save() {}, restore() {}, translate() {}, rotate() {},
+    setTransform() {}, clearRect(...args: number[]) { drawing.push("clear"); measurements.clears.push(args); },
+    save() {}, restore() {}, translate() {}, rotate() {},
     fillRect() { drawing.push("spark"); }, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
     fill() { drawing.push("star"); }, globalAlpha: 1, fillStyle: "",
   };
@@ -139,7 +140,11 @@ function fixture(initialMode = "rainbow") {
     removeEventListener(name: string, handler: Listener) { remove(windowListeners, name, handler); },
     testApi: undefined as unknown as {
       install(): void; uninstall(): void; sync(): void; caret(editor: FakeElement): { x: number; y: number };
-      state: { particles: { x: number; y: number; star: boolean }[]; canvas: FakeElement | null; composition: unknown };
+      state: {
+        particles: { x: number; y: number; star: boolean }[];
+        bounds: { left: number; top: number; width: number; height: number; right: number; bottom: number };
+        canvas: FakeElement | null; composition: unknown;
+      };
     },
   };
   const context = createContext({
@@ -301,16 +306,46 @@ test("typing effects size the canvas before insertion and respect resize and pix
   const f = fixture();
   f.insert("a");
   assert.equal(f.measurements.canvas, 0);
-  assert.equal(Reflect.get(f.api.state.canvas!, "width"), 2048);
-  assert.equal(Reflect.get(f.api.state.canvas!, "height"), 1536);
+  const { width, height } = f.api.state.bounds;
+  assert.ok(width < 512 && height < 512);
+  assert.equal(Reflect.get(f.api.state.canvas!, "width"), width * 2);
+  assert.equal(Reflect.get(f.api.state.canvas!, "height"), height * 2);
   f.window.innerWidth = 900;
   f.window.innerHeight = 640;
   f.window.devicePixelRatio = 1.25;
   for (const resize of f.windowListeners.get("resize")!) resize({});
   f.insert("b");
   assert.equal(f.measurements.canvas, 0);
-  assert.equal(Reflect.get(f.api.state.canvas!, "width"), 1125);
-  assert.equal(Reflect.get(f.api.state.canvas!, "height"), 800);
+  assert.equal(Reflect.get(f.api.state.canvas!, "width"), Math.round(f.api.state.bounds.width * 1.25));
+  assert.equal(Reflect.get(f.api.state.canvas!, "height"), Math.round(f.api.state.bounds.height * 1.25));
+});
+
+test("local canvas covers the previous burst and a distant caret without full-window clears", () => {
+  for (const mode of ["stars", "rainbow", "fireworks"]) {
+    const f = fixture(mode);
+    f.insert("a");
+    const canvas = f.api.state.canvas;
+    const first = f.api.state.bounds;
+    f.frame();
+    const centers = f.api.state.particles.map(p => [p.x - first.left, p.y - first.top]);
+    f.frame();
+    const [x, y, w, h] = f.measurements.clears[0];
+    assert.ok(w * h < 1024 * 768 / 500);
+    for (const [cx, cy] of centers) {
+      assert.ok(x <= cx - 6 && y <= cy - 6 && x + w >= cx + 6 && y + h >= cy + 6);
+    }
+    f.advance(45);
+    f.editor.rect = { left: 730, top: 590, width: 240, height: 100, right: 970, bottom: 690 };
+    f.insert("b");
+    assert.equal(f.api.state.canvas, canvas);
+    const next = f.api.state.bounds;
+    assert.ok(next.left <= first.left && next.top <= first.top && next.right >= 900 && next.bottom === 768);
+    assert.equal(f.api.state.particles.length, centers.length * 2);
+    f.frame();
+    assert.equal(f.measurements.clears.length, 1, "resizing already cleared the bitmap");
+    for (let i = 0; i < 55; i++) f.frame();
+    assert.equal(f.api.state.canvas, null);
+  }
 });
 
 test("typing effects read geometry only for a burst, never for disabled input or animation frames", () => {

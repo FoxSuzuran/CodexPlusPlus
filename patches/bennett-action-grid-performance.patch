@@ -1,0 +1,168 @@
+diff --git a/market-bennett-ui-improvements.js b/market-bennett-ui-improvements.js
+index ddf1792b0..b42dd342c 100644
+--- a/market-bennett-ui-improvements.js
++++ b/market-bennett-ui-improvements.js
+@@ -6963,6 +6963,7 @@ const FEATURES = {
+     };
+
+     const cleanupMarks = () => {
++      activeOriginals = [];
+       for (const node of marked) {
+         node.removeAttribute(ATTR);
+         if (node.dataset.codexppSidebarActionPrevClass !== undefined) {
+@@ -7038,57 +7039,45 @@ const FEATURES = {
+       return count > 1;
+     };
+
++    const sidebarSelector = "aside.pointer-events-auto.relative.flex";
+     const findMainSidebar = () => {
+-      const aside = document.querySelector(
+-        [
+-          "aside.pointer-events-auto.relative.flex.overflow-hidden",
+-          "aside.pointer-events-auto.relative.flex.overflow-visible",
+-          "aside.pointer-events-auto.relative.flex",
+-        ].join(", "),
+-      );
++      const aside = document.querySelector(sidebarSelector);
+       if (aside instanceof HTMLElement) return aside;
+       return null;
+     };
+
+-    const findActionButtons = (options = {}) => {
+-      const sidebar = findMainSidebar();
++    const findActionButtons = ({ sidebar = findMainSidebar() } = {}) => {
+       if (!sidebar) return null;
+-      const sidebarRect = sidebar.getBoundingClientRect();
+-      const candidates = Array.from(sidebar.querySelectorAll("button, a"))
+-        .filter(
+-          (node) => {
+-            if (!(node instanceof HTMLElement)) return false;
+-            if (
+-              node.getAttribute(ATTR) === "original" ||
+-              node.getAttribute(ATTR) === "source-original" ||
+-              node.getAttribute(ATTR) === "overlay" ||
+-              isCompositeActionText(node)
+-            ) {
+-              return false;
+-            }
+-            const rect = node.getBoundingClientRect();
+-            if (rect.width <= 0 || rect.height <= 0) return false;
+-            return rect.top - sidebarRect.top < 260;
+-          },
+-        )
+-        .sort((a, b) => {
+-          const ar = a.getBoundingClientRect();
+-          const br = b.getBoundingClientRect();
+-          return ar.top - br.top || ar.left - br.left;
+-        });
+-      const byLabel = new Map();
+-      for (const node of candidates) {
++      // 本地化界面可能没有整组入口。先按标签筛选，缺少任一项时不触发布局。
++      const candidates = new Map();
++      for (const node of sidebar.querySelectorAll("button, a")) {
++        if (!(node instanceof HTMLElement)) continue;
++        const mark = node.getAttribute(ATTR);
++        if (mark === "original" || mark === "source-original" || mark === "overlay") continue;
++        if (!node.getAttribute("aria-label") && !/chat|search|plugin|automation/i.test(node.textContent)) continue;
+         const label = buttonLabel(node);
+         const action = actions.find((item) => item.aliases.includes(label));
+-        if (action && !byLabel.has(action.key)) {
+-          byLabel.set(action.key, node);
++        if (!action || isCompositeActionText(node)) continue;
++        if (!candidates.has(action)) candidates.set(action, []);
++        candidates.get(action).push(node);
++      }
++      if (candidates.size !== actions.length) return null;
++      const sidebarRect = sidebar.getBoundingClientRect();
++      const result = [];
++      for (const action of actions) {
++        let original, best;
++        for (const node of candidates.get(action)) {
++          const rect = node.getBoundingClientRect();
++          if (rect.width <= 0 || rect.height <= 0 || rect.top - sidebarRect.top >= 260) continue;
++          if (!best || rect.top < best.top || (rect.top === best.top && rect.left < best.left)) {
++            best = rect;
++            original = node;
++          }
+         }
++        if (!original) return null;
++        result.push({ ...action, original });
+       }
+-      if (actions.some((action) => !byLabel.has(action.key))) return null;
+-      return actions.map((action) => ({
+-        ...action,
+-        original: byLabel.get(action.key),
+-      }));
++      return result;
+     };
+
+     const commonAncestor = (nodes) => {
+@@ -7270,9 +7259,9 @@ const FEATURES = {
+
+     const apply = () => {
+       const sidebar = findMainSidebar();
+-      if (!sidebar) return;
++      if (!sidebar) return cleanupMarks();
+
+-      const actionButtons = findActionButtons();
++      const actionButtons = findActionButtons({ sidebar });
+       if (!actionButtons) {
+         cleanupMarks();
+         return;
+@@ -7325,17 +7314,35 @@ const FEATURES = {
+     };
+
+     let applyTimer = 0;
++    let pendingGrid = false;
+     const scheduleApply = (delay = 120) => {
+       if (applyTimer) window.clearTimeout(applyTimer);
++      pendingGrid = true;
++      if (document.hidden) return;
+       applyTimer = window.setTimeout(() => {
+         applyTimer = 0;
++        if (document.hidden) return;
++        pendingGrid = false;
+         apply();
+       }, delay);
+     };
++    const resumeGrid = () => {
++      if (pendingGrid && !document.hidden) scheduleApply(0);
++    };
+     const mutationsTouchActions = (records) => {
+-      if (!activeOriginals.length || activeOriginals.some((node) => !node.isConnected)) {
+-        return true;
++      if (!activeOriginals.length) {
++        return records.some(({ target, addedNodes, removedNodes }) => {
++          if (target.closest?.(sidebarSelector)) return true;
++          for (const nodes of [addedNodes, removedNodes]) {
++            for (const node of nodes) {
++              if (node instanceof Element && (node.matches(sidebarSelector) ||
++                  (node.childElementCount && node.querySelector(sidebarSelector)))) return true;
++            }
++          }
++          return false;
++        });
+       }
++      if (activeOriginals.some((node) => !node.isConnected)) return true;
+       return records.some((record) => {
+         const target = record.target instanceof Element
+           ? record.target
+@@ -7353,7 +7360,9 @@ const FEATURES = {
+     };
+
+     clearStaleNodes();
+-    apply();
++    if (document.hidden) pendingGrid = true;
++    else apply();
++    document.addEventListener("visibilitychange", resumeGrid);
+     const obs = new MutationObserver((records) => {
+       if (mutationsTouchActions(records)) scheduleApply();
+     });
+@@ -7363,6 +7372,7 @@ const FEATURES = {
+
+     return () => {
+       obs.disconnect();
++      document.removeEventListener("visibilitychange", resumeGrid);
+       if (applyTimer) window.clearTimeout(applyTimer);
+       removeWrapper();
+       cleanupMarks();

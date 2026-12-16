@@ -4,12 +4,17 @@
   function createCodexPlusTypingEffects(getMode) {
     const codexPlusTypingEffects = {
       installed: false, disposed: false, mode: "off", canvas: null, context: null,
-      bounds: null, particles: [], frame: null, frameAt: 0, lastBurstAt: -Infinity,
+      bounds: null, dirty: null, particles: [], frame: null, frameAt: 0, lastBurstAt: -Infinity,
       editor: null, composition: null, compositionFrame: null, media: null,
     };
     const codexPlusTypingEffectMaxParticles = 180;
     const codexPlusTypingEffectInterval = 40;
     const codexPlusTypingEffectOwner = "typing-effects";
+    const starPoints = Array.from({ length: 10 }, (_, index) => {
+      const angle = index * Math.PI / 5 - Math.PI / 2;
+      const radius = index % 2 ? .42 : 1;
+      return [Math.cos(angle) * radius, Math.sin(angle) * radius];
+    });
 
     function codexPlusTypingEffectMode() {
       const value = getMode();
@@ -31,7 +36,7 @@
       if (state.frame !== null) cancelAnimationFrame(state.frame);
       state.frame = null;
       state.canvas?.remove();
-      state.canvas = state.context = state.bounds = state.editor = null;
+      state.canvas = state.context = state.bounds = state.dirty = state.editor = null;
       if (resetComposition !== false) {
         state.composition = null;
         if (state.compositionFrame !== null) cancelAnimationFrame(state.compositionFrame);
@@ -157,26 +162,46 @@
       return { x: Math.max(box.left, Math.min(box.right, point.x)), y: Math.max(box.top, Math.min(box.bottom, point.y)) };
     }
 
-    function createCodexPlusTypingEffectCanvas() {
+    function createCodexPlusTypingEffectCanvas(point) {
       const state = codexPlusTypingEffects;
-      if (state.canvas?.isConnected) return true;
-      const canvas = document.createElement("canvas");
-      canvas.setAttribute("data-codex-plus-ext", codexPlusTypingEffectOwner);
-      canvas.setAttribute("aria-hidden", "true");
+      const width = window.innerWidth, height = window.innerHeight;
+      if (!(width > 0 && height > 0)) return false;
+      // 最长 780 ms，初速不超过 165 px/s，重力不超过 180 px/s²，另留旋转和抗锯齿余量。
+      const left = Math.max(0, Math.floor(point.x - 144));
+      const right = Math.min(width, Math.ceil(point.x + 144));
+      const top = Math.max(0, Math.floor(point.y - 144));
+      const bottom = Math.min(height, Math.ceil(point.y + 200));
+      if (right <= left || bottom <= top) return false;
+      const previous = state.canvas?.isConnected ? state.bounds : null;
+      if (previous && left >= previous.left && right <= previous.right
+          && top >= previous.top && bottom <= previous.bottom) return true;
+      // 输入换行或移动光标时分块扩展，保留仍在飞行的粒子。整轮结束时释放画布。
+      const bounds = {
+        left: Math.min(previous?.left ?? width, Math.max(0, left - 96)),
+        right: Math.max(previous?.right ?? 0, Math.min(width, right + 96)),
+        top: Math.min(previous?.top ?? height, Math.max(0, top - 48)),
+        bottom: Math.max(previous?.bottom ?? 0, Math.min(height, bottom + 48)),
+      };
+      bounds.width = bounds.right - bounds.left;
+      bounds.height = bounds.bottom - bounds.top;
+      const canvas = previous ? state.canvas : document.createElement("canvas");
+      if (!previous) {
+        canvas.setAttribute("data-codex-plus-ext", codexPlusTypingEffectOwner);
+        canvas.setAttribute("aria-hidden", "true");
+      }
       Object.assign(canvas.style, {
-        position: "fixed", top: "0", left: "0", width: "100%", height: "100%", pointerEvents: "none",
-        zIndex: "2147483000", background: "transparent",
+        position: "fixed", top: `${bounds.top / height * 100}%`, left: `${bounds.left / width * 100}%`,
+        width: `${bounds.width / width * 100}%`, height: `${bounds.height / height * 100}%`,
+        pointerEvents: "none", zIndex: "2147483000", background: "transparent",
       });
-      const context = canvas.getContext("2d");
+      const context = previous ? state.context : canvas.getContext("2d");
       if (!context) return false;
-      // 光标和固定画布共用视口坐标。挂载前确定尺寸，避免每次开始打字都强制同步布局。
-      const bounds = { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
       const ratio = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
       canvas.width = Math.max(1, Math.round(bounds.width * ratio));
       canvas.height = Math.max(1, Math.round(bounds.height * ratio));
-      context.setTransform(ratio, 0, 0, ratio, 0, 0);
-      document.documentElement.appendChild(canvas);
-      Object.assign(state, { canvas, context, bounds });
+      context.setTransform(canvas.width / bounds.width, 0, 0, canvas.height / bounds.height, 0, 0);
+      if (!previous) document.documentElement.appendChild(canvas);
+      Object.assign(state, { canvas, context, bounds, dirty: null });
       return true;
     }
 
@@ -190,10 +215,14 @@
       const elapsed = state.frameAt ? Math.max(0, Math.min(32, timestamp - state.frameAt)) : 16;
       state.frameAt = timestamp;
       const context = state.context;
-      context.clearRect(0, 0, state.bounds.width, state.bounds.height);
-      state.particles = state.particles.filter((particle) => {
+      const dirty = state.dirty;
+      if (dirty) context.clearRect(dirty.x, dirty.y, dirty.width, dirty.height);
+      let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+      let live = 0;
+      for (const particle of state.particles) {
         particle.age += elapsed;
-        if (particle.age >= particle.life) return false;
+        if (particle.age >= particle.life) continue;
+        state.particles[live++] = particle;
         particle.x += particle.vx * elapsed / 1000;
         particle.y += particle.vy * elapsed / 1000;
         particle.vy += particle.gravity * elapsed / 1000;
@@ -201,23 +230,33 @@
         context.save();
         context.globalAlpha = alpha;
         context.fillStyle = particle.color;
-        context.translate(particle.x - state.bounds.left, particle.y - state.bounds.top);
+        const x = particle.x - state.bounds.left, y = particle.y - state.bounds.top;
+        left = Math.min(left, x);
+        right = Math.max(right, x);
+        top = Math.min(top, y);
+        bottom = Math.max(bottom, y);
+        context.translate(x, y);
         context.rotate(particle.rotation + particle.age / 700);
         if (particle.star) {
           context.beginPath();
           for (let index = 0; index < 10; index++) {
-            const radius = particle.size * (index % 2 ? .42 : 1);
-            const angle = index * Math.PI / 5 - Math.PI / 2;
-            if (index === 0) context.moveTo(Math.cos(angle) * radius, Math.sin(angle) * radius);
-            else context.lineTo(Math.cos(angle) * radius, Math.sin(angle) * radius);
+            const vertex = starPoints[index];
+            if (index === 0) context.moveTo(vertex[0] * particle.size, vertex[1] * particle.size);
+            else context.lineTo(vertex[0] * particle.size, vertex[1] * particle.size);
           }
           context.closePath(); context.fill();
         } else context.fillRect(-particle.size / 2, -particle.size / 2, particle.size, particle.size * 1.7);
         context.restore();
-        return true;
-      });
-      if (state.particles.length) state.frame = requestAnimationFrame(drawCodexPlusTypingEffects);
-      else clearCodexPlusTypingEffects(false);
+      }
+      state.particles.length = live;
+      if (!live) return clearCodexPlusTypingEffects(false);
+      // 星光及旋转矩形都在中心 6 px 内，多清 2 px 覆盖亚像素边缘。
+      state.dirty = dirty || {};
+      state.dirty.x = Math.floor(left) - 8;
+      state.dirty.y = Math.floor(top) - 8;
+      state.dirty.width = Math.ceil(right) + 8 - state.dirty.x;
+      state.dirty.height = Math.ceil(bottom) + 8 - state.dirty.y;
+      state.frame = requestAnimationFrame(drawCodexPlusTypingEffects);
     }
 
     function emitCodexPlusTypingEffects(editor) {
@@ -229,7 +268,7 @@
       const available = codexPlusTypingEffectMaxParticles - state.particles.length;
       if (available <= 0) return false;
       const point = codexPlusTypingEffectCaret(editor);
-      if (!point || !createCodexPlusTypingEffectCanvas()) return false;
+      if (!point || !createCodexPlusTypingEffectCanvas(point)) return false;
       state.lastBurstAt = now;
       state.editor = editor;
       const count = state.mode === "fireworks" ? 26 : state.mode === "stars" ? 10 : 16;

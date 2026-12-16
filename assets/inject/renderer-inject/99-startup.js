@@ -38,7 +38,7 @@
       // persisted UUID without replacing the DOM node. Re-scan those rows so the
       // action button and its delete reference are rebuilt from the canonical ID.
       attributes: true,
-      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id", "data-app-shell-active-page", "data-model-picker-view"],
+      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id", "data-app-shell-active-page", "data-codex-composer-root", "data-model-picker-view"],
     });
   };
   startSessionDeleteObserver();

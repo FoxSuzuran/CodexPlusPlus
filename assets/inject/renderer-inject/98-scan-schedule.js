@@ -63,17 +63,19 @@
   function isScanRelevantNode(node, relevantSelector) {
     if (node.nodeType !== 1) return false;
     if (isExtensionUiNode(node)) return false;
-    return nodeSelfOrAncestorMatchesScanRelevance(node, relevantSelector) ||
-      !!node.querySelector?.(relevantSelector) || nodeLooksLikeCodexUserBubble(node);
+    // 输入区只跟踪根节点的挂载和移除，里面的普通控件更新无需全页扫描。
+    return node.hasAttribute?.("data-codex-composer-root") || nodeSelfOrAncestorMatchesScanRelevance(node, relevantSelector) ||
+      !!node.querySelector?.(`${relevantSelector}, [data-codex-composer-root]`) || nodeLooksLikeCodexUserBubble(node);
   }
 
   function isChatContentMutation(mutation, relevantSelector) {
     const target = mutation.target;
     if (!target?.closest?.('[data-message-author-role], [data-testid="conversation-turn"], [data-content-search-turn-key], main .prose')) return false;
     // A streamed child inherits its turn's relevance; only new scan targets need a full pass.
+    const structural = `${relevantSelector}, [data-codex-composer-root]`;
     return ![...mutation.addedNodes, ...mutation.removedNodes].some((node) =>
       node.nodeType === 1 && !isExtensionUiNode(node) &&
-      (node.matches?.(relevantSelector) || node.querySelector?.(relevantSelector) || nodeLooksLikeCodexUserBubble(node)));
+      (node.matches?.(structural) || node.querySelector?.(structural) || nodeLooksLikeCodexUserBubble(node)));
   }
 
   function isVirtualizedTurnMutation({ type, target, addedNodes, removedNodes, attributeName }) {
@@ -84,7 +86,7 @@
     const nodes = [...addedNodes, ...removedNodes].filter((node) => node.nodeType === 1);
     if (!withinTurn && (!nodes.length || !nodes.every((node) => node.matches(turn)))) return false;
     // 审批与嵌入式输入区仍可能需要全局注册的动作。
-    const controls = "[data-codex-approval-surface], .composer-footer, [data-above-composer-conversation-id]";
+    const controls = "[data-codex-approval-surface], [data-codex-composer-root], .composer-footer, [data-above-composer-conversation-id]";
     return !target.closest(controls) && !nodes.some((node) => node.matches(controls) || node.querySelector(controls));
   }
 
@@ -92,6 +94,7 @@
     if (!mutations) return true;
     const relevantSelector = scanRelevantSelector();
     return mutations.some((mutation) => {
+      if (mutation.attributeName === "data-app-shell-active-page" || mutation.attributeName === "data-codex-composer-root") return true;
       // 挂卸原生回合和展开其输出不需要再扫侧栏；消息插槽有自己的对话区观察器。
       if (isVirtualizedTurnMutation(mutation)) return false;
       if (isChatContentMutation(mutation, relevantSelector)) return false;

@@ -758,19 +758,20 @@
   }
 
   /**
-   * 各功能分片共用的样式安装器：按样式全文 FNV-1a 哈希自动热更新，不再需要手写版本号；
-   * 同时自动加 data-codex-plus-ext 归属标记，避免触发自喂扫描。
+   * 复用内容一致的样式，只有实际安装时才生成兼容旧版的版本标记。
+   * 直接比对当前节点，样式被替换或改写时也能修复。
    */
   function ensureCodexPlusScopedStyle(id, css, owner = "scoped-style") {
     const text = String(css || "");
+    const existing = document.getElementById(id);
+    if (existing?.dataset?.codexPlusStyleHash && existing.textContent === text
+        && existing.getAttribute("data-codex-plus-ext") === owner) return existing;
     let hash = 0x811c9dc5;
     for (let index = 0; index < text.length; index += 1) {
       hash ^= text.charCodeAt(index);
       hash = Math.imul(hash, 0x01000193);
     }
     const version = `h-${text.length}-${(hash >>> 0).toString(36)}`;
-    const existing = document.getElementById(id);
-    if (existing?.dataset?.codexPlusStyleHash === version) return existing;
     existing?.remove();
     const style = document.createElement("style");
     style.id = id;

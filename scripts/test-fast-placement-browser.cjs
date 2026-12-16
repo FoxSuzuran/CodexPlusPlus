@@ -4,10 +4,10 @@ const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 
 const source = fs.readFileSync(path.join(__dirname, "../assets/inject/renderer-inject/90-action-groups.js"), "utf8");
-const helpers = source.slice(source.indexOf("  function codexServiceTierBadgeVisibleElement("),
-  source.indexOf("  function wireCodexServiceTierBadge("));
-const install = source.slice(source.indexOf("  function installCodexServiceTierBadge("),
-  source.indexOf("  function conversationViewRememberOriginals("));
+const start = source.indexOf("  function removeLegacyCodexServiceTierBadges(");
+const end = source.indexOf("  function conversationViewRememberOriginals(", start);
+assert.ok(start >= 0 && end > start);
+const install = source.slice(start, end);
 
 async function main() {
   const browser = await chromium.launch({ channel: "msedge", headless: true });
@@ -25,7 +25,7 @@ async function main() {
           .controls{display:flex;align-items:center;gap:8px}.input{min-height:55px}button{height:30px}
           .codex-service-tier-badge{display:inline-flex;height:24px;width:70px}
           </style><div data-codex-plus-ext><div class="composer-footer"><button>openai</button></div></div>
-          <div class="composer" data-ds-part="composer">
+          <div class="composer" data-ds-part="composer" ${variant === "legacy" ? "" : "data-codex-composer-root"}>
           ${variant === "home" ? `<div class="utility" data-composer-home-utility-bar-position="above"
             data-ds-part="composer-toolbar"><button>openai</button></div>` : ""}
           <div class="body" data-composer-body>
@@ -34,50 +34,61 @@ async function main() {
             ${variant !== "legacy" ? 'data-composer-footer-responsive data-ds-part="composer-toolbar"' : ""}>
           ${variant === "inline" ? `<div class="input" data-composer-input><div contenteditable="true"><button>openai</button></div></div>` : ""}
           <div class="controls"><button aria-label="更改权限">完全访问</button></div>
-          <div class="controls"><button aria-label="选择强度">6.1 Sol 极高</button><button aria-label="发送">↑</button></div>
+          <div class="controls"><button aria-label="选择强度"
+            ${variant === "legacy" ? "data-composer-navigation-target='reasoning'" : "data-codex-intelligence-trigger"}
+            >6.1 Sol 极高</button><button aria-label="发送">↑</button></div>
           </div></div></div>`);
-        await page.evaluate(`
-          let enabled=true;
-          const codexPlusSettings=()=>({serviceTierControls:enabled});
-          const uniqueValues=values=>[...new Set(values.filter(Boolean))];
-          const codexModelCatalog={provider_name:"openai"};
-          const conversationViewFindComposerEl=()=>document.querySelector(".composer:not([data-codex-plus-ext] .composer)");
-          const conversationViewPaneBoundarySelector="[data-pane]";
-          const codexServiceTierBadgeClass="codex-service-tier-badge",codexServiceTierBadgeVersion="test";
-          const wireCodexServiceTierBadge=()=>{};
-          const closeCodexServiceTierMenu=()=>{};
-          const syncCodexServiceTierEffectiveState=()=>{};
-          const refreshCodexServiceTierBadges=()=>{document.querySelector("[data-codex-service-tier-badge]").textContent="Standard"};
-          const refreshCodexFastSlashMenu=()=>{};
-          ${helpers}
+        await page.evaluate(`(() => {
+          const codexPlusBackendSettingsLoaded = true, codexPlusBackendSettings = { enhancementsEnabled: true };
+          const codexServiceTierBadgeClass = "codex-service-tier-badge";
+          const scheduleScan = () => refreshCodexNativeFastShortcuts();
+          const showToast = message => { throw Error(message); };
           ${install}
-          window.mountFast=installCodexServiceTierBadge;
-          window.disableFast=()=>{enabled=false;installCodexServiceTierBadge()};
-          mountFast();
-        `);
+          window.mountFast = () => {
+            removeLegacyCodexServiceTierBadges();
+            refreshCodexNativeFastShortcuts();
+          };
+          window.bindMenu = () => {
+            const trigger = document.querySelector('[aria-label="选择强度"]');
+            const root = { tag: 3 };
+            root.stateNode = { current: root };
+            const props = {
+              serviceTierOptions: [{value:null}, {value:"priority", iconKind:"fast"}],
+              selectedServiceTier: null,
+              onSelectServiceTier(value) { props.selectedServiceTier = value; },
+            };
+            trigger.__reactFiber$fixture = root.child = { stateNode: trigger, return: root, memoizedProps: props };
+          };
+          window.setFast = enabled => { codexPlusBackendSettings.enhancementsEnabled = enabled; mountFast(); };
+          bindMenu(); mountFast();
+        })()`);
         const check = () => page.evaluate(() => {
-          const badge = document.querySelector("[data-codex-service-tier-badge]");
+          const badge = document.querySelector("[data-codex-native-fast-shortcut]");
           const footer = document.querySelector(".composer > .body > .footer");
           const b = badge?.getBoundingClientRect(), f = footer?.getBoundingClientRect();
-          return { count: document.querySelectorAll("[data-codex-service-tier-badge]").length,
+          return { count: document.querySelectorAll("[data-codex-native-fast-shortcut],[data-codex-service-tier-badge]").length,
             inside: !!badge && !!footer && footer.contains(badge) && b.left >= f.left && b.right <= f.right && b.top >= f.top && b.bottom <= f.bottom,
             invalid: !!badge?.parentElement.closest('button,[role="button"],[contenteditable="true"],[data-composer-input],[data-composer-home-utility-bar-position]') };
         });
         let result = await check();
         assert.deepEqual(result, { count: 1, inside: true, invalid: false }, `${variant} ${zoom}`);
+        const shortcut = page.locator("[data-codex-native-fast-shortcut]");
+        await shortcut.click();
+        assert.equal(await shortcut.textContent(), "⚡ Fast");
         await page.evaluate(() => {
           const composer = document.querySelector(".composer");
           composer.outerHTML = composer.outerHTML;
-          const old = document.querySelector("[data-codex-service-tier-badge]");
+          const old = document.querySelector("[data-codex-native-fast-shortcut]");
           document.querySelector(".utility, [data-codex-plus-ext]").appendChild(old);
-          mountFast(); mountFast();
+          document.body.insertAdjacentHTML("beforeend", '<button data-codex-service-tier-badge="true">legacy</button>');
+          bindMenu(); mountFast(); mountFast();
         });
         result = await check();
         assert.deepEqual(result, { count: 1, inside: true, invalid: false }, `${variant} rebuild`);
-        await page.evaluate(() => { document.querySelector(".composer > .body > .footer").remove(); mountFast(); });
-        assert.equal((await check()).count, 0, "missing footer must not fall back to the Home cap or an extension");
-        await page.evaluate(() => disableFast());
+        await page.evaluate(() => setFast(false));
         assert.equal((await check()).count, 0);
+        await page.evaluate(() => { setFast(true); document.querySelector(".composer > .body > .footer").remove(); mountFast(); });
+        assert.equal((await check()).count, 0, "missing footer must not fall back to the Home cap or an extension");
         console.log(`PASS Fast placement ${variant} ${zoom}, rebuild, stale badge and missing footer`);
       }
     }

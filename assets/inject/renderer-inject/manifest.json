@@ -3,7 +3,7 @@
     {
       "name": "00-prelude.js",
       "description": "IIFE 开头、环境守卫、平台探测与常量",
-      "lines": 891
+      "lines": 892
     },
     {
       "name": "01-i18n-en.generated.js",
@@ -118,7 +118,7 @@
     {
       "name": "60-plugin-marketplace.js",
       "description": "插件市场请求/响应补丁、本地兜底与合并",
-      "lines": 2220
+      "lines": 2227
     },
     {
       "name": "62-plugin-market-adapter.js",
@@ -203,7 +203,7 @@
     {
       "name": "92-extension-slots.js",
       "description": "拓展消息插槽（操作按钮、装饰）与右侧面板",
-      "lines": 770
+      "lines": 771
     },
     {
       "name": "92-extension-extras.js",
@@ -283,7 +283,7 @@
     {
       "name": "98-scan-schedule.js",
       "description": "扫描相关性判定与调度，启动重试",
-      "lines": 214
+      "lines": 217
     },
     {
       "name": "98-avatar-overlay-layout.js",

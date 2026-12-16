@@ -70,7 +70,7 @@ function fixture(entry?: Entry) {
     "normalizedCodexThreadUuid", "currentThreadScrollSessionId",
     "markThreadScrollTurnActive", "clearThreadScrollTurnActive", "threadScrollTurnActive",
     "codexEventThreadKey", "clearThreadScrollRestoreForTurnStart", "scrollerViewportTop",
-    "readThreadScrollEntries", "writeThreadScrollEntries", "threadScrollRuntime",
+    "readThreadScrollEntries", "readThreadScrollEntry", "writeThreadScrollEntries", "threadScrollRuntime",
     "clearThreadScrollRestoreTimers", "clearThreadScrollSyncTimers", "clearThreadScrollRestoreLock",
     "cancelThreadScrollRestoreForUserIntent", "userScrollIntentActive", "threadScrollRestoreCancelledForSession",
     "activeThreadScrollRestoreLock", "currentThreadScrollRestoreLock", "threadScrollIsReversed", "threadScrollRange",
@@ -101,6 +101,58 @@ function fixture(entry?: Entry) {
 
 const reading: Entry = { top: 2000, scrollHeight: 6000, clientHeight: 1000, at: 1 };
 const bottom: Entry = { top: 5000, scrollHeight: 6000, clientHeight: 1000, at: 1 };
+
+test("explicit host flags bypass settings parsing while honoring feature takeover and fallback", () => {
+  const { context } = fixture();
+  vm.runInContext(extract("codexPluginMarketplacePatchEnabled"), context);
+  context.codexPlusBackendSettingsLoaded = true;
+  const settings = context.codexPlusBackendSettings;
+  settings.codexAppThreadScrollRestore = true;
+  settings.codexAppPluginMarketplaceUnlock = true;
+  let reads = 0;
+  context.localStorage.getItem = () => { reads++; return '{"pluginMarketplaceUnlock":false}'; };
+  const flags = () => [context.threadScrollRestoreEnabled(), context.codexPluginMarketplacePatchEnabled()];
+  assert.deepEqual(flags(), [true, true]);
+  context.__codexPlusBuiltinInactive = new Set(["thread-scroll-restore", "plugin-market-unlock"]);
+  assert.deepEqual(flags(), [false, false]);
+  context.__codexPlusBuiltinInactive.clear();
+  settings.enhancementsEnabled = false;
+  assert.deepEqual(flags(), [false, false]);
+  assert.equal(reads, 0);
+  settings.enhancementsEnabled = true;
+  delete settings.codexAppPluginMarketplaceUnlock;
+  assert.deepEqual(flags(), [true, false]);
+  assert.equal(reads, 1);
+});
+
+test("unchanged scroll and restoring one thread do not enumerate other saved positions", () => {
+  const { context, scroller } = fixture();
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  const current = { ...bottom, top: 19000, scrollHeight: 20000, atBottom: true };
+  const entries = Object.create({ inheritedThread: current });
+  entries[sessionId] = current;
+  Object.defineProperty(entries, "other-thread", { enumerable: true, get() { assert.fail("unrelated read"); } });
+  context.window.__codexThreadScrollEntries = entries;
+  context.localStorage.setItem = () => assert.fail("unexpected write");
+  context.saveThreadScrollPositionNow(sessionId, scroller);
+  context.prepareThreadScrollRestoreLock(sessionId);
+  assert.equal(context.threadScrollRuntime().restoreLock.targetTop, 19000);
+  assert.equal(context.readThreadScrollEntry("inheritedThread"), undefined);
+  entries[sessionId] = { ...current, clientHeight: 0 };
+  assert.equal(context.readThreadScrollEntry(sessionId), undefined);
+});
+
+test("identical geometry in consecutive threads still saves a position for each", () => {
+  const { context, scroller, stored } = fixture();
+  context.codexPlusBackendSettingsLoaded = true;
+  context.codexPlusBackendSettings.codexAppThreadScrollRestore = true;
+  context.saveThreadScrollPositionNow(sessionId, scroller);
+  context.saveThreadScrollPositionNow("other-thread", scroller);
+  const { entries } = JSON.parse(stored.get("codexThreadScroll")!);
+  assert.equal(entries[sessionId].top, 19000);
+  assert.equal(entries["other-thread"].top, 19000);
+});
 
 test("mounted conversation identity wins while the sidebar still selects the previous thread", () => {
   const { context, scroller } = fixture(reading);
@@ -1073,6 +1125,7 @@ test("restoring an active turn skips scroller and saved-entry reads", () => {
   context.markThreadScrollTurnActive(sessionId);
   context.currentThreadScroller = () => assert.fail("streaming must skip layout");
   context.readThreadScrollEntries = () => assert.fail("streaming must skip saved entries");
+  context.readThreadScrollEntry = () => assert.fail("streaming must skip the single saved position too");
   context.restoreThreadScrollPosition(sessionId);
 });
 

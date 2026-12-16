@@ -207,7 +207,8 @@
   let codexPlusMessageObserver = null;
   let codexPlusMessageObserverTargets = [];
   let codexPlusMessageRefreshTimer = 0;
-  const codexPlusThreadUiSlots = new Set(["thread.top", "thread.bottom", "turn.after", "composer.above", "approval", "activity.after"]);
+  // 输入区由主观察器跟踪挂载和切页。只注册输入区状态条时无需观察整段对话。
+  const codexPlusThreadUiSlots = new Set(["thread.top", "thread.bottom", "turn.after", "approval", "activity.after"]);
 
   function deferHiddenMessageSlots() {
     if (!document.hidden) return false;

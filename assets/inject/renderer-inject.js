@@ -758,19 +758,20 @@
   }
 
   /**
-   * 各功能分片共用的样式安装器：按样式全文 FNV-1a 哈希自动热更新，不再需要手写版本号；
-   * 同时自动加 data-codex-plus-ext 归属标记，避免触发自喂扫描。
+   * 复用内容一致的样式，只有实际安装时才生成兼容旧版的版本标记。
+   * 直接比对当前节点，样式被替换或改写时也能修复。
    */
   function ensureCodexPlusScopedStyle(id, css, owner = "scoped-style") {
     const text = String(css || "");
+    const existing = document.getElementById(id);
+    if (existing?.dataset?.codexPlusStyleHash && existing.textContent === text
+        && existing.getAttribute("data-codex-plus-ext") === owner) return existing;
     let hash = 0x811c9dc5;
     for (let index = 0; index < text.length; index += 1) {
       hash ^= text.charCodeAt(index);
       hash = Math.imul(hash, 0x01000193);
     }
     const version = `h-${text.length}-${(hash >>> 0).toString(36)}`;
-    const existing = document.getElementById(id);
-    if (existing?.dataset?.codexPlusStyleHash === version) return existing;
     existing?.remove();
     const style = document.createElement("style");
     style.id = id;
@@ -27983,8 +27984,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function codexPluginMarketplacePatchEnabled() {
-    return codexPlusBackendSettingsLoaded && !!codexPlusSettings().pluginMarketplaceUnlock
-      && !globalThis.__codexPlusBuiltinInactive?.has("plugin-market-unlock");
+    if (!codexPlusBackendSettingsLoaded || codexPlusBackendSettings.enhancementsEnabled === false
+        || globalThis.__codexPlusBuiltinInactive?.has("plugin-market-unlock")) return false;
+    const enabled = codexPlusBackendSettings.codexAppPluginMarketplaceUnlock;
+    return typeof enabled === "boolean" ? enabled : !!codexPlusSettings().pluginMarketplaceUnlock;
   }
 
   let cachedSessionRows = [];
@@ -28461,9 +28464,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function threadScrollRestoreEnabled() {
+    // 宿主显式下发的开关优先于本地旧值，滚动和 DOM 变动无需解析其余设置。
     return codexPlusBackendSettingsLoaded
+      && codexPlusBackendSettings.enhancementsEnabled !== false
       && codexPlusBackendSettings.codexAppThreadScrollRestore === true
-      && codexPlusSettings().threadScrollRestore;
+      && !globalThis.__codexPlusBuiltinInactive?.has("thread-scroll-restore");
   }
 
   function finiteNonNegativeNumber(value) {
@@ -28543,6 +28548,14 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
   }
 
+  // 恢复和去重只用当前会话。首次读取仍走完整的持久化格式校验。
+  function readThreadScrollEntry(key) {
+    const cached = window.__codexThreadScrollEntries;
+    const entries = cached && typeof cached === "object" ? cached : readThreadScrollEntries();
+    const value = Object.hasOwn(entries, key) ? entries[key] : undefined;
+    return validThreadScrollEntry(value) ? value : undefined;
+  }
+
   function writeThreadScrollEntries(entries) {
     const pruned = Object.create(null);
     Object.entries(entries || {})
@@ -28596,9 +28609,6 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         activeScroller: null,
         scrollListener: null,
         scrollListenerUsesWindow: false,
-        lastSavedTop: -1,
-        lastSavedHeight: -1,
-        lastSavedClientHeight: -1,
         restoreLock: null,
         applyingRestore: false,
         pendingNavigation: null,
@@ -28747,15 +28757,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function prepareThreadScrollRestoreLock(sessionId) {
     const key = validThreadScrollSessionKey(sessionId);
     if (activeThreadScrollRestoreLock(key)) return;
-    const entry = key ? readThreadScrollEntries()[key] : null;
+    const entry = key ? readThreadScrollEntry(key) : null;
     if (entry) startThreadScrollRestoreLock(key, entry);
   }
 
   function threadScrollTargetTop(scroller, entry) {
     const range = threadScrollRange(scroller);
     let targetTop = finiteScrollNumber(entry.targetTop ?? entry.top);
-    const savedBottom = threadScrollIsReversed(scroller) ? 0 : Math.max(0, entry.scrollHeight - entry.clientHeight);
-    const atBottom = typeof entry.atBottom === "boolean" ? entry.atBottom : Math.abs(targetTop - savedBottom) <= 2;
+    const atBottom = typeof entry.atBottom === "boolean" ? entry.atBottom
+      : Math.abs(targetTop - (threadScrollIsReversed(scroller) ? 0 : Math.max(0, entry.scrollHeight - entry.clientHeight))) <= 2;
     if (atBottom) return range.bottom;
     if (entry.anchor) {
       const unit = scroller.querySelector(`[data-content-search-unit-key="${CSS.escape(entry.anchor.key)}"]`);
@@ -28981,17 +28991,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (!validThreadScrollEntry(snapshot)) return;
     // 会话加载时的空容器不能覆盖之前的阅读位置。
     if (snapshot.scrollHeight <= snapshot.clientHeight && !scroller.querySelector("[data-turn-key]")) return;
-    snapshot.atBottom = Math.abs(threadScrollRange(scroller).bottom - snapshot.top) <= 2;
-    const entries = readThreadScrollEntries();
+    const bottom = threadScrollIsReversed(scroller) ? 0 : Math.max(0, snapshot.scrollHeight - snapshot.clientHeight);
+    snapshot.atBottom = Math.abs(bottom - snapshot.top) <= 2;
+    const previous = readThreadScrollEntry(key);
     const anchor = snapshot.atBottom ? null : captureThreadScrollAnchor(scroller);
-    if (Math.abs(runtime.lastSavedTop - snapshot.top) < 2 && runtime.lastSavedHeight === snapshot.scrollHeight && runtime.lastSavedClientHeight === snapshot.clientHeight
-        && (!anchor || JSON.stringify(entries[key]?.anchor) === JSON.stringify(anchor))) return;
+    if (previous && previous.atBottom === snapshot.atBottom && Math.abs(previous.top - snapshot.top) < 2
+        && previous.scrollHeight === snapshot.scrollHeight && previous.clientHeight === snapshot.clientHeight
+        && (!anchor || (previous.anchor?.key === anchor.key && previous.anchor.block === anchor.block
+          && previous.anchor.offset === anchor.offset))) return;
     if (anchor) snapshot.anchor = anchor;
+    const entries = readThreadScrollEntries();
     entries[key] = snapshot;
     writeThreadScrollEntries(entries);
-    runtime.lastSavedTop = snapshot.top;
-    runtime.lastSavedHeight = snapshot.scrollHeight;
-    runtime.lastSavedClientHeight = snapshot.clientHeight;
   }
 
   function scheduleThreadScrollSave() {
@@ -29012,7 +29023,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     scroller = scroller === undefined ? currentThreadScroller() : scroller;
     if (currentThreadScrollSessionId(scroller) !== key) return;
     const lock = activeThreadScrollRestoreLock(key);
-    const entry = lock || readThreadScrollEntries()[key];
+    const entry = lock || readThreadScrollEntry(key);
     if (!validThreadScrollEntry(entry)) return;
     if (!scroller) return;
     bindThreadScrollListener(scroller);
@@ -29028,9 +29039,6 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     } finally {
       runtime.applyingRestore = false;
     }
-    runtime.lastSavedTop = targetTop;
-    runtime.lastSavedHeight = finiteNonNegativeNumber(scroller.scrollHeight);
-    runtime.lastSavedClientHeight = finiteNonNegativeNumber(scroller.clientHeight);
   }
 
   function scheduleThreadScrollRestore(sessionId) {
@@ -29050,7 +29058,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (lock && lock.restoreRevision === window.__codexThreadScrollRestoreRevision
         && window.__codexThreadScrollRestoreTimers?.length) return;
     clearThreadScrollRestoreTimers();
-    const entry = readThreadScrollEntries()[key];
+    const entry = readThreadScrollEntry(key);
     if (!validThreadScrollEntry(entry)) {
       clearThreadScrollRestoreLock();
       return;
@@ -29092,9 +29100,6 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
     if (runtime.activeSessionId !== nextSessionId) prepareThreadScrollRestoreLock(nextSessionId);
     if (runtime.activeSessionId !== nextSessionId) {
-      runtime.lastSavedTop = -1;
-      runtime.lastSavedHeight = -1;
-      runtime.lastSavedClientHeight = -1;
       clearThreadScrollRestoreLock();
       runtime.activeSessionId = nextSessionId;
       runtime.pendingNavigation = null;
@@ -29110,25 +29115,28 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function syncThreadScrollStateForMutations(mutations) {
-    if (!threadScrollRestoreEnabled() || document.visibilityState === "hidden") return;
+    if (document.visibilityState === "hidden" || !threadScrollRestoreEnabled()) return;
     const runtime = threadScrollRuntime();
     const scroller = runtime.activeScroller;
     const restoring = runtime.resumeSessionId || activeThreadScrollRestoreLock();
-    const activePage = document.querySelector('[data-app-shell-active-page="true"]');
-    const structure = ".thread-scroll-container, [data-above-composer-conversation-id]";
+    const pageSelector = '[data-app-shell-active-page="true"]';
+    const structure = `.thread-scroll-container, [data-above-composer-conversation-id], ${pageSelector}`;
+    let activePage;
+    const inActivePage = (node) => {
+      if (activePage === undefined) activePage = document.querySelector(pageSelector);
+      return !activePage || activePage.contains(node);
+    };
     // 普通流式输出由原生界面滚动。切换、挂载和恢复窗口内的内容变化仍在绘制前处理。
     if ((scroller && !scroller.isConnected) || mutations.some(({ attributeName, target, addedNodes }) => {
       if (attributeName === "data-app-shell-active-page") return true;
-      const inActivePage = !activePage || activePage.contains(target);
       if (attributeName) {
-        return inActivePage && attributeName === "data-above-composer-conversation-id";
+        return attributeName === "data-above-composer-conversation-id" && inActivePage(target);
       }
-      if (inActivePage && restoring && scroller?.contains(target)) return true;
+      if (restoring && scroller?.contains(target) && inActivePage(target)) return true;
       for (const node of addedNodes) {
         if (node.nodeType !== 1) continue;
-        if (activePage && node.contains(activePage)) return true;
-        if (activePage && !activePage.contains(node)) continue;
-        if (node.matches(structure) || node.querySelector(structure)) return true;
+        if (!node.matches(structure) && (node.childElementCount === 0 || !node.querySelector(structure))) continue;
+        if (inActivePage(node) || node.contains(activePage)) return true;
       }
       return false;
     })) {
@@ -44443,7 +44451,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   let codexPlusMessageObserver = null;
   let codexPlusMessageObserverTargets = [];
   let codexPlusMessageRefreshTimer = 0;
-  const codexPlusThreadUiSlots = new Set(["thread.top", "thread.bottom", "turn.after", "composer.above", "approval", "activity.after"]);
+  // 输入区由主观察器跟踪挂载和切页。只注册输入区状态条时无需观察整段对话。
+  const codexPlusThreadUiSlots = new Set(["thread.top", "thread.bottom", "turn.after", "approval", "activity.after"]);
 
   function deferHiddenMessageSlots() {
     if (!document.hidden) return false;
@@ -54742,17 +54751,19 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function isScanRelevantNode(node, relevantSelector) {
     if (node.nodeType !== 1) return false;
     if (isExtensionUiNode(node)) return false;
-    return nodeSelfOrAncestorMatchesScanRelevance(node, relevantSelector) ||
-      !!node.querySelector?.(relevantSelector) || nodeLooksLikeCodexUserBubble(node);
+    // 输入区只跟踪根节点的挂载和移除，里面的普通控件更新无需全页扫描。
+    return node.hasAttribute?.("data-codex-composer-root") || nodeSelfOrAncestorMatchesScanRelevance(node, relevantSelector) ||
+      !!node.querySelector?.(`${relevantSelector}, [data-codex-composer-root]`) || nodeLooksLikeCodexUserBubble(node);
   }
 
   function isChatContentMutation(mutation, relevantSelector) {
     const target = mutation.target;
     if (!target?.closest?.('[data-message-author-role], [data-testid="conversation-turn"], [data-content-search-turn-key], main .prose')) return false;
     // A streamed child inherits its turn's relevance; only new scan targets need a full pass.
+    const structural = `${relevantSelector}, [data-codex-composer-root]`;
     return ![...mutation.addedNodes, ...mutation.removedNodes].some((node) =>
       node.nodeType === 1 && !isExtensionUiNode(node) &&
-      (node.matches?.(relevantSelector) || node.querySelector?.(relevantSelector) || nodeLooksLikeCodexUserBubble(node)));
+      (node.matches?.(structural) || node.querySelector?.(structural) || nodeLooksLikeCodexUserBubble(node)));
   }
 
   function isVirtualizedTurnMutation({ type, target, addedNodes, removedNodes, attributeName }) {
@@ -54763,7 +54774,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const nodes = [...addedNodes, ...removedNodes].filter((node) => node.nodeType === 1);
     if (!withinTurn && (!nodes.length || !nodes.every((node) => node.matches(turn)))) return false;
     // 审批与嵌入式输入区仍可能需要全局注册的动作。
-    const controls = "[data-codex-approval-surface], .composer-footer, [data-above-composer-conversation-id]";
+    const controls = "[data-codex-approval-surface], [data-codex-composer-root], .composer-footer, [data-above-composer-conversation-id]";
     return !target.closest(controls) && !nodes.some((node) => node.matches(controls) || node.querySelector(controls));
   }
 
@@ -54771,6 +54782,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (!mutations) return true;
     const relevantSelector = scanRelevantSelector();
     return mutations.some((mutation) => {
+      if (mutation.attributeName === "data-app-shell-active-page" || mutation.attributeName === "data-codex-composer-root") return true;
       // 挂卸原生回合和展开其输出不需要再扫侧栏；消息插槽有自己的对话区观察器。
       if (isVirtualizedTurnMutation(mutation)) return false;
       if (isChatContentMutation(mutation, relevantSelector)) return false;
@@ -54995,7 +55007,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       // persisted UUID without replacing the DOM node. Re-scan those rows so the
       // action button and its delete reference are rebuilt from the canonical ID.
       attributes: true,
-      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id", "data-app-shell-active-page", "data-model-picker-view"],
+      attributeFilter: ["data-app-action-sidebar-thread-id", "href", "data-above-composer-conversation-id", "data-app-shell-active-page", "data-codex-composer-root", "data-model-picker-view"],
     });
   };
   startSessionDeleteObserver();

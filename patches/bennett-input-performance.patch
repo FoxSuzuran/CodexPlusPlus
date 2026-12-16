@@ -1,0 +1,152 @@
+diff --git a/market-bennett-ui-improvements.js b/market-bennett-ui-improvements.js
+index b42dd342c..edf4dfe23 100644
+--- a/market-bennett-ui-improvements.js
++++ b/market-bennett-ui-improvements.js
+@@ -5534,9 +5534,10 @@ const FEATURES = {
+       });
+     };
+
++    const hasSlashPrefix = (editor) => /^\s*\//.test(editor.textContent || "");
+     const isSlashQueryActive = () =>
+       Array.from(document.querySelectorAll('.ProseMirror[contenteditable="true"]')).some(
+-        (editor) => editor instanceof HTMLElement && normText(editor).startsWith("/"),
++        (editor) => editor instanceof HTMLElement && hasSlashPrefix(editor),
+       );
+
+     const isEmptySlashMenu = (menu) =>
+@@ -5829,30 +5830,25 @@ const FEATURES = {
+       return match ? Number(match[1]) : 0;
+     };
+
++    const navigationKeys = new Set(["ArrowDown", "ArrowUp", "Home", "End", "PageDown", "PageUp"]);
+     const onSectionShortcut = (event) => {
++      const navigation = navigationKeys.has(event.key);
++      const digit = (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey ? keyDigit(event) : 0;
++      if (!navigation && !digit && event.key !== "Enter") return;
+       const menu = activeSlashMenu();
+       if (!(menu instanceof HTMLElement)) return;
+       const scroller = menu.querySelector(".vertical-scroll-fade-mask");
+       if (!(scroller instanceof HTMLElement)) return;
+
+-      if (handleFavoriteNavigationKey(event, scroller)) return;
+-
+-      if (
+-        event.key === "ArrowDown" ||
+-        event.key === "ArrowUp" ||
+-        event.key === "Home" ||
+-        event.key === "End" ||
+-        event.key === "PageDown" ||
+-        event.key === "PageUp"
+-      ) {
++      if ((event.key === "Enter" || event.key === "ArrowDown" || event.key === "ArrowUp") &&
++          handleFavoriteNavigationKey(event, scroller)) return;
++      if (navigation) {
+         allowSlashRowScrollIntoView();
+         menu.setAttribute(INPUT_MODE_ATTR, "keyboard");
+         return;
+       }
+
+-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+-      const digit = keyDigit(event);
+-      activateSectionByDigit(scroller, digit, event);
++      if (digit) activateSectionByDigit(scroller, digit, event);
+     };
+
+     const onSectionShortcutBridge = (event) => {
+@@ -5917,8 +5913,15 @@ const FEATURES = {
+       scanTimer = window.setTimeout(run, 60);
+     };
+
++    // 组词或页面恢复时可能没有 input 事件。观察器负责唤醒，只在斜杠查询期间补查。
++    let activeSlashTimer = 0;
++    const checkActiveSlash = () => {
++      activeSlashTimer = 0;
++      if (!disposed && !document.hidden && isSlashQueryActive()) scheduleSlashWork();
++    };
+     const scheduleSlashWork = () => {
+       if (disposed || document.hidden) return;
++      if (!activeSlashTimer) activeSlashTimer = window.setTimeout(checkActiveSlash, 250);
+       scheduleHomeContentPrune();
+       scheduleHardPruneNoise();
+       scheduleScan();
+@@ -5928,24 +5931,27 @@ const FEATURES = {
+     const editorSelector = '.ProseMirror[contenteditable="true"]';
+     const overlaySelector = '[data-composer-overlay-floating-ui="true"], [data-codexpp-slash-menu="true"]';
+     const homeSelector = '[class*="[container-name:home-main-content]"]';
+-    const relevantSelector = `${overlaySelector}, ${homeSelector}, ${NAV_NOISE_SELECTOR}`;
++    const relevantSelector = `${overlaySelector}, ${homeSelector}, ${NAV_NOISE_SELECTOR}, ${editorSelector}`;
+     const touchesSlashUi = (record) => {
+       const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+       if (target?.closest(overlaySelector)) return true;
+       const editor = target?.closest(editorSelector);
+-      if (editor) return normText(editor).startsWith("/");
++      if (editor) return hasSlashPrefix(editor);
+       return Array.prototype.some.call(record.addedNodes, (node) => node.nodeType === 1 &&
+         (node.matches(relevantSelector) || node.querySelector(relevantSelector)));
+     };
+     const onComposerInput = (event) => {
+       if (document.hidden || disposed) return;
+       const editor = event.target?.closest?.(editorSelector);
+-      if (editor && normText(editor).startsWith("/")) scheduleSlashWork();
++      if (editor && hasSlashPrefix(editor)) scheduleSlashWork();
+     };
+     const onVisibilityChange = () => {
+       if (!document.hidden) scheduleSlashWork();
+     };
+-    if (!document.hidden) scan();
++    if (!document.hidden) {
++      scan();
++      if (isSlashQueryActive()) scheduleSlashWork();
++    }
+     observer = new MutationObserver((records) => {
+       if (!disposed && !document.hidden && records.some(touchesSlashUi)) scheduleSlashWork();
+     });
+@@ -5956,14 +5962,10 @@ const FEATURES = {
+     window.addEventListener("codexpp-slash-section-shortcut", onSectionShortcutBridge);
+     window.addEventListener("keydown", onSectionShortcut, true);
+     document.addEventListener("keydown", onSectionShortcut, true);
+-    const activeSlashInterval = window.setInterval(() => {
+-      if (!document.hidden && isSlashQueryActive()) scheduleSlashWork();
+-    }, 250);
+-
+     return () => {
+       disposed = true;
+       observer.disconnect();
+-      window.clearInterval(activeSlashInterval);
++      if (activeSlashTimer) window.clearTimeout(activeSlashTimer);
+       if (scanFrame) cancelAnimationFrame(scanFrame);
+       if (scanTimer) window.clearTimeout(scanTimer);
+       if (homePruneFrame) cancelAnimationFrame(homePruneFrame);
+@@ -6619,6 +6621,7 @@ const FEATURES = {
+
+       const sidebar = findSettingsSidebar();
+       if (!sidebar) {
++        lastSidebar = null;
+         root.remove();
+         restoreHidden(document);
+         return;
+@@ -6694,7 +6697,23 @@ const FEATURES = {
+       }, 0);
+     };
+
+-    const observer = new MutationObserver(schedule);
++    // 仅在设置入口可能出现或已挂载时刷新。结果列表自己的变更不再次触发筛选。
++    const touchesSettings = ({ target, addedNodes, removedNodes }) => {
++      if (root.contains(target)) return false;
++      if (lastSidebar) return true;
++      if (target.closest?.(SIDEBAR_SELECTOR)) return true;
++      const labels = /general|appearance|configuration|account/i;
++      for (const node of addedNodes) {
++        if (node.nodeType === 1 && (node.matches(SIDEBAR_SELECTOR) ||
++            (node.childElementCount && node.querySelector(SIDEBAR_SELECTOR)))) return true;
++        if (labels.test(node.textContent || "")) return true;
++      }
++      const control = target.closest?.("button, a");
++      return !!control && (addedNodes.length || removedNodes.length) && compact(control.textContent) === "general";
++    };
++    const observer = new MutationObserver(records => {
++      if (!disposed && !scheduled && records.some(touchesSettings)) schedule();
++    });
+     observer.observe(document.documentElement, { childList: true, subtree: true });
+     document.addEventListener("keydown", onDocumentKeydown, true);
+     window.addEventListener("codexpp:settings-surface", schedule);

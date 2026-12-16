@@ -59,6 +59,13 @@ function functions(script) {
       check('<div data-testid="conversation-turn"></div>', true);
       check('<div><div data-message-author-role="user"></div></div>', true);
       check('<div data-composer-footer-responsive></div>', true);
+      check('<div data-codex-composer-root></div>', true);
+      check('<div><div data-codex-composer-root></div></div>', true, document.body);
+      for (const attributeName of ["data-app-shell-active-page", "data-codex-composer-root"]) {
+        if (!shouldScan([{ target: document.body, type: "attributes", attributeName, addedNodes: [], removedNodes: [] }])) {
+          throw Error(`Missed structural change ${attributeName}`);
+        }
+      }
       check('<div data-codex-plus-ext="test"><button>Custom</button></div>', false);
       check('<div data-app-action-sidebar-thread-id="native"></div>', true,
         document.querySelector("nav"));
@@ -79,7 +86,7 @@ function functions(script) {
     const candidate = await run(source);
     assert.equal(candidate.streamScans, 0, "streamed descendants must not trigger full scans");
     assert.equal(candidate.marketplaceChecks, 1, "resolve the scan selector once per mutation batch");
-    console.log(JSON.stringify({ candidate, structuralCases: 7 }));
+    console.log(JSON.stringify({ candidate, structuralCases: 11 }));
 
     await page.setContent(`<style>[data-app-shell-active-page="false"]{display:none}</style>
       <div data-app-shell-active-page="false"><div data-codex-composer-root data-composer-placement="thread">

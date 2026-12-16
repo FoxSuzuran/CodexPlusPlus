@@ -1015,7 +1015,7 @@ pub struct GatewaySettings {
     #[serde(default)]
     pub local_login_discovery: bool,
     /// Codex 与 Codex++（直连本地代理和网关）之间用 Responses WebSocket（2.7.0 起支持）。
-    /// 默认开，只将增量续接交给明确支持连接内状态的上游。旧配置中显式关闭的选择继续生效。
+    /// 默认开。原生 Responses 池尝试升级，增量续接必须命中原连接。显式关闭继续生效。
     #[serde(default = "enabled_by_default")]
     pub responses_websocket: bool,
     /// 自动组上改过的设置（键是小写模型名）。没改过的自动组不落盘，跟着共享供应商自动变化。

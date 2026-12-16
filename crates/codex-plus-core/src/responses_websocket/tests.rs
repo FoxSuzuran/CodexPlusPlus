@@ -603,6 +603,90 @@ async fn mixed_gateway_protocol_pool_is_rejected_before_upgrade() {
 }
 
 #[tokio::test]
+async fn gateway_ws_honors_codex_pool_exclusions_on_both_entrypoints() {
+    if isolated("gateway_ws_honors_codex_pool_exclusions_on_both_entrypoints").await {
+        return;
+    }
+    let address = "127.0.0.1:1".parse().unwrap();
+    let mut native = profile(address);
+    native["upstreamBaseUrl"] = json!("https://relay.example/tenant/v1");
+    native["relayMode"] = json!("official");
+    native["officialMixApiKey"] = json!(true);
+    let mut excluded = profile(address);
+    excluded["id"] = json!("other");
+    excluded["protocol"] = json!("anthropicMessages");
+    let fixture = Fixture::new(native.clone());
+    fixture.gateway_profiles(vec![native, excluded]);
+    GatewayStore::default().update(|gateway| {
+        gateway.bindings.get_mut("codex").unwrap().pool_exclude = vec!["other".into()];
+        Ok(())
+    }).unwrap();
+    let mut managed = profile(address);
+    managed["id"] = json!(crate::gateway::apply::CODEX_GATEWAY_RELAY_ID);
+    managed["upstreamBaseUrl"] = json!("http://127.0.0.1:1/gw/codex/v1");
+    std::fs::write(fixture.temp.path().join("settings.json"), json!({
+        "activeRelayId":crate::gateway::apply::CODEX_GATEWAY_RELAY_ID,
+        "relayProfiles":[managed]
+    }).to_string()).unwrap();
+    let settings = crate::settings::SettingsStore::default().load().unwrap();
+    assert_eq!(settings.active_relay_id, crate::gateway::apply::CODEX_GATEWAY_RELAY_ID);
+    let gateway = GatewayStore::default().load().unwrap();
+    assert_eq!(gateway.providers[0].relay.base_url, "https://relay.example/tenant/v1");
+    let (url, task) = helper(2).await;
+    // 只建立本地连接。未发出 response.create，不能访问外部地址。
+    for path in ["/v1/responses", "/gw/codex/v1/responses"] {
+        let mut ws = client(&format!("{url}{path}"), &[("authorization", "Bearer local-test".into())]).await;
+        ws.close(None).await.unwrap();
+    }
+    finish(task).await;
+}
+
+#[tokio::test]
+async fn gateway_ws_excluded_compatibility_provider_does_not_block_tool_continuation() {
+    if isolated("gateway_ws_excluded_compatibility_provider_does_not_block_tool_continuation").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let native = profile(listener.local_addr().unwrap());
+    let mut excluded = native.clone();
+    excluded["id"] = json!("other");
+    excluded["protocol"] = json!("anthropicMessages");
+    let fixture = Fixture::new(native.clone());
+    fixture.gateway_profiles(vec![native, excluded]);
+    GatewayStore::default().update(|gateway| {
+        gateway.bindings.get_mut("codex").unwrap().pool_exclude = vec!["other".into()];
+        Ok(())
+    }).unwrap();
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        assert_eq!(next(&mut ws).await["input"], "hello");
+        send(&mut ws, completed("first", "")).await;
+        let event = next(&mut ws).await;
+        assert_eq!(event["previous_response_id"], "first");
+        assert_eq!(event["input"][0]["call_id"], "tool-1");
+        send(&mut ws, completed("second", "")).await;
+        let _ = ws.next().await;
+    });
+    let (url, task) = helper(1).await;
+    let mut ws = client(
+        &format!("{url}/gw/codex/v1/responses"),
+        &[("authorization", "Bearer local-test".into())],
+    ).await;
+    send(&mut ws, create("")).await;
+    assert_eq!(next(&mut ws).await["response"]["id"], "first");
+    let mut followup = create("");
+    followup["previous_response_id"] = json!("first");
+    followup["input"] = json!([{"type":"function_call_output","call_id":"tool-1","output":"ok"}]);
+    send(&mut ws, followup).await;
+    assert_eq!(next(&mut ws).await["response"]["id"], "second");
+    ws.close(None).await.unwrap();
+    drop(ws);
+    finish(task).await;
+    finish(upstream).await;
+}
+
+#[tokio::test]
 async fn gateway_ws_authenticates_inherits_child_model_and_releases_key_slots() {
     if isolated("gateway_ws_authenticates_inherits_child_model_and_releases_key_slots").await {
         return;
@@ -841,6 +925,10 @@ async fn isolated(name: &str) -> bool {
         .env(crate::paths::STATE_DIR_ENV, temp.path().join("state"))
         .env("CODEX_HOME", temp.path().join("home"))
         .kill_on_drop(true);
+    // 与上游 695ce56df 一致。仅未优化的隔离测试子进程用常驻 helper 的栈预算。
+    if cfg!(debug_assertions) {
+        command.env("RUST_MIN_STACK", "8388608");
+    }
     let output = tokio::time::timeout(Duration::from_secs(25), command.output())
         .await
         .expect("isolated WS test timed out")
@@ -918,11 +1006,14 @@ async fn gateway_ws_cancelled_handshake_refunds_rpm_and_never_records_success() 
     let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
     let upstream = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let _ = accepted_tx.send(());
         use tokio::io::AsyncReadExt;
+        // 等握手真正写出后才取消，避免只测到 TCP 连接阶段。
+        let mut method = [0; 4];
+        socket.read_exact(&mut method).await.unwrap();
+        assert_eq!(&method, b"GET ");
+        let _ = accepted_tx.send(());
         let mut bytes = Vec::new();
         let _ = socket.read_to_end(&mut bytes).await;
-        assert!(bytes.starts_with(b"GET "));
         assert!(!bytes.windows(15).any(|slice| slice == b"response.create"));
     });
     let (url, task) = helper(1).await;

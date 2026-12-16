@@ -1264,7 +1264,7 @@ function GatewayView({
   const modelSuffix = payload.gateway.modelSuffix !== false;
   const localDiscovery = payload.gateway.localLoginDiscovery === true;
   const responsesWebsocket = payload.gateway.responsesWebsocket === true;
-  const websocketHint = t("Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。");
+  const websocketHint = t("新连接生效。Codex 可用的供应商都走原生 Responses 时，尝试通过 WebSocket 连接官方服务或 HTTPS 中转。混合协议或上游不支持升级时回退到 HTTP。若中转在工具调用后丢失上下文，请关闭此项。");
   const subagentFollow = payload.gateway.subagentModelFollowRequest === true;
   const redaction = payload.gateway.redaction ?? { enabled: false, builtinPatterns: true, rules: [] };
   const redactionEnabled = redaction.enabled === true;

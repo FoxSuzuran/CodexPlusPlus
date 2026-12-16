@@ -302,7 +302,8 @@ pub(crate) fn managed_protocol_proxy_base_urls() -> Vec<String> {
     ports.into_iter().map(local_responses_proxy_base_url).collect()
 }
 
-fn stateful_responses_websocket_endpoint(base: &str) -> bool {
+/// 只决定能否尝试升级。实际能力以握手结果为准，续接仍需匹配原连接、模型和 Key。
+fn responses_websocket_endpoint(base: &str, official_login: bool) -> bool {
     let Ok(url) = reqwest::Url::parse(&responses_url(base)) else {
         return false;
     };
@@ -313,16 +314,65 @@ fn stateful_responses_websocket_endpoint(base: &str) -> bool {
     {
         return true;
     }
-    url.scheme() == "https"
-        && url.port_or_known_default() == Some(443)
-        && matches!(
-            (url.host_str(), url.path()),
-            (Some("api.openai.com"), "/v1/responses")
-                | (Some("chatgpt.com"), "/backend-api/codex/responses")
-        )
+    if url.scheme() != "https"
+        || url.port_or_known_default() != Some(443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.domain() else {
+        return false;
+    };
+    match host {
+        "api.openai.com" => url.path() == "/v1/responses",
+        "chatgpt.com" => url.path() == "/backend-api/codex/responses",
+        // 官方登录凭据仍只走原来的官方端点。中转使用自身的 API 配置，允许租户路径前缀。
+        _ => !official_login
+            && !host.starts_with("api.openai.com.")
+            && !host.starts_with("chatgpt.com.")
+            && url.path().ends_with("/v1/responses"),
+    }
 }
 
-/// 在握手时提前排除混合协议池和未知续接能力，避免把只带增量的后续回合交给第三方。
+#[cfg(test)]
+mod websocket_endpoint_tests {
+    use super::responses_websocket_endpoint as eligible;
+
+    #[test]
+    fn api_relays_allow_versioned_https_routes_but_not_official_login_credentials() {
+        for base in [
+            "https://relay.example",
+            "https://relay.example/v1/",
+            "https://relay.example/tenant/v1",
+            "https://relay.example/tenant/v1/responses",
+        ] {
+            assert!(eligible(base, false), "{base}");
+            assert!(!eligible(base, true), "{base}");
+        }
+        assert!(eligible("https://chatgpt.com/backend-api/codex", true));
+        assert!(eligible("https://api.openai.com/v1", false));
+        for base in [
+            "http://relay.example/v1",
+            "https://relay.example:8443/v1",
+            "https://user@relay.example/v1",
+            "https://relay.example/v1?query=1",
+            "https://relay.example/v1#fragment",
+            "https://api.openai.com.relay.example/v1",
+            "https://chatgpt.com.relay.example/v1",
+            "https://api.openai.com/tenant/v1",
+            "https://chatgpt.com/v1",
+            "https://relay.example/v1/chat/completions",
+            "https://127.0.0.1/v1",
+        ] {
+            assert!(!eligible(base, false), "{base}");
+        }
+    }
+}
+
+/// 握手尚无模型名，按实际 Agent 可用的供应商池提前排除混合协议。
 pub(crate) fn websocket_upgrade_block_reason(
     settings: &crate::settings::BackendSettings,
     gateway: crate::gateway::store::GatewaySettings,
@@ -338,21 +388,24 @@ pub(crate) fn websocket_upgrade_block_reason(
         let official = crate::official_login::member_uses_official_login_transport(relay)
             .then(crate::official_login::official_base_url);
         let base = official.as_deref().unwrap_or(&relay.base_url);
-        (!stateful_responses_websocket_endpoint(base)).then_some("unverified_websocket_upstream")
+        (!responses_websocket_endpoint(base, official.is_some())).then_some("unverified_websocket_upstream")
     };
-    if matches!(opener, crate::launcher::ProxyOpener::Legacy) {
+    let crate::launcher::ProxyOpener::Gateway(agent) = opener else {
         return if settings.relay_profiles_enabled {
             settings.relay_profiles.iter().find_map(blocked_relay)
         } else {
             None
         };
+    };
+    let gateway = gateway.with_extension_providers().into_agent_scope(agent);
+    let Some(binding) = gateway.active_binding(agent) else {
+        return Some("gateway_binding_unavailable");
+    };
+    let pool = crate::gateway::route::binding_pool_relays(&gateway, binding);
+    if pool.is_empty() {
+        return Some("empty_gateway_pool");
     }
-    gateway
-        .with_extension_providers()
-        .providers
-        .iter()
-        .filter(|provider| provider.enabled)
-        .find_map(|provider| blocked_relay(&provider.relay))
+    pool.into_iter().find_map(blocked_relay)
 }
 
 pub(crate) fn is_managed_protocol_proxy_base_url(value: &str) -> bool {
@@ -4803,10 +4856,10 @@ async fn open_responses_proxy_request_once(
         let official_base = official_member.then(crate::official_login::official_base_url);
         let via_gateway = relay.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID;
         if crate::responses_websocket::active()
-            && !stateful_responses_websocket_endpoint(official_base.as_deref().unwrap_or(&relay.base_url))
+            && !responses_websocket_endpoint(official_base.as_deref().unwrap_or(&relay.base_url), official_member)
         {
             return Err(crate::responses_websocket::RequiresHttp(
-                "上游的 WS 续接能力未经验证，请通过 HTTP/SSE 发送完整上下文",
+                "该上游地址不适用 Responses WebSocket，请通过 HTTP/SSE 发送完整上下文",
             ).into());
         }
         let mut official_credential = if official_member {

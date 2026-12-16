@@ -887,7 +887,7 @@ pub(crate) async fn handle(
     let settings = crate::settings::SettingsStore::default()
         .load()
         .unwrap_or_default();
-    // 托管入口与网关共用同一条准备链，握手也按实际网关池检查。
+    // 托管入口与网关共用同一条准备链，握手也只检查 Codex 绑定可用的供应商。
     if matches!(opener, crate::launcher::ProxyOpener::Legacy)
         && settings.active_relay_id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
     {
@@ -990,8 +990,9 @@ pub(crate) async fn handle(
             preparing.0.insert(
                 lane,
                 tokio::spawn(async move {
+                    // 准备链包含网关和协议转换，在调试构建中避免把整个 future 放在工作线程栈上。
                     let result =
-                        open_request(task_lane, body, headers, path, opener, registry).await;
+                        Box::pin(open_request(task_lane, body, headers, path, opener, registry)).await;
                     let _ = sender.send(result).await;
                 }),
             );

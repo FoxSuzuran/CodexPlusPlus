@@ -2631,7 +2631,25 @@ struct BulkRolloutEnvelope<'a> {
     _payload: Option<&'a serde_json::value::RawValue>,
 }
 
+// 大段图片或工具输出通常只有少量引号。只排除不可能含有 "session_meta" 的行，
+// 包括首两个字符的 JSON 转义。密集小字段直接交给原解析器，避免额外遍历。
+fn may_contain_session_meta(mut line: &str) -> bool {
+    for _ in 0..32 {
+        let Some((_, tail)) = line.split_once('"') else {
+            return false;
+        };
+        if tail.starts_with("se") || tail.starts_with("\\u0073") || tail.starts_with("s\\u0065") {
+            return true;
+        }
+        line = tail;
+    }
+    true
+}
+
 fn parse_session_meta_record(line: &str) -> Option<Value> {
+    if line.len() >= 4096 && !may_contain_session_meta(line) {
+        return None;
+    }
     // Validate JSON without materializing large response/tool payloads. Escaped keys,
     // arbitrary field order and duplicate-key last-value semantics remain supported.
     let envelope = match serde_json::from_str::<BulkRolloutEnvelope<'_>>(line) {
@@ -7341,11 +7359,44 @@ mod startup_scan_tests {
     use super::*;
 
     #[test]
+    #[ignore = "local timing of the read-only provider scan"]
+    fn replay_provider_scan() {
+        let row = format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"text\":\"{}\"}}}}\n",
+            "a".repeat(65536)
+        );
+        let body = format!(
+            "{}\n{}{}\n",
+            r#"{"type":"session_meta","payload":{"id":"t","model_provider":"new"}}"#,
+            row.repeat(512),
+            r#"{"type":"event_msg","payload":{"type":"user_message"}}"#
+        );
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let (facts, _) = scan_bulk_rollout(
+                &mut body.as_bytes(), "new", &parse_session_meta_record, false,
+            ).unwrap();
+            assert_eq!(facts.session_meta_count, 1);
+            assert!(facts.has_user_event);
+            eprintln!("provider bytes={} elapsed={:?}", body.len(), start.elapsed());
+        }
+    }
+
+    #[test]
     fn metadata_parser_matches_value_semantics_without_substring_guessing() {
+        for kind in [r"session_meta", r"\u0073ession_meta", r"s\u0065ssion_meta", r"se\u0073sion_meta"] {
+            let line = format!(r#"{{"payload":{{"data":"{}"}},"type":"{kind}"}}"#, "x".repeat(8192));
+            assert_eq!(parse_session_meta_record(&line), serde_json::from_str(&line).ok());
+        }
+        assert!(!may_contain_session_meta(&format!(
+            r#"{{"type":"response_item","payload":{{"image":"{}"}}}}"#, "x".repeat(8192)
+        )));
         for line in [
             r#"{"type":"session_meta","payload":{"id":"t","model_provider":"old"}}"#,
             r#"{"payload":{"id":"t"},"type" : "session_meta"}"#,
             r#"{"ty\u0070e":"session\u005fmeta","payload":{"id":"t"}}"#,
+            r#"{"type":"\u0073ession\u005Fmet\u0061","payload":{"id":"t"}}"#,
+            r#"{"type":"response_item","type":"session_\u006deta","payload":{"id":"t"}}"#,
             r#"{"type":"response_item","type":"session_meta","payload":{"id":"t"}}"#,
             r#"{"type":"session_meta","type":"response_item","payload":{"id":"t"}}"#,
             r#"{"type":"session_meta","payload":{"id":"old"},"payload":{"id":"new"}}"#,

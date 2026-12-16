@@ -88,6 +88,7 @@ impl DailyCache {
             budget.replace(Usage::of(state), Usage::default());
             let complete = state.read_with_budget(path, cutoff, &mut budget)?;
             bytes += state.bytes_read;
+            park_plain_reader(state, path);
             budget.replace(Usage::default(), Usage::of(state));
             if !complete {
                 pending = true;
@@ -129,6 +130,15 @@ impl DailyCache {
             self.sessions.remove(&oldest);
         }
         Ok(result)
+    }
+}
+
+// 每轮最多读 16 MiB。普通日志下次可直接定位到已消费字节，保留跨轮的半行和计量状态即可。
+// 让多个会话各占一个解压窗口的预算，会在第八个大文件时开始循环逐出未读完的会话。
+fn park_plain_reader(state: &mut FileState, path: &Path) {
+    if !path.extension().is_some_and(|ext| ext == "zst") && state.reader.take().is_some() {
+        state.resume_pending = true;
+        index_budget::Meter::new(state).refresh(state, 0);
     }
 }
 
@@ -264,6 +274,79 @@ mod tests {
         let row = json!({"type":"event_msg","timestamp":at,"payload":{"type":"token_count",
             "info":{"total_token_usage":tokens(total),"last_token_usage":tokens(last)}}});
         format!("{row}\n")
+    }
+
+    #[test]
+    fn parked_daily_reader_resumes_inside_a_count_and_rechecks_replacements() {
+        let (dir, path, now) = fixture();
+        let today = Local::now().date_naive();
+        let prefix = header(ID, &now);
+        let text = prefix.clone() + &count(&now, 100, 100);
+        fs::write(&path, &text).unwrap();
+        let path = fs::canonicalize(path).unwrap();
+        let mut cache = DailyCache::default();
+        for replace in [false, true] {
+            let mut state = FileState::default();
+            let mut budget = Budget::new(std::iter::empty());
+            budget.read_left = prefix.len() as u64 + 17;
+            assert!(!state.read_with_budget(&path, today, &mut budget).unwrap());
+            let consumed = state.bytes_read;
+            park_plain_reader(&mut state, &path);
+            assert!(state.reader.is_none() && state.resume_pending);
+            assert!(state.retained_charge < index_budget::CURSOR_BYTES);
+            if replace {
+                fs::write(&path, prefix.clone() + &count(&now, 20, 20)).unwrap();
+            }
+            let mut index = Index::default();
+            index.files.insert(path.clone(), state);
+            cache.sessions.insert(ID.into(), DailySession { touched: Instant::now(), index, summary: None });
+            cache.home = fs::canonicalize(dir.path()).unwrap();
+            let result = cache.read(cache.home.clone(), ID, today).unwrap();
+            assert_eq!(result["rows"][0]["usage"]["totalTokens"], if replace { 22 } else { 110 });
+            let skipped = if replace { 0 } else { consumed };
+            assert_eq!(result["bytesRead"], fs::metadata(&path).unwrap().len() - skipped);
+        }
+    }
+
+    #[test]
+    #[ignore = "local performance replay with eight large independent rollouts"]
+    fn replay_daily_backfill() {
+        let (dir, _, now) = fixture();
+        let home = fs::canonicalize(dir.path()).unwrap();
+        let ids = (0..8)
+            .map(|n| format!("00000000-0000-4000-8000-{n:012}"))
+            .collect::<Vec<_>>();
+        let block = format!("{{\"type\":\"response_item\",\"payload\":{{\"text\":\"{}\"}}}}\n", "x".repeat(65536));
+        let body = block.repeat(256);
+        let mut source_bytes = 0;
+        for id in &ids {
+            let path = home.join(format!("sessions/rollout-2026-01-01T00-00-00-{id}.jsonl"));
+            let text = header(id, &now) + &body + &count(&now, 100, 100);
+            source_bytes += text.len() as u64;
+            fs::write(path, text).unwrap();
+        }
+        let today = Local::now().date_naive();
+        let mut cache = DailyCache::default();
+        let mut total = 0;
+        for pass in 1..=3 {
+            let start = Instant::now();
+            let mut bytes = 0;
+            let mut ready = 0;
+            for id in &ids {
+                let result = cache.read(home.clone(), id, today).unwrap();
+                bytes += result["bytesRead"].as_u64().unwrap();
+                if result["complete"] == true {
+                    assert_eq!(result["rows"][0]["usage"]["totalTokens"], 110);
+                    ready += 1;
+                }
+            }
+            total += bytes;
+            eprintln!("daily pass={pass} ready={ready} bytes={bytes} elapsed={:?}", start.elapsed());
+            if pass == 3 {
+                assert_eq!(ready, ids.len());
+                assert_eq!(total, source_bytes);
+            }
+        }
     }
 
     #[test]

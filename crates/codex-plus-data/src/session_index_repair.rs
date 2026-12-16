@@ -212,7 +212,16 @@ impl Read for SourceReader {
 fn source_fingerprint(path: &Path) -> anyhow::Result<String> {
     let metadata = source_metadata_stamp(path)?;
     let mut reader = SourceReader::open(path)?;
-    std::io::copy(&mut reader, &mut std::io::sink())?;
+    // 缓存命中仍要验证整份内容。大块顺序读取减少系统调用，不跳过同长度改写。
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
     if source_metadata_stamp(path)? != metadata {
         bail!("文件扫描期间仍在写入，将在下次检查");
     }
@@ -678,11 +687,8 @@ fn inspect(db: &Connection, c: &Candidate) -> anyhow::Result<Action> {
         }
     }
     let turn: Option<(Option<String>, String)> = db
-        .query_row(
-            "SELECT first_user_item_id,status FROM thread_turns WHERE thread_id=?1 AND turn_id=?2",
-            params![c.thread, c.turn],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .prepare_cached("SELECT first_user_item_id,status FROM thread_turns WHERE thread_id=?1 AND turn_id=?2")?
+        .query_row(params![c.thread, c.turn], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let Some((first, status)) = turn else {
         return Ok(Action::Wait("原生数据库中尚无对应轮次"));
@@ -718,9 +724,9 @@ fn inspect(db: &Connection, c: &Candidate) -> anyhow::Result<Action> {
             })
             || (id.starts_with("recovered-") && *ordinal == c.ordinal);
         if same_source && text.as_deref() == Some(c.text.as_str()) {
-            let conflict: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND rollout_ordinal=?3 AND NOT(turn_id=?2 AND item_id=?4))",
-                params![c.thread, c.turn, position, id], |r| r.get(0))?;
+            let conflict: bool = db.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id=?1 AND rollout_ordinal=?3 AND NOT(turn_id=?2 AND item_id=?4))"
+            )?.query_row(params![c.thread, c.turn, position, id], |r| r.get(0))?;
             if conflict {
                 return Ok(Action::Skip("相同记录位置已有不同内容"));
             }

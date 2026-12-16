@@ -37,6 +37,8 @@
 | 补丁前 | `ecb1509974cac7e9906e4c7b0ec9e4d42d665bbf65302e719b8abfe7881efd54` |
 | 补丁后 | `b03d10088521ac26766d77d31acbcb9076deda505c05a006ded2669fbc036c89` |
 
+2026-12-16。在上述 `host-daily-v3` 版本上继续应用 `daily-token-bounded-backfill.patch`。`host-daily-v4` 优先处理当前会话和用量通知。宿主返回多个未读完的分段时，先续读这些分段，暂缓打开新会话。所有待处理会话完成后才核对旧统计，不改已有价格和存储格式。补丁后 SHA-256 为 `5e086f5283430fbda9b1ce0b7e11308581854404163084b1b731d722eee533f2`。本机脚本需单独保留，市场更新可能覆盖它。
+
 把 `DAILY_SCRIPT` 指向脚本副本，运行 `node --test scripts/test-daily-token-capture.cjs`、`node scripts/test-user-script-stutter-browser.cjs` 和 `node scripts/test-daily-image-preview-browser.cjs`。浏览器用例使用已有的 Playwright 和 Edge。旧版宿主无法读取全部分段，仍会提示仅统计可读分段。
 
 2026-11-23。以脚本市场提交 `05ed683c52b0` 的 1.4.19 为基线，吸收深色模式配色修复，保留本地 1.4.18 的累计采集、并行会话回填、流式扫描优化和图片预览避让。新版仍读写原有统计和价格记录。

@@ -207,14 +207,23 @@
   let codexPlusMessageObserver = null;
   let codexPlusMessageObserverTargets = [];
   let codexPlusMessageRefreshTimer = 0;
+  const codexPlusThreadUiSlots = new Set(["thread.top", "thread.bottom", "turn.after", "composer.above", "approval", "activity.after"]);
+
+  function deferHiddenMessageSlots() {
+    if (!document.hidden) return false;
+    // 主扫描在窗口恢复时重新定位全部插槽。脱离节点的资源仍由主观察器即时回收。
+    window.__codexSessionDeleteScanPending = true;
+    return true;
+  }
 
   function scheduleCodexPlusMessageSlotsRefresh() {
-    if (codexPlusMessageRefreshTimer) return;
+    if (codexPlusMessageRefreshTimer || deferHiddenMessageSlots()) return;
     codexPlusMessageRefreshTimer = setTimeout(() => {
       codexPlusMessageRefreshTimer = 0;
+      if (deferHiddenMessageSlots()) return;
       refreshCodexPlusMessageSlots();
-      // 对话区里的界面插槽（每轮末尾、对话顶部 / 底部）也跟着对话内容走：切会话、新一轮出现时补上。
-      if (codexPlusHasThreadUiSlots()) refreshCodexPlusUiSlots();
+      // 流式输出只影响对话区。侧栏、标题栏等仍由主扫描和显式刷新更新。
+      if (codexPlusHasThreadUiSlots()) refreshCodexPlusUiSlots(codexPlusThreadUiSlots);
     }, codexPlusMessageSlotRefreshDelayMs);
   }
 
@@ -241,7 +250,7 @@
 
   /** 有没有挂在对话区里的界面插槽：它们和消息插槽共用对话区的观察器。 */
   function codexPlusHasThreadUiSlots() {
-    return codexPlusExtensionItems(codexPlusRegistry.slots).some((item) => ["thread.top", "thread.bottom", "turn.after", "composer.above", "approval", "activity.after"].includes(item.slot));
+    return codexPlusExtensionItems(codexPlusRegistry.slots).some((item) => codexPlusThreadUiSlots.has(item.slot));
   }
 
   function refreshCodexPlusMessageSlots() {
@@ -626,7 +635,7 @@
 
   let codexPlusUiSlotsRendered = false;
 
-  function refreshCodexPlusUiSlots() {
+  function refreshCodexPlusUiSlots(scope) {
     for (const [node, item] of [...codexPlusUiSlotCleanups]) {
       if (!node.isConnected || codexPlusRegistry.slots.get(item.id) !== item) codexPlusRunSlotCleanup(node);
     }
@@ -643,15 +652,26 @@
     }
     codexPlusUiSlotsRendered = true;
     installCodexPlusSlotStyle();
+    // 本轮只查一次现有宿主。下一轮重新获取，兼容虚拟列表复用和外部重建。
+    const hosts = new Map();
+    for (const host of document.querySelectorAll("[data-codex-plus-ui-slot]")) {
+      const slot = host.getAttribute("data-codex-plus-ui-slot");
+      if (scope && !scope.has(slot)) continue;
+      if (!hosts.has(slot)) hosts.set(slot, []);
+      hosts.get(slot).push(host);
+    }
     for (const slot of codexPlusUiSlotNames) {
+      if (scope && !scope.has(slot)) continue;
       const slotItems = items.filter((item) => item.slot === slot);
+      if (!slotItems.length && !hosts.has(slot)) continue;
       const anchors = slotItems.length ? codexPlusUiSlotAnchors(slot) : [];
       const parents = new Set(anchors.map((anchor) => anchor.parent));
-      document.querySelectorAll(`[data-codex-plus-ui-slot="${slot}"]`).forEach((host) => {
+      hosts.get(slot)?.forEach((host) => {
         if (parents.has(host.parentElement)) return;
         host.querySelectorAll("[data-codex-plus-slot-item]").forEach(codexPlusRunSlotCleanup);
         host.remove();
       });
+      const wanted = new Set(slotItems.map((item) => item.id));
       for (const { parent, place, info } of anchors) {
         if (!parent) continue;
         let host = [...parent.children].find((node) => node.getAttribute?.("data-codex-plus-ui-slot") === slot);
@@ -669,7 +689,6 @@
         } else if (host.nextSibling !== place) {
           parent.insertBefore(host, place);
         }
-        const wanted = new Set(slotItems.map((item) => item.id));
         for (const child of [...host.children]) {
           if (!wanted.has(child.dataset.slotItemId)) {
             codexPlusRunSlotCleanup(child);

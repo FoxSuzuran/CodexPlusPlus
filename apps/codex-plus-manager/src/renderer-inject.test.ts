@@ -4623,6 +4623,7 @@ describe("拓展运行时内核", () => {
       const window: Record<string, any> = {};
       const timers = new Map<number, () => void>();
       const failures: unknown[] = [];
+      const measured: string[] = [];
       let timerId = 0;
       let api: any;
       const document = {
@@ -4660,7 +4661,10 @@ describe("拓展运行时内核", () => {
             return () => { if (items.get(id) === item) items.delete(id); };
           },
           () => "user:slot-test", () => "slot", () => loaded.refresh(),
-          (slot: string) => slot === "composer.below" && anchor.isConnected ? [{ parent: anchor, place: "end" }] : [],
+          (slot: string) => {
+            measured.push(slot);
+            return slot === "composer.below" && anchor.isConnected ? [{ parent: anchor, place: "end" }] : [];
+          },
           (callback: () => void) => { const id = ++timerId; timers.set(id, callback); return id; },
           (id: number) => timers.delete(id),
         );
@@ -4668,8 +4672,46 @@ describe("拓展运行时内核", () => {
         return loaded;
       };
       load();
-      return { get api() { return api; }, get registry() { return registry; }, load, body, anchor, window, timers, failures, document };
+      return { get api() { return api; }, get registry() { return registry; }, load, body, anchor, window, timers, failures, document, measured };
     }
+
+    it("流式消息只定位对话区，恢复全量扫描时一次收集所有插槽宿主", async () => {
+      const h = await slotRuntime();
+      Object.assign(h.registry, { messageActions: new Map(), messageDecorations: new Map() });
+      for (const slot of ["turn.after", "composer.below", "sessionRow.suffix"]) {
+        h.api.register({ slot, render() {} }, { id: slot });
+      }
+      const host = h.anchor.firstChild;
+      assert.ok(host);
+      const queries: string[] = [];
+      h.document.querySelectorAll = (selector) => {
+        queries.push(selector);
+        return h.body.querySelectorAll(selector);
+      };
+      h.measured.length = 0;
+      h.api.scheduleMessage();
+      h.api.scheduleMessage();
+      assert.equal(h.timers.size, 1);
+      [...h.timers.values()][0]();
+      assert.deepEqual(h.measured, ["turn.after"]);
+      assert.equal(h.anchor.firstChild, host);
+      queries.length = h.measured.length = 0;
+      h.api.refresh();
+      assert.deepEqual(queries, ["[data-codex-plus-ui-slot]"]);
+      assert.deepEqual(h.measured, ["composer.below", "turn.after", "sessionRow.suffix"]);
+    });
+
+    it("窗口隐藏时合并消息扫描，也拦住隐藏前已排队的回调", async () => {
+      const h = await slotRuntime();
+      h.api.scheduleMessage();
+      h.document.hidden = true;
+      [...h.timers.values()][0]();
+      assert.equal(h.window.__codexSessionDeleteScanPending, true);
+      h.timers.clear();
+      h.api.scheduleMessage();
+      assert.equal(h.timers.size, 0);
+      assert.deepEqual(h.measured, []);
+    });
 
     it("父树脱离后清理一次，已清理 DOM 再插回会重新渲染", async () => {
       const h = await slotRuntime();

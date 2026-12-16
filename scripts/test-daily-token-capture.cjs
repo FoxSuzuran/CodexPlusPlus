@@ -221,6 +221,59 @@ test("the last pending segment completes reconciliation without waiting for anot
   assert.equal(f.api.getSnapshot().total, 30);
 });
 
+test("a large catalog finishes under the old reader limit without replaying the first chunk", async () => {
+  const f = fixture();
+  const start = Date.now();
+  const list = Array.from({ length: 12 }, (_, i) => ({ id: `big-${i}`, updatedAt: start }));
+  const partial = new Map(), reads = new Map();
+  let evicted = 0, peak = 0;
+  dailyBridge(f, list, id => {
+    reads.set(id, (reads.get(id) || 0) + 1);
+    const pass = (partial.get(id) || 0) + 1;
+    partial.delete(id);
+    if (pass === 3) return answer(id, [nativeRow(f, 20)]);
+    partial.set(id, pass);
+    peak = Math.max(peak, partial.size);
+    if (partial.size > 7) {
+      partial.delete(partial.keys().next().value);
+      evicted++;
+    }
+    return { status: "pending", dailyVersion: 1, bytesRead: 16777216 };
+  });
+  await f.api.runHistoryBackfill();
+  assert.equal(f.api.getHistoryBackfillStatus().lastResult.complete, false);
+  for (let i = 1; i <= 16; i++) {
+    vm.runInContext(`Date.now = () => ${start + i * 5000}`, f.context);
+    f.api.refresh();
+    await f.flush();
+  }
+  assert.equal(evicted, 0);
+  assert.ok(peak <= 3);
+  assert.equal(reads.size, list.length);
+  assert.deepEqual([...reads.values()], Array(list.length).fill(3));
+  assert.equal(f.api.getHistoryBackfillStatus().lastResult.complete, true);
+  assert.equal(f.api.getSnapshot().total, 30 * list.length);
+});
+
+test("a foreground session can jump ahead of the catalog backlog", async () => {
+  const f = fixture();
+  const list = Array.from({ length: 10 }, (_, i) => ({ id: `big-${i}`, updatedAt: Date.now() }));
+  const calls = [];
+  dailyBridge(f, list, id => {
+    calls.push(id);
+    return id === "big-9" ? answer(id, [nativeRow(f, 20)]) : { status: "pending", dailyVersion: 1, bytesRead: 1024 };
+  });
+  await f.api.runHistoryBackfill();
+  assert.ok(!calls.includes("big-9"));
+  f.window.codexPlus.currentSession = () => ({ id: "big-9" });
+  calls.length = 0;
+  f.api.refresh();
+  await f.flush();
+  assert.equal(calls[0], "big-9");
+  assert.equal(f.api.getSnapshot().total, 30);
+  assert.equal(f.api.getHistoryBackfillStatus().lastResult.complete, false);
+});
+
 test("legacy host recovers after stale catalog, observes local midnight and ignores duplicate totals", async () => {
   const f = fixture(), first = new Date();
   first.setDate(first.getDate() - 1);

@@ -1,0 +1,98 @@
+--- a/market-codex-daily-token-usage.js
++++ b/market-codex-daily-token-usage.js
+@@ -13,5 +13,5 @@
+   const VERSION = "1.4.19";
+-  const CAPTURE_REVISION = "host-daily-v3";
++  const CAPTURE_REVISION = "host-daily-v4";
+   const API_KEY = "__codexDailyTokenUsage";
+   const SOURCE_API_KEY = "__codexTokenUsage";
+   const STORAGE_KEY = "__codexDailyTokenUsageV1";
+@@ -3618,6 +3618,8 @@
+   // 请求列表只保留会话 ID、更新时间和模型。正文与工具详情留在宿主。
+   const hostVersions = new Map();
+   const hostDirty = new Set();
++  const hostBacklog = new Map();
++  const hostPartial = Symbol("partial");
+   const hostRecent = new Map();
+   const hostRetries = new Map();
+   const HOST_CACHE_MS = 3100;
+@@ -3799,7 +3801,7 @@
+     const response = await window.codexPlus.call("/thread-usage-history", { session_id: id, daily: true });
+     if (destroyed || sourceMode === "external") return null;
+     if (response?.status !== "ok" || hostThreadId(response.session_id) !== id) {
+-      if (response?.status === "pending" && response.bytesRead > 0) hostDirty.add(id);
++      if (response?.status === "pending" && response.bytesRead > 0) return hostPartial;
+       return null;
+     }
+     const legacy = response.dailyVersion == null && Array.isArray(response.history);
+@@ -3828,6 +3830,10 @@
+       if (listDue) {
+         hostNextList = now + 60000;
+         for (const key of hostVersions.keys()) if (!threads.has(key)) hostVersions.delete(key);
++        for (const key of hostBacklog.keys()) if (!threads.has(key)) {
++          hostBacklog.delete(key);
++          hostReconciliation = null;
++        }
+         for (const key of hostPending) if (!threads.has(key)) {
+           hostPending.delete(key);
+           hostReconciliation = null;
+@@ -3840,17 +3846,33 @@
+       for (const [id, expiry] of hostRecent) if (expiry <= now) hostRecent.delete(id);
+       for (const [id, retry] of hostRetries) if (retry.at <= now) hostDirty.add(id);
+       if (active && (full || now >= hostNextActive)) hostDirty.add(active);
++      for (const [id, thread] of hostBacklog) if (!threads.has(id)) threads.set(id, thread);
+       for (const id of hostDirty) if (!threads.has(id)) threads.set(id, { id });
+-      const tasks = Array.from(threads.values()).filter(t => full || hostDirty.has(t.id) || !t.updatedAt || hostVersions.get(t.id) !== t.updatedAt);
+-      if (active) tasks.sort((a, b) => Number(b.id === active) - Number(a.id === active));
++      const tasks = Array.from(threads.values()).filter(t => full || hostBacklog.has(t.id) || hostDirty.has(t.id) || !t.updatedAt || hostVersions.get(t.id) !== t.updatedAt);
++      const priority = t => t.id === active ? 0 : hostDirty.has(t.id) ? 1 : hostBacklog.has(t.id) ? 2 : 3;
++      tasks.sort((a, b) => priority(a) - priority(b));
+       if (!tasks.length) { hostNextActive = now + 5000; return null; }
+-      for (const task of tasks) hostDirty.delete(task.id);
++      let partial = 0;
+       const results = await mapLimit(tasks, HISTORY_READ_CONCURRENCY, async thread => {
+         if (destroyed) return null;
++        // 先完成已有游标，避免大目录轮流逐出未读完的日志。新通知和当前会话优先。
++        if (partial >= HISTORY_READ_CONCURRENCY && thread.id !== active && !hostDirty.has(thread.id)) {
++          hostBacklog.set(thread.id, thread);
++          return null;
++        }
++        hostDirty.delete(thread.id);
++        hostBacklog.delete(thread.id);
+         const retry = hostRetries.get(thread.id);
+         if (retry?.at <= Date.now()) hostRetries.delete(thread.id);
+         let result;
+         try { result = await readHostThread(thread); } catch { result = null; }
++        if (result === hostPartial) {
++          partial++;
++          hostPending.add(thread.id);
++          hostDirty.add(thread.id);
++          hostBacklog.set(thread.id, thread);
++          return null;
++        }
+         if (!result && !hostDirty.has(thread.id)) {
+           // 写入中的日志或暂不可用的目录只重试该会话，失败三次后交给目录轮询。
+           const failures = retry?.failures || 0;
+@@ -3869,10 +3891,10 @@
+         return result;
+       });
+       if (destroyed || sourceMode === "external") return null;
+-      hostRetryAfter = full ? 0 : Date.now() + (hostDaily ? HOST_CACHE_MS : 15000);
+-      hostNextActive = Date.now() + (hostDaily ? 5000 : 30000);
++      hostRetryAfter = full ? 0 : Date.now() + (hostDaily || partial ? HOST_CACHE_MS : 15000);
++      if (!active || tasks.some(t => t.id === active)) hostNextActive = Date.now() + (hostDaily || partial ? 5000 : 30000);
+       const successful = results.filter(Boolean);
+-      const complete = !listTruncated && !hostPending.size && successful.length === tasks.length;
++      const complete = !listTruncated && !hostPending.size && !hostBacklog.size && successful.length === tasks.length;
+       // 大会话可能跨多次读取，最后一批本身可能没有用量。按整轮结果核对旧记录。
+       const reconciled = complete && hostReconciliation ? [...hostReconciliation.values()] : null;
+       if (complete) hostReconciliation = null;
+@@ -3903,7 +3925,7 @@
+     if (!hostContext || destroyed || historyBackfillInFlight || hostUpdate || document.visibilityState === "hidden" || sourceMode === "external") return;
+     const now = Date.now();
+     if (!historyBackfillLastAt || now < hostRetryAfter) return;
+-    if (now < hostNextActive && now < hostNextList && !hostDirty.size &&
++    if (now < hostNextActive && now < hostNextList && !hostDirty.size && !hostBacklog.size &&
+         !Array.from(hostRetries.values()).some(retry => retry.at <= now)) return;
+     updateFromHost(false).catch(() => {
+       hostNextList = hostNextActive = hostRetryAfter = Date.now() + 30000;

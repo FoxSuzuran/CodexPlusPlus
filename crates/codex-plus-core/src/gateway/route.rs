@@ -366,8 +366,8 @@ pub fn active_auto_group(gateway: &GatewaySettings, model: &str) -> Option<Gatew
 
 /// 隐藏了成员的组（自建的、生效中的自动组）里，不再单独出现在 Agent 模型列表里的那些成员。
 /// 只算具体的模型（`<供应商 id>/<模型>` 或裸模型名），通配符和嵌套组不算。
-fn unlisted_members(gateway: &GatewaySettings) -> Vec<String> {
-    let mut hidden: Vec<String> = Vec::new();
+fn unlisted_members(gateway: &GatewaySettings) -> HashSet<String> {
+    let mut hidden = HashSet::new();
     let concrete = |member: &GroupMember| {
         let model = member.model.trim();
         (!model.is_empty() && !is_pattern(model) && !model.starts_with(GROUP_MODEL_PREFIX))
@@ -376,7 +376,8 @@ fn unlisted_members(gateway: &GatewaySettings) -> Vec<String> {
     for group in gateway.groups.iter().filter(|group| !group.disabled && group.hide_members) {
         hidden.extend(group.members.iter().filter_map(concrete));
     }
-    if gateway.auto_models {
+    // 默认自动组不隐藏成员。没有定制隐藏规则时无需重新解析池内所有模型并构造全部组。
+    if gateway.auto_models && gateway.auto_groups.values().any(|group| group.hide_members) {
         for group in auto_groups(gateway) {
             if group.hide_members && !auto_group_settings(gateway, &group.name).hidden {
                 hidden.extend(group.members.iter().filter_map(concrete));
@@ -388,8 +389,16 @@ fn unlisted_members(gateway: &GatewaySettings) -> Vec<String> {
 
 /// Agent 能用的全部模型：池内供应商的模型（去重，按池顺序），再加上有成员的路由组 `group/<id>`。
 pub fn pool_models(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<String> {
-    let mut models: Vec<String> = Vec::new();
-    let unlisted = unlisted_members(gateway);
+    pool_models_with_hidden(gateway, binding, &unlisted_members(gateway))
+}
+
+fn pool_models_with_hidden(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    unlisted: &HashSet<String>,
+) -> Vec<String> {
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
     for relay in binding_pool_relays(gateway, binding) {
         // 生图模型不能聊天，不进 Agent 的模型列表（在「网关设置」的生图模型里选）。
         for model in chat_models(relay) {
@@ -398,11 +407,8 @@ pub fn pool_models(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<Str
             } else {
                 model
             };
-            if !unlisted.contains(&model.to_ascii_lowercase())
-                && !models
-                    .iter()
-                    .any(|known| known.eq_ignore_ascii_case(&model))
-            {
+            let key = model.to_ascii_lowercase();
+            if !unlisted.contains(&key) && seen.insert(key) {
                 models.push(model);
             }
         }
@@ -1015,12 +1021,10 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
         models.push(default);
     }
     let unlisted = unlisted_members(gateway);
-    for model in pool_models(gateway, binding) {
+    for model in pool_models_with_hidden(gateway, binding, &unlisted) {
         // #3445：登记的选择失效但模型仍被池内供应商服务时，除了裸名，也把各供应商的
         // 限定名一并列出——客户端历史上选过的那份不应消失（见
         // `generic_agent_catalog_retains_available_historical_selection`）。
-        let stale_but_served = unavailable_registered_model(gateway, binding, &model)
-            && !listed_unavailable(gateway, binding, &model);
         if listed_unavailable(gateway, binding, &model) {
             for relay in binding_pool_relays(gateway, binding) {
                 if serves(relay, &model)
@@ -1032,7 +1036,7 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
                 }
             }
         } else if !is_disabled_group_model(gateway, &model) && !models.contains(&model) {
-            let qualifieds: Vec<String> = if stale_but_served {
+            let qualifieds: Vec<String> = if unavailable_registered_model(gateway, binding, &model) {
                 binding_pool_relays(gateway, binding)
                     .into_iter()
                     .filter(|relay| serves(relay, &model))
@@ -2626,6 +2630,26 @@ mod tests {
             .into_iter()
             .map(|candidate| (candidate.relay.id, candidate.upstream_model))
             .collect()
+    }
+
+    #[test]
+    fn pool_catalog_preserves_first_spelling_and_rechecks_hidden_members() {
+        let mut gateway = GatewaySettings {
+            auto_models: true,
+            providers: vec![provider("a", "Alpha\nBravo"), provider("b", "alpha\nCharlie")],
+            ..GatewaySettings::default()
+        };
+        let binding = AgentBinding::default();
+        assert_eq!(pool_models(&gateway, &binding), ["Alpha", "Bravo", "Charlie"]);
+        assert!(unlisted_members(&gateway).is_empty());
+        gateway.auto_groups.entry("alpha".into()).or_default().hide_members = true;
+        assert_eq!(unlisted_members(&gateway), HashSet::from(["a/alpha".into(), "b/alpha".into()]));
+        gateway.auto_groups.get_mut("alpha").unwrap().hidden = true;
+        assert!(unlisted_members(&gateway).is_empty());
+        gateway.auto_groups.get_mut("alpha").unwrap().hidden = false;
+        gateway.providers[1].enabled = false;
+        assert!(unlisted_members(&gateway).is_empty());
+        assert_eq!(pool_models(&gateway, &binding), ["Alpha", "Bravo"]);
     }
 
     #[test]

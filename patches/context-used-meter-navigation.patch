@@ -1,0 +1,169 @@
+diff --git a/market-codex-context-used-meter.js b/market-codex-context-used-meter.js
+index bcf69b5fa..f8d2a9fee 100644
+--- a/market-codex-context-used-meter.js
++++ b/market-codex-context-used-meter.js
+@@ -9,7 +9,7 @@
+   const UI_STATE_STORAGE_KEY = "__codexContextMeterUiState";
+   const PROVIDER_SUMMARY_KEY = "__codexContextMeterProviderSummary";
+   const PROVIDER_SUMMARY_EVENT = "codex-context-meter-provider-summary";
+-  const SCRIPT_VERSION = 101;
++  const SCRIPT_VERSION = 102;
+   const UPDATE_INTERVAL_MS = 5000;
+   const SLOW_SCAN_INTERVAL_MS = UPDATE_INTERVAL_MS;
+   const CONTEXT_USAGE_BACKGROUND_SAMPLE_INTERVAL_MS = UPDATE_INTERVAL_MS;
+@@ -256,6 +256,7 @@
+     appSignalCachedAt: 0,
+     appSignalLastSuccessAt: 0,
+     appSignalModulesRequestedAt: 0,
++    appSignalRetryAfter: 0,
+     appSignalTokenUsageSelector: null,
+     appSignalTokenUsageSelectorExport: null,
+     appSignalTokenUsageSelectorLookupAt: 0,
+@@ -2259,7 +2260,31 @@
+     return !!(element && element.querySelector(selector));
+   }
+
+-  // 只把主会话内容区当作可显示区域；Codex App DOM 更新后，优先从这里重找 thread/transcript 锚点。
++  // 多个工作区可同时标为活动。只取有会话滚动区的当前页面，不保留 DOM 引用。
++  function findMountedConversationId() {
++    const markers = document.querySelectorAll(
++      '[data-app-shell-active-page="true"] .thread-scroll-container [data-above-composer-conversation-id]'
++    );
++    let id = null;
++    for (const marker of markers) {
++      if (marker.closest('[hidden], [data-app-shell-active-page="false"], [data-codex-plus-ext]')) continue;
++      const next = normalizeConversationUuid(marker.getAttribute("data-above-composer-conversation-id"));
++      if (!next || (markers.length > 1 && !marker.closest(".thread-scroll-container").getClientRects().length)) continue;
++      if (id && id !== next) return null;
++      id = next;
++    }
++    return id;
++  }
++
++  function mountedConversationId() {
++    const now = Date.now();
++    if (!state.mountedLookupAt || now - state.mountedLookupAt >= ACTIVE_CONVERSATION_LOOKUP_CACHE_MS) {
++      state.mountedId = findMountedConversationId();
++      state.mountedLookupAt = now;
++    }
++    return state.mountedId;
++  }
++
+   function hasThreadContentSurface() {
+     if (!isConversationWindow()) return false;
+
+@@ -2268,8 +2293,9 @@
+       return state.threadContentLookupResult;
+     }
+
+-    const main = document.querySelector("main");
+-    const result = hasDescendant(main, THREAD_CONTENT_SELECTOR);
++    const result = !!mountedConversationId() || Array.from(document.querySelectorAll("main")).some(main =>
++      !main.closest('[hidden], [data-app-shell-active-page="false"]') && hasDescendant(main, THREAD_CONTENT_SELECTOR)
++    );
+     state.threadContentLookupAt = now;
+     state.threadContentLookupResult = result;
+     return result;
+@@ -2278,6 +2304,7 @@
+   function invalidateThreadContentCache() {
+     state.threadContentLookupAt = 0;
+     state.inlineMountLookupAt = 0;
++    state.mountedLookupAt = 0;
+   }
+
+   // Pet/头像层也运行在 app://-/index.html，需要额外按 route 排除非对话窗口。
+@@ -2706,7 +2733,13 @@
+       return state.cachedActiveConversationId;
+     }
+
+-    // 当前会话 ID 主要挂在左侧会话列表的 current/selected/active 状态节点上。
++    const mounted = mountedConversationId();
++    if (mounted) {
++      state.cachedActiveConversationId = mounted;
++      state.activeConversationIdLookupAt = now;
++      return mounted;
++    }
++    // 兼容没有主会话标记的版本。
+     const selectors = [
+       `[aria-current="page"][data-app-action-sidebar-thread-id]`,
+       `[data-app-action-sidebar-thread-active="true"][data-app-action-sidebar-thread-id]`,
+@@ -2770,6 +2803,7 @@
+     if (normalizedConversationId !== state.activeConversationId) {
+       clearRetryUpdate();
+       window.clearTimeout(state.pendingUpdate);
++      state.pendingUpdate = 0;
+       state.pendingUpdateDueAt = 0;
+       state.activeConversationId = normalizedConversationId;
+       state.cachedActiveConversationId = normalizedConversationId;
+@@ -3205,6 +3239,7 @@
+   function ensureAppSignalModules() {
+     if (state.appSignalModules) return state.appSignalModules;
+     if (state.appSignalModulesPromise) return null;
++    if (Date.now() < state.appSignalRetryAfter) return null;
+     state.appSignalModulesRequestedAt = Date.now();
+
+     const appServerUrl = findLoadedAssetUrl(
+@@ -3227,6 +3262,9 @@
+       })
+       .catch(() => {
+         state.appSignalModulesPromise = null;
++        // 新版可能没有独立的旧模块。让下一次周期刷新再尝试，避免输入和流式内容持续触发导入。
++        state.appSignalRetryAfter = Date.now() + UPDATE_INTERVAL_MS;
++        state.waitingForAppSignalModules = false;
+         return null;
+       });
+
+@@ -3421,7 +3459,8 @@
+     if (!element || element.nodeType !== Node.ELEMENT_NODE) return false;
+     if (element.closest(`#${ROOT_ID}`)) return true;
+     if (element.closest(`#${HISTORY_PORTAL_ID}`)) return true;
+-    return !!element.closest(MESSAGE_MUTATION_SELECTOR);
++    return !!element.closest(MESSAGE_MUTATION_SELECTOR) ||
++      !!element.closest('[data-app-shell-active-page="false"], [data-virtualized-turn], [data-turn-key]');
+   }
+
+   // 这里直接找结构化 usage 对象，比把 window 状态拼成文本再正则解析更便宜。
+@@ -3565,17 +3604,17 @@
+     const value = state.value;
+     const fill = state.fill;
+     const compressionZone = state.compressionZone;
+-    const reading = detectReading();
+-    const activeConversationId = state.activeConversationId || readActiveConversationId();
+-
+     if (!contextCard || !value || !fill) return;
+
+     if (!hasThreadContentSurface()) {
+       state.lastReading = null;
++      clearRetryUpdate();
+       hideProviderMeter(root, "No thread content is open in the main view.");
+       hideMeter(root, contextCard, value, fill, "No thread content is open in the main view.");
+       return;
+     }
++    const reading = detectReading();
++    const activeConversationId = state.activeConversationId || readActiveConversationId();
+     renderProviderMeter(root);
+
+     if (!reading) {
+@@ -3712,6 +3751,13 @@
+     document.addEventListener("keydown", state.navigationListener, true);
+
+     state.observer = new MutationObserver((mutations) => {
++      if (mutations.some(record => record.attributeName === "data-app-shell-active-page" ||
++          record.attributeName === "data-above-composer-conversation-id")) {
++        state.activeConversationIdLookupAt = 0;
++        invalidateThreadContentCache();
++        scheduleUpdate(NAVIGATION_UPDATE_DELAY_MS);
++        return;
++      }
+       for (const mutation of mutations) {
+         const target = mutation.target && mutation.target.nodeType === Node.ELEMENT_NODE
+           ? mutation.target
+@@ -3731,6 +3777,8 @@
+         "aria-selected",
+         "data-app-action-sidebar-thread-active",
+         "data-app-action-sidebar-thread-id",
++        "data-app-shell-active-page",
++        "data-above-composer-conversation-id",
+       ],
+       childList: true,
+       subtree: true,

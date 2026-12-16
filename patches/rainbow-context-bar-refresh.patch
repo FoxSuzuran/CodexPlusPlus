@@ -1,0 +1,187 @@
+diff --git a/renderer.js b/renderer.js
+index 76b78dcce..7d828363e 100644
+--- a/renderer.js
++++ b/renderer.js
+@@ -1,14 +1,14 @@
+ codexPlus.extension((ctx) => {
+   ctx.effect(() => {
+     const id = 'rainbow-context-bar';
+-    const selector = '[data-composer-surface-overflow] span[role="img"][aria-label^="上下文用量"]';
++    const selector = ':is([data-composer-surface-overflow], [data-codex-composer-root]) span[role="img"][aria-label^="上下文用量"]';
+     const marker = '[data-codex-plus-ext="rainbow-context-bar"][data-rainbow-part="meter"]';
+     const hostMarker = 'data-codex-plus-rainbow-context-meter';
+     // 两个属性保留原 :has() 的优先级，避免子节点变化让全页 SVG 失效。
+     const target = `${selector}[${hostMarker}][${hostMarker}]`;
+     const configuredWidth = Number(ctx.config.barWidth);
+     const width = Number.isFinite(configuredWidth) ? Math.max(36, Math.min(140, configuredWidth)) : 64;
+-    const meters = new Map();
++    const candidates = `span[role="img"][aria-label^="上下文用量"], [${hostMarker}]`;
+     const style = document.createElement('style');
+     style.id = 'codex-plus-ext-rainbow-context-bar-style';
+     style.setAttribute('data-codex-plus-ext', id);
+@@ -20,6 +20,21 @@ codexPlus.extension((ctx) => {
+         flex-shrink: 0;
+       }
+       ${target} > svg { display: none !important; }
++      /* 新版保留图标宽度并在槽内居中。把多出的宽度留在起始侧，避开末端的模型和发送按钮。 */
++      @container composer-control-slot (min-width: 0px) {
++        .w-4 > span[${hostMarker}] {
++          margin-inline-start: calc(100% - ${width + 32}px);
++        }
++      }
++      @container composer-control-slot (max-width: ${width + 156}px) {
++        ${target} {
++          width: 1rem !important;
++          min-width: 0;
++          margin-inline-start: 0 !important;
++        }
++        ${target} > svg { display: block !important; }
++        ${target} > ${marker} { display: none !important; }
++      }
+       ${marker} {
+         display: inline-flex;
+         align-items: center;
+@@ -38,10 +53,12 @@ codexPlus.extension((ctx) => {
+       }
+       ${marker} [data-rainbow-part="fill"] {
+         display: block;
++        width: 100%;
+         height: 100%;
+         border-radius: inherit;
+         background: linear-gradient(90deg, #f2545b 0%, #ffad42 18%, #f2d64b 35%, #4fca83 52%, #43b9e8 69%, #7779ed 85%, #d66bd9 100%);
+-        transition: width 180ms ease;
++        transform-origin: left center;
++        transition: transform 180ms ease;
+       }
+       ${marker} [data-rainbow-part="label"] {
+         display: block;
+@@ -68,63 +85,80 @@ codexPlus.extension((ctx) => {
+       return element;
+     }
+
+-    function refresh() {
+-      for (const [host, meter] of meters) {
+-        if (!host.isConnected || !host.matches(selector)) {
+-          host.removeAttribute(hostMarker);
+-          meter.root.remove();
+-          meters.delete(host);
+-        }
++    function clearHost(host) {
++      host.removeAttribute(hostMarker);
++      host.querySelectorAll(`:scope > ${marker}`).forEach(meter => meter.remove());
++    }
++
++    function update(host) {
++      const match = host.isConnected && host.matches(selector) && !host.closest('[contenteditable="true"], [data-codex-plus-ext]') &&
++        host.getAttribute('aria-label').match(/(\d+(?:[.,]\d+)?)\s*%/);
++      if (!match) {
++        if (host.hasAttribute(hostMarker)) clearHost(host);
++        return;
+       }
+-      for (const host of document.querySelectorAll(selector)) {
+-        const match = (host.getAttribute('aria-label') || '').match(/(\d+(?:[.,]\d+)?)\s*%/);
+-        if (!match) continue;
+-        const percent = Math.max(0, Math.min(100, Number(match[1].replace(',', '.'))));
+-        if (!Number.isFinite(percent)) continue;
+-        let meter = meters.get(host);
+-        if (!meter) {
+-          const root = node('meter');
+-          root.setAttribute('aria-hidden', 'true');
+-          const track = node('track');
+-          const fill = node('fill');
+-          const label = node('label');
+-          track.append(fill);
+-          root.append(track, label);
+-          meter = { root, fill, label };
+-          meters.set(host, meter);
+-        }
+-        if (meter.root.parentNode !== host) host.append(meter.root);
+-        if (!host.hasAttribute(hostMarker)) host.setAttribute(hostMarker, '');
+-        const progress = `${percent}%`;
+-        if (meter.fill.style.width !== progress) meter.fill.style.width = progress;
+-        if (meter.label.textContent !== progress) meter.label.textContent = progress;
++      const percent = Math.max(0, Math.min(100, Number(match[1].replace(',', '.'))));
++      const progress = `${percent}%`;
++      let meter = host.querySelector(`:scope > ${marker}`);
++      let fill = meter?.querySelector('[data-rainbow-part="fill"]');
++      let label = meter?.querySelector('[data-rainbow-part="label"]');
++      if (!fill || !label) {
++        meter?.remove();
++        meter = node('meter');
++        meter.setAttribute('aria-hidden', 'true');
++        const track = node('track');
++        fill = node('fill');
++        label = node('label');
++        track.append(fill);
++        meter.append(track, label);
++        host.append(meter);
+       }
++      if (!host.hasAttribute(hostMarker)) host.setAttribute(hostMarker, '');
++      const transform = `scaleX(${percent / 100})`;
++      if (fill.style.transform !== transform) fill.style.transform = transform;
++      if (label.textContent !== progress) label.textContent = progress;
+     }
+
+-    let scheduled = false;
+-    let disposed = false;
++    const refresh = () => document.querySelectorAll(candidates).forEach(update);
++    const collect = (element, hosts) => {
++      if (element.nodeType !== 1) return;
++      if (element.matches(candidates)) hosts.add(element);
++      if (element.childElementCount) element.querySelectorAll(candidates).forEach(host => hosts.add(host));
++    };
++    let pending = false;
++    const onVisible = () => {
++      if (document.hidden || !pending) return;
++      pending = false;
++      refresh();
++    };
+     const observer = new MutationObserver((records) => {
+-      const relevant = records.some((record) => {
+-        if (record.type === 'attributes') return record.target.matches(selector) || meters.has(record.target);
+-        return !record.target.closest('[data-codex-plus-ext="rainbow-context-bar"]');
+-      });
+-      if (!relevant || scheduled) return;
+-      scheduled = true;
+-      queueMicrotask(() => {
+-        scheduled = false;
+-        if (!disposed) refresh();
+-      });
++      // 同批只处理发生变化的宿主。原生替换或搬移输入框后，以回调时的 DOM 为准。
++      const hosts = new Set();
++      for (const record of records) {
++        const target = record.target;
++        if (record.type === 'attributes') {
++          if (record.attributeName === 'data-composer-surface-overflow' || record.attributeName === 'data-codex-composer-root') collect(target, hosts);
++          else if (target.matches(candidates)) hosts.add(target);
++          continue;
++        }
++        if (target.hasAttribute(hostMarker)) hosts.add(target);
++        for (const element of record.addedNodes) collect(element, hosts);
++        for (const element of record.removedNodes) collect(element, hosts);
++      }
++      for (const host of hosts) {
++        if (document.hidden && host.isConnected) pending = true;
++        else update(host);
++      }
+     });
+-    observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-label'] });
+-    refresh();
++    observer.observe(document.body, { subtree: true, childList: true, attributes: true,
++      attributeFilter: ['aria-label', 'role', 'data-composer-surface-overflow', 'data-codex-composer-root'] });
++    document.addEventListener('visibilitychange', onVisible);
++    if (document.hidden) pending = true;
++    else refresh();
+     return () => {
+-      disposed = true;
+       observer.disconnect();
+-      for (const [host, meter] of meters) {
+-        host.removeAttribute(hostMarker);
+-        meter.root.remove();
+-      }
+-      meters.clear();
++      document.removeEventListener('visibilitychange', onVisible);
++      document.querySelectorAll(`[${hostMarker}]`).forEach(clearHost);
+       style.remove();
+     };
+   });

@@ -63,7 +63,7 @@
     {
       "name": "40-backend-settings.js",
       "description": "后端设置读写、心跳同步、按清单生成的设置页、用户脚本与市场状态、拓展 UI",
-      "lines": 3641
+      "lines": 3652
     },
     {
       "name": "41-extension-detail.js",
@@ -128,7 +128,7 @@
     {
       "name": "70-model-catalog.js",
       "description": "全局状态、模型目录、模型白名单与解锁",
-      "lines": 2325
+      "lines": 2333
     },
     {
       "name": "71-model-picker-groups.js",
@@ -203,7 +203,7 @@
     {
       "name": "92-extension-slots.js",
       "description": "拓展消息插槽（操作按钮、装饰）与右侧面板",
-      "lines": 771
+      "lines": 806
     },
     {
       "name": "92-extension-extras.js",

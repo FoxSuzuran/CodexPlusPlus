@@ -9,13 +9,18 @@ const source = fs.readFileSync(path.join(__dirname, "profile-renderer.cjs"), "ut
 async function record(mode, failure = false, occupied = false, port = "9229", observeFrames = false) {
   const calls = [], files = new Map(), marks = new Map(), requests = [];
   const observers = [];
+  const listeners = new Set();
   let finish, clock = 0;
   const closed = new Promise(resolve => { finish = resolve; });
   const window = occupied ? { __codexPlusProfileProbe: { existing: true } } : {};
   window.__CODEX_DREAM_SKIN_STATE__ = { themeId: "fixture", version: "fixture-v1" };
   window.__codexPlusUserScripts = { scripts: { fixture: { key: "fixture", status: "loaded" } } };
   const renderer = vm.createContext({
-    window, document: { visibilityState: "visible", getElementsByTagName: () => [] },
+    window, document: {
+      visibilityState: "visible", getElementsByTagName: () => [],
+      addEventListener(name, fn) { if (name === "visibilitychange") listeners.add(fn); },
+      removeEventListener(name, fn) { if (name === "visibilitychange") listeners.delete(fn); },
+    },
     performance: {
       timeOrigin: 123, now: () => ++clock,
       mark: name => { marks.set(name, clock); calls.push(name.endsWith(":start") ? "window:start" : "window:end"); },
@@ -28,7 +33,9 @@ async function record(mode, failure = false, occupied = false, port = "9229", ob
         assert.equal(type, "long-animation-frame");
         this.callback({getEntries: () => [
           {startTime: 0, duration: 1800, blockingDuration: 0},
-          {startTime: 10, duration: 90, blockingDuration: 40},
+          {startTime: 10, duration: 90, blockingDuration: 40, styleAndLayoutStart: 65,
+            scripts: [{forcedStyleAndLayoutDuration: 8}, {forcedStyleAndLayoutDuration: 4}]},
+          {startTime: 100, duration: 65, blockingDuration: 15, styleAndLayoutStart: 0},
         ]});
       }
       disconnect() { this.disconnected = true; }
@@ -50,7 +57,13 @@ async function record(mode, failure = false, occupied = false, port = "9229", ob
         try { result = { result: { value: vm.runInContext(params.expression, renderer) } }; }
         catch (error) { result = { exceptionDetails: { text: error.message } }; }
       }
-      if (method === "Performance.getMetrics") result = { metrics: [{ name: "Timestamp", value: ++clock }] };
+      if (method === "Performance.getMetrics") {
+        result = { metrics: [{ name: "Timestamp", value: ++clock }] };
+        if (observeFrames && renderer.document.visibilityState === "visible") {
+          renderer.document.visibilityState = "hidden";
+          for (const fn of listeners) fn();
+        }
+      }
       if (method === "Profiler.stop") result = { profile: {
         nodes: [{ id: 1, callFrame: { functionName: "(root)" } }], samples: [1], timeDeltas: [1000],
       } };
@@ -88,7 +101,7 @@ async function record(mode, failure = false, occupied = false, port = "9229", ob
     })]);
   } finally { clearTimeout(timeout); }
   await new Promise(resolve => setImmediate(resolve));
-  return { calls, files, marks, requests, window, observers, exitCode: process.exitCode };
+  return { calls, files, marks, requests, window, observers, listeners, exitCode: process.exitCode };
 }
 
 for (const mode of ["baseline", "cpu", "trace"]) {
@@ -124,7 +137,12 @@ test("records existing long animation frames without requesting a rendering loop
   const result = await record("baseline", false, false, "9229", true);
   assert.equal(result.exitCode, 0);
   const report = JSON.parse([...result.files.values()][0]);
-  assert.deepEqual(report.probe.longAnimationFrames, [{at: 10, ms: 90, blockingMs: 40}]);
+  assert.deepEqual(report.probe.longAnimationFrames, [
+    {at: 10, ms: 90, blockingMs: 40, styleToEndMs:35, scriptCount:2, forcedStyleMs:12},
+    {at: 100, ms: 65, blockingMs: 15},
+  ]);
+  assert.deepEqual(report.probe.visibility.map(e => e.state), ["visible", "hidden"]);
+  assert.equal(result.listeners.size, 0);
   assert.equal(result.observers.length, 1);
   assert.ok(result.observers.every(observer => observer.disconnected));
 });

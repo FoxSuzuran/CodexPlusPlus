@@ -12212,26 +12212,33 @@
     const bridgeDegraded = codexPlusBridgeFailureCount >= CODEX_PLUS_BRIDGE_FAILURE_THRESHOLD;
     const rawStatus = codexPlusBackendStatus.status || "failed";
     const status = bridgeDegraded && rawStatus === "ok" ? "degraded" : rawStatus;
-    if (codexPlusBackendStatus.version) {
-      codexPlusVersion = codexPlusBackendStatus.version;
-      document.querySelectorAll("[data-codex-plus-version]").forEach((node) => {
-        node.textContent = `Codex++ ${codexPlusVersion}`;
-      });
-    }
+    if (codexPlusBackendStatus.version) codexPlusVersion = codexPlusBackendStatus.version;
     const labelFallback = status === "ok" ? "后端已连接" : status === "degraded" ? "桥接降级，自动修复中" : status === "checking" ? "正在检查后端…" : "未连接";
-    const label = document.querySelector("[data-codex-backend-status]");
-    if (label) {
-      label.dataset.status = status;
-      label.textContent = status === "degraded" ? labelFallback : (codexPlusBackendStatus.message || labelFallback);
+    const message = status === "degraded" ? labelFallback : (codexPlusBackendStatus.message || labelFallback);
+    const title = status === "ok" ? "后端已连接" : status === "degraded" ? "后端可达，桥接降级，正在自动修复" : status === "checking" ? "正在检查后端" : "未连接";
+    const updateIndicator = (node) => {
+      if (node.dataset.status !== status) node.dataset.status = status;
+      if (node.title !== title) node.title = title;
+    };
+    // 心跳不遍历聊天记录。每次从当前入口和页面取节点，原生重建后也能修复状态。
+    for (const id of [codexPlusSidebarNavId, codexPlusRailNavId]) {
+      const indicator = document.getElementById(id)?.querySelector(".codex-plus-sidebar-nav-status");
+      if (indicator) updateIndicator(indicator);
     }
-    document.querySelectorAll("[data-codex-backend-indicator]").forEach((indicator) => {
-      indicator.dataset.status = status;
-      indicator.title = status === "ok" ? "后端已连接" : status === "degraded" ? "后端可达，桥接降级，正在自动修复" : status === "checking" ? "正在检查后端" : "未连接";
-    });
-    const sidebarStatus = document.querySelector(`#${codexPlusSidebarNavId} .codex-plus-sidebar-nav-status`);
-    if (sidebarStatus) {
-      sidebarStatus.dataset.status = status;
-      sidebarStatus.title = status === "ok" ? "后端已连接" : status === "degraded" ? "后端可达，桥接降级，正在自动修复" : status === "checking" ? "正在检查后端" : "未连接";
+    // 页面与弹窗直接挂在 body。全局的动态类名集合会在聊天内容换类后失效。
+    for (const surface of document.body?.children || []) {
+      if (!surface.classList.contains(codexPlusPageClass) && !surface.classList.contains("codex-plus-modal-overlay")) continue;
+      if (codexPlusBackendStatus.version) {
+        const version = `Codex++ ${codexPlusVersion}`;
+        surface.querySelectorAll("[data-codex-plus-version]").forEach((node) => {
+          if (node.textContent !== version) node.textContent = version;
+        });
+      }
+      surface.querySelectorAll("[data-codex-backend-status]").forEach((label) => {
+        if (label.dataset.status !== status) label.dataset.status = status;
+        if (label.textContent !== message) label.textContent = message;
+      });
+      surface.querySelectorAll("[data-codex-backend-indicator]").forEach(updateIndicator);
     }
   }
 
@@ -15217,7 +15224,9 @@
       }
     }
     const status = wrapper.querySelector(".codex-plus-sidebar-nav-status");
-    if (status) status.dataset.status = codexPlusBackendStatus.status || "checking";
+    if (status && status.dataset.status !== (codexPlusBackendStatus.status || "checking")) {
+      status.dataset.status = codexPlusBackendStatus.status || "checking";
+    }
     const active = !!document.querySelector(`.${codexPlusPageClass}`);
     setCodexPlusSidebarNavActive(active, codexPlusActiveEntry() || "home");
   }
@@ -15559,7 +15568,9 @@
     });
 
     const status = document.getElementById(codexPlusRailNavId)?.querySelector(".codex-plus-sidebar-nav-status");
-    if (status) status.dataset.status = codexPlusBackendStatus.status || "checking";
+    if (status && status.dataset.status !== (codexPlusBackendStatus.status || "checking")) {
+      status.dataset.status = codexPlusBackendStatus.status || "checking";
+    }
     // 侧栏收起时入口浮出各自的侧栏卡片，原生页面上也要有，所以随入口一起装。
     installCodexPlusNavPeek();
     // 每轮扫描顺带检查开着的页面量的是不是现在这批外壳节点（Codex 重建外壳后要重量位置）。
@@ -32402,13 +32413,21 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
   function codexModelSubmitManager(module, visitRegistry = null) {
     const values = Object.values(module);
-    const getters = values.filter((value) => {
-      if (typeof value !== "function") return false;
-      try {
-        const source = Function.prototype.toString.call(value);
-        return source.includes("AppServerManager RPC") && /\.forHost\(/.test(source);
-      } catch { return false; }
-    });
+    // 模块的导出和当前会话仍每次现取。只记住同一函数的源码判定，避免反复展开整个模块。
+    const known = codexModelSubmitManager.getterKinds ||= new WeakMap();
+    const getters = [];
+    for (const value of values) {
+      if (typeof value !== "function") continue;
+      let matches = known.get(value);
+      if (matches === undefined) {
+        try {
+          const source = Function.prototype.toString.call(value);
+          matches = source.includes("AppServerManager RPC") && /\.forHost\(/.test(source);
+          known.set(value, matches);
+        } catch { continue; }
+      }
+      if (matches) getters.push(value);
+    }
     if (!getters.length) return null;
     const root = document.getElementById("root");
     const key = root && Object.keys(root).find((name) => name.startsWith("__reactContainer$") || name.startsWith("__reactFiber$"));
@@ -44710,8 +44729,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   // 只为资源撤销保留挂载记录；渲染位置仍现查 DOM，不复用这些节点。
   const codexPlusUiSlotCleanups = new Map();
 
-  function codexPlusUiSlotAnchors(slot) {
-    const visible = (selector) => [...document.querySelectorAll(selector)].filter((node) => visibleElement(node) && !isExtensionUiNode(node));
+  function codexPlusUiSlotAnchors(slot, batch) {
+    const visible = (selector) => {
+      let nodes = batch?.get(selector);
+      if (!nodes) {
+        nodes = [];
+        for (const node of document.querySelectorAll(selector)) {
+          if (!isExtensionUiNode(node) && visibleElement(node)) nodes.push(node);
+        }
+        batch?.set(selector, nodes);
+      }
+      return nodes;
+    };
     switch (slot) {
       // place：start（最前）、end（最后），或一个兄弟节点（放在它前面）。
       case "composer.above":
@@ -44905,14 +44934,23 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       if (!hosts.has(slot)) hosts.set(slot, []);
       hosts.get(slot).push(host);
     }
+    const groups = new Map();
+    for (const item of items) {
+      if (scope && !scope.has(item.slot)) continue;
+      if (!groups.has(item.slot)) groups.set(item.slot, []);
+      groups.get(item.slot).push(item);
+    }
+    // 同一轮、没有重建时，上下两个插槽可共用可见性查询。DOM 变化后重新定位。
+    const batch = new Map();
     for (const slot of codexPlusUiSlotNames) {
       if (scope && !scope.has(slot)) continue;
-      const slotItems = items.filter((item) => item.slot === slot);
-      if (!slotItems.length && !hosts.has(slot)) continue;
-      const anchors = slotItems.length ? codexPlusUiSlotAnchors(slot) : [];
+      if (!groups.has(slot) && !hosts.has(slot)) continue;
+      const slotItems = groups.get(slot) || [];
+      const anchors = slotItems.length ? codexPlusUiSlotAnchors(slot, batch) : [];
       const parents = new Set(anchors.map((anchor) => anchor.parent));
       hosts.get(slot)?.forEach((host) => {
         if (parents.has(host.parentElement)) return;
+        batch.clear();
         host.querySelectorAll("[data-codex-plus-slot-item]").forEach(codexPlusRunSlotCleanup);
         host.remove();
       });
@@ -44928,34 +44966,50 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         }
         // 位置不对（Codex 重排了兄弟节点）时挪回去；位置已对时不动 DOM。
         if (place === "start") {
-          if (parent.firstChild !== host) parent.insertBefore(host, parent.firstChild);
+          if (parent.firstChild !== host) {
+            batch.clear();
+            parent.insertBefore(host, parent.firstChild);
+          }
         } else if (place === "end" || !place || place.parentElement !== parent) {
-          if (parent.lastChild !== host) parent.appendChild(host);
+          if (parent.lastChild !== host) {
+            batch.clear();
+            parent.appendChild(host);
+          }
         } else if (host.nextSibling !== place) {
+          batch.clear();
           parent.insertBefore(host, place);
         }
+        const containers = new Map();
         for (const child of [...host.children]) {
           if (!wanted.has(child.dataset.slotItemId)) {
+            batch.clear();
             codexPlusRunSlotCleanup(child);
             child.remove();
+          } else {
+            containers.set(child.dataset.slotItemId, child);
           }
         }
         // 按注册顺序就位：只在顺序不对时挪动，已就位的节点不碰（挪动会让里面的输入框失焦）。
         let previous = null;
         const placeAfterPrevious = (container) => {
           const expected = previous ? previous.nextElementSibling : host.firstElementChild;
-          if (expected !== container) host.insertBefore(container, expected);
+          if (expected !== container) {
+            batch.clear();
+            host.insertBefore(container, expected);
+          }
           previous = container;
         };
+        const infoKey = info ? JSON.stringify(info) : "";
         for (const item of slotItems) {
           const version = String(codexPlusUiSlotVersions.get(item.id) || 0);
-          let container = [...host.children].find((child) => child.dataset.slotItemId === item.id);
+          let container = containers.get(item.id);
+          if (container?.parentElement !== host) container = null;
           // 同一个宿主换了归属（会话行被复用给别的会话）时整项重画。
-          const infoKey = info ? JSON.stringify(info) : "";
           if (container && container.dataset.slotVersion === version && (container.__codexPlusSlotInfo ?? "") === infoKey) {
             placeAfterPrevious(container);
             continue;
           }
+          batch.clear();
           if (container) {
             codexPlusRunSlotCleanup(container);
             container.textContent = "";

@@ -70,7 +70,7 @@ async function main() {
       }); tracing = true;
     }
     await evaluate(`(() => {
-      const p={started:performance.now(),timeOrigin:performance.timeOrigin,tasks:[],events:[],longAnimationFrames:[],
+      const p={started:performance.now(),timeOrigin:performance.timeOrigin,tasks:[],events:[],longAnimationFrames:[],visibility:[],
         marks:[${JSON.stringify(`${markPrefix}:start`)},${JSON.stringify(`${markPrefix}:end`)}]}, observers=[];
       p.surface=()=>{
         const skin=window.__CODEX_DREAM_SKIN_STATE__||window.__CODEX_GLASS_VISION_SKIN_STATE__;
@@ -78,6 +78,9 @@ async function main() {
           scripts:Object.values(window.__codexPlusUserScripts?.scripts||{}).map(({key,status})=>({key,status}))};
       };
       p.surfaceAtStart=p.surface();
+      const visibility=()=>p.visibility.push({at:performance.now(),state:document.visibilityState});
+      visibility();
+      document.addEventListener?.("visibilitychange",visibility);
       performance.mark(p.marks[0]);
       function observe(type,receive,extra={}) {
         if(!PerformanceObserver.supportedEntryTypes.includes(type))return;
@@ -93,10 +96,21 @@ async function main() {
         processing:e.processingEnd-e.processingStart,interactionId:e.interactionId
       })},{durationThreshold:16});
       // A continuous rAF probe itself wakes rendering; observe existing frames instead.
-      observe("long-animation-frame",e=>{if(p.longAnimationFrames.length<1000)p.longAnimationFrames.push({
-        at:e.startTime,ms:e.duration,blockingMs:e.blockingDuration
-      })});
+      observe("long-animation-frame",e=>{
+        if(p.longAnimationFrames.length>=1000)return;
+        const frame={at:e.startTime,ms:e.duration,blockingMs:e.blockingDuration};
+        // 帧尾阶段也包含布局后的工作，不能当作 CSS 计算的独占耗时。
+        if(e.styleAndLayoutStart>0 && e.styleAndLayoutStart>=e.startTime){
+          frame.styleToEndMs=Math.max(0,e.startTime+e.duration-e.styleAndLayoutStart);
+        }
+        if(e.scripts?.length){
+          frame.scriptCount=e.scripts.length;
+          frame.forcedStyleMs=e.scripts.reduce((sum,s)=>sum+(s.forcedStyleAndLayoutDuration||0),0);
+        }
+        p.longAnimationFrames.push(frame);
+      });
       p.cleanup=()=>{
+        document.removeEventListener?.("visibilitychange",visibility);
         observers.forEach(o=>o.disconnect());
         performance.mark(p.marks[1]);p.marks.forEach(name=>performance.clearMarks(name));
       };
@@ -111,7 +125,7 @@ async function main() {
       return {started:p.started,ended:performance.now(),timeOrigin:p.timeOrigin,marks:p.marks,
         tasks:p.tasks,events:p.events,longAnimationFrames:p.longAnimationFrames,
         surfaceAtStart:p.surfaceAtStart,surfaceAtEnd:p.surface(),
-        visible:document.visibilityState,nodes:document.getElementsByTagName("*").length};
+        visible:document.visibilityState,visibility:p.visibility,nodes:document.getElementsByTagName("*").length};
     })()`);
     assert.ok(probe.ended > probe.started);
     if (profiling) {

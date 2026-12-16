@@ -362,6 +362,28 @@ it("installs once, survives DOM rebuilds, and leaves incompatible registries unt
   assert.equal(await f.api.install(), false);
 });
 
+it("rediscovers a replaced manager getter and current registry after a host update", async () => {
+  const f = fixture();
+  assert.equal(await f.api.install(), true);
+  const old = f.registry.forHost;
+  const newRegistry = { forHost: (_host: string) => f.client };
+  const original = newRegistry.forHost;
+  const nextTag = {};
+  const nextScope = { scope: nextTag, get: () => newRegistry };
+  f.state.root = { "__reactContainer$updated": { memoizedState: { memoizedState: { current: nextScope } } } };
+  assert.equal(await f.api.install(), false, "a previous scope must not be reused");
+  f.state.module.scopeTag = nextTag;
+  f.state.module.nativeManager = () => null;
+  assert.equal(await f.api.install(), false, "removed getter");
+  f.state.module.nativeManager = function load(scope: any) {
+    if (!scope) throw Error("AppServerManager RPC");
+    return scope.get().forHost("local");
+  };
+  assert.equal(await f.api.install(), true);
+  assert.notEqual(newRegistry.forHost, original);
+  assert.equal(f.registry.forHost, old);
+});
+
 it("forwards callable RPC proxies without reading their remote bind property", async () => {
   const f = fixture();
   const original = f.client.getConversation;

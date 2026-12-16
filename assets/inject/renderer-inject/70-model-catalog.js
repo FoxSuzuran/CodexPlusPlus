@@ -1980,13 +1980,21 @@
 
   function codexModelSubmitManager(module, visitRegistry = null) {
     const values = Object.values(module);
-    const getters = values.filter((value) => {
-      if (typeof value !== "function") return false;
-      try {
-        const source = Function.prototype.toString.call(value);
-        return source.includes("AppServerManager RPC") && /\.forHost\(/.test(source);
-      } catch { return false; }
-    });
+    // 模块的导出和当前会话仍每次现取。只记住同一函数的源码判定，避免反复展开整个模块。
+    const known = codexModelSubmitManager.getterKinds ||= new WeakMap();
+    const getters = [];
+    for (const value of values) {
+      if (typeof value !== "function") continue;
+      let matches = known.get(value);
+      if (matches === undefined) {
+        try {
+          const source = Function.prototype.toString.call(value);
+          matches = source.includes("AppServerManager RPC") && /\.forHost\(/.test(source);
+          known.set(value, matches);
+        } catch { continue; }
+      }
+      if (matches) getters.push(value);
+    }
     if (!getters.length) return null;
     const root = document.getElementById("root");
     const key = root && Object.keys(root).find((name) => name.startsWith("__reactContainer$") || name.startsWith("__reactFiber$"));

@@ -283,26 +283,33 @@
     const bridgeDegraded = codexPlusBridgeFailureCount >= CODEX_PLUS_BRIDGE_FAILURE_THRESHOLD;
     const rawStatus = codexPlusBackendStatus.status || "failed";
     const status = bridgeDegraded && rawStatus === "ok" ? "degraded" : rawStatus;
-    if (codexPlusBackendStatus.version) {
-      codexPlusVersion = codexPlusBackendStatus.version;
-      document.querySelectorAll("[data-codex-plus-version]").forEach((node) => {
-        node.textContent = `Codex++ ${codexPlusVersion}`;
-      });
-    }
+    if (codexPlusBackendStatus.version) codexPlusVersion = codexPlusBackendStatus.version;
     const labelFallback = status === "ok" ? "后端已连接" : status === "degraded" ? "桥接降级，自动修复中" : status === "checking" ? "正在检查后端…" : "未连接";
-    const label = document.querySelector("[data-codex-backend-status]");
-    if (label) {
-      label.dataset.status = status;
-      label.textContent = status === "degraded" ? labelFallback : (codexPlusBackendStatus.message || labelFallback);
+    const message = status === "degraded" ? labelFallback : (codexPlusBackendStatus.message || labelFallback);
+    const title = status === "ok" ? "后端已连接" : status === "degraded" ? "后端可达，桥接降级，正在自动修复" : status === "checking" ? "正在检查后端" : "未连接";
+    const updateIndicator = (node) => {
+      if (node.dataset.status !== status) node.dataset.status = status;
+      if (node.title !== title) node.title = title;
+    };
+    // 心跳不遍历聊天记录。每次从当前入口和页面取节点，原生重建后也能修复状态。
+    for (const id of [codexPlusSidebarNavId, codexPlusRailNavId]) {
+      const indicator = document.getElementById(id)?.querySelector(".codex-plus-sidebar-nav-status");
+      if (indicator) updateIndicator(indicator);
     }
-    document.querySelectorAll("[data-codex-backend-indicator]").forEach((indicator) => {
-      indicator.dataset.status = status;
-      indicator.title = status === "ok" ? "后端已连接" : status === "degraded" ? "后端可达，桥接降级，正在自动修复" : status === "checking" ? "正在检查后端" : "未连接";
-    });
-    const sidebarStatus = document.querySelector(`#${codexPlusSidebarNavId} .codex-plus-sidebar-nav-status`);
-    if (sidebarStatus) {
-      sidebarStatus.dataset.status = status;
-      sidebarStatus.title = status === "ok" ? "后端已连接" : status === "degraded" ? "后端可达，桥接降级，正在自动修复" : status === "checking" ? "正在检查后端" : "未连接";
+    // 页面与弹窗直接挂在 body。全局的动态类名集合会在聊天内容换类后失效。
+    for (const surface of document.body?.children || []) {
+      if (!surface.classList.contains(codexPlusPageClass) && !surface.classList.contains("codex-plus-modal-overlay")) continue;
+      if (codexPlusBackendStatus.version) {
+        const version = `Codex++ ${codexPlusVersion}`;
+        surface.querySelectorAll("[data-codex-plus-version]").forEach((node) => {
+          if (node.textContent !== version) node.textContent = version;
+        });
+      }
+      surface.querySelectorAll("[data-codex-backend-status]").forEach((label) => {
+        if (label.dataset.status !== status) label.dataset.status = status;
+        if (label.textContent !== message) label.textContent = message;
+      });
+      surface.querySelectorAll("[data-codex-backend-indicator]").forEach(updateIndicator);
     }
   }
 
@@ -3288,7 +3295,9 @@
       }
     }
     const status = wrapper.querySelector(".codex-plus-sidebar-nav-status");
-    if (status) status.dataset.status = codexPlusBackendStatus.status || "checking";
+    if (status && status.dataset.status !== (codexPlusBackendStatus.status || "checking")) {
+      status.dataset.status = codexPlusBackendStatus.status || "checking";
+    }
     const active = !!document.querySelector(`.${codexPlusPageClass}`);
     setCodexPlusSidebarNavActive(active, codexPlusActiveEntry() || "home");
   }
@@ -3630,7 +3639,9 @@
     });
 
     const status = document.getElementById(codexPlusRailNavId)?.querySelector(".codex-plus-sidebar-nav-status");
-    if (status) status.dataset.status = codexPlusBackendStatus.status || "checking";
+    if (status && status.dataset.status !== (codexPlusBackendStatus.status || "checking")) {
+      status.dataset.status = codexPlusBackendStatus.status || "checking";
+    }
     // 侧栏收起时入口浮出各自的侧栏卡片，原生页面上也要有，所以随入口一起装。
     installCodexPlusNavPeek();
     // 每轮扫描顺带检查开着的页面量的是不是现在这批外壳节点（Codex 重建外壳后要重量位置）。

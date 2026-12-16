@@ -696,14 +696,16 @@ fn dream_skin_api_bootstrap_marks_parts_without_rescanning_on_streaming() {
     assert!(bootstrap.contains("window.__CODEX_PLUS_DREAM_SKIN_API_OBSERVER__"));
     assert!(bootstrap.contains("dialog: \"[role='dialog']:not([popover='hint'])\""));
     // 回归 issue #2181：流式输出不能触发皮肤挂载点全量重扫。
-    // 需要防抖、幂等打标，且纯文本节点增删（流式输出的全部形态）被直接跳过。
+    // 需要合并重扫，跳过纯文本和不含挂载点的代码、表格与工具行。
     assert!(
         bootstrap.contains("markTimer"),
         "mark() should be debounced so streaming cannot trigger it per mutation batch"
     );
     assert!(
-        bootstrap.contains("nodeType === 3"),
-        "text-node-only mutation batches should be skipped entirely"
+        bootstrap.contains("node.nodeType !== 1")
+            && bootstrap.contains("node.matches(selector)")
+            && bootstrap.contains("node.querySelector(selector)"),
+        "only inserted elements containing skin parts should schedule a mark"
     );
     assert!(
         !bootstrap.contains("MutationObserver(() => mark())"),

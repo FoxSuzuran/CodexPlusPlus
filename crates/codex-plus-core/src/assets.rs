@@ -477,31 +477,64 @@ fn dream_skin_skin_api_bootstrap_script(theme: &str) -> String {
     // 会话预览的 hint 只是定位宿主，作为弹窗加模糊会让卡片失去原生锚点。
     dialog: "[role='dialog']:not([popover='hint'])",
   }};
+  window.__CODEX_PLUS_DREAM_SKIN_API_OBSERVER__?.disconnect?.();
+  // 多个选择器可能命中同一节点。保留原来最后一项的优先级，只写一次最终标记。
+  const parts = Object.entries(map).reverse();
+  const selector = Object.values(map).join(", ");
+  const needsPart = (node) => {{
+    const match = parts.find(([, rule]) => node.matches(rule));
+    return match && node.getAttribute("data-ds-part") !== match[0] ? match[0] : null;
+  }};
   const mark = () => {{
-    for (const [part, selector] of Object.entries(map)) for (const node of document.querySelectorAll(selector)) {{
-      // data-ds-part 是皮肤 API 的挂载点标记，值不变时绝不重写，避免长会话里对每条消息重复置属性
-      if (node.getAttribute("data-ds-part") !== part) node.setAttribute("data-ds-part", part);
+    for (const node of document.querySelectorAll(selector)) {{
+      const part = needsPart(node);
+      if (part) node.setAttribute("data-ds-part", part);
     }}
   }};
   mark();
-  window.__CODEX_PLUS_DREAM_SKIN_API_OBSERVER__?.disconnect?.();
   let markTimer = null;
+  let pending = false;
   const scheduleMark = () => {{
-    if (markTimer !== null) return;
+    pending = true;
+    if (markTimer !== null || document.hidden) return;
     markTimer = setTimeout(() => {{
       markTimer = null;
+      if (document.hidden) return;
+      pending = false;
       mark();
     }}, 250);
   }};
+  const onVisible = () => {{
+    if (pending && !document.hidden) scheduleMark();
+  }};
+  document.addEventListener?.("visibilitychange", onVisible);
   const observer = new MutationObserver((records) => {{
-    // 流式输出只产生纯文本节点增删，不会增减皮肤挂载点；这类批次直接跳过（issue #2181）
-    if (records.every((record) =>
-      [...record.addedNodes].every((node) => node.nodeType === 3)
-      && [...record.removedNodes].every((node) => node.nodeType === 3))) return;
-    scheduleMark();
+    if (pending) return;
+    // 流式内容还会插入代码、表格和工具行。只在新增挂载点或首页首项更换时重新定位。
+    for (const record of records) {{
+      if (record.type === "attributes") {{
+        if (record.attributeName === "class" && !record.target.matches(
+            "main.main-surface, aside.app-shell-left-panel, header.app-header-tint, .dream-skin-home, .composer-surface-chrome")) continue;
+        if (needsPart(record.target)) return scheduleMark();
+        continue;
+      }}
+      if (record.target.matches?.(".dream-skin-home") && record.target.firstElementChild
+          && needsPart(record.target.firstElementChild)) return scheduleMark();
+      for (const node of record.addedNodes) {{
+        if (node.nodeType !== 1) continue;
+        if (node.matches(selector) || (node.childElementCount && node.querySelector(selector))) return scheduleMark();
+      }}
+    }}
   }});
-  observer.observe(document.documentElement, {{ childList: true, subtree: true }});
-  window.__CODEX_PLUS_DREAM_SKIN_API_OBSERVER__ = observer;
+  observer.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true,
+    attributeFilter: ["role", "popover", "data-feature", "class"] }});
+  window.__CODEX_PLUS_DREAM_SKIN_API_OBSERVER__ = {{
+    disconnect() {{
+      observer.disconnect();
+      if (markTimer !== null) clearTimeout(markTimer);
+      document.removeEventListener?.("visibilitychange", onVisible);
+    }}
+  }};
 }})();"#,
         theme,
     )
@@ -1005,6 +1038,7 @@ mod tests {
             // 与 Chromium 新文档脚本一致：根节点、head、body 都还是 null。
             const document={{documentElement:null,body:null,querySelectorAll:()=>[],
               addEventListener:(name,callback,options)=>{{
+                if(name==='visibilitychange')return;
                 assert.equal(name,'DOMContentLoaded');assert.equal(options.once,true);listener=callback;
               }}}};
             class MutationObserver{{

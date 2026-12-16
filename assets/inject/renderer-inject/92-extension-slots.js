@@ -466,8 +466,18 @@
   // 只为资源撤销保留挂载记录；渲染位置仍现查 DOM，不复用这些节点。
   const codexPlusUiSlotCleanups = new Map();
 
-  function codexPlusUiSlotAnchors(slot) {
-    const visible = (selector) => [...document.querySelectorAll(selector)].filter((node) => visibleElement(node) && !isExtensionUiNode(node));
+  function codexPlusUiSlotAnchors(slot, batch) {
+    const visible = (selector) => {
+      let nodes = batch?.get(selector);
+      if (!nodes) {
+        nodes = [];
+        for (const node of document.querySelectorAll(selector)) {
+          if (!isExtensionUiNode(node) && visibleElement(node)) nodes.push(node);
+        }
+        batch?.set(selector, nodes);
+      }
+      return nodes;
+    };
     switch (slot) {
       // place：start（最前）、end（最后），或一个兄弟节点（放在它前面）。
       case "composer.above":
@@ -661,14 +671,23 @@
       if (!hosts.has(slot)) hosts.set(slot, []);
       hosts.get(slot).push(host);
     }
+    const groups = new Map();
+    for (const item of items) {
+      if (scope && !scope.has(item.slot)) continue;
+      if (!groups.has(item.slot)) groups.set(item.slot, []);
+      groups.get(item.slot).push(item);
+    }
+    // 同一轮、没有重建时，上下两个插槽可共用可见性查询。DOM 变化后重新定位。
+    const batch = new Map();
     for (const slot of codexPlusUiSlotNames) {
       if (scope && !scope.has(slot)) continue;
-      const slotItems = items.filter((item) => item.slot === slot);
-      if (!slotItems.length && !hosts.has(slot)) continue;
-      const anchors = slotItems.length ? codexPlusUiSlotAnchors(slot) : [];
+      if (!groups.has(slot) && !hosts.has(slot)) continue;
+      const slotItems = groups.get(slot) || [];
+      const anchors = slotItems.length ? codexPlusUiSlotAnchors(slot, batch) : [];
       const parents = new Set(anchors.map((anchor) => anchor.parent));
       hosts.get(slot)?.forEach((host) => {
         if (parents.has(host.parentElement)) return;
+        batch.clear();
         host.querySelectorAll("[data-codex-plus-slot-item]").forEach(codexPlusRunSlotCleanup);
         host.remove();
       });
@@ -684,34 +703,50 @@
         }
         // 位置不对（Codex 重排了兄弟节点）时挪回去；位置已对时不动 DOM。
         if (place === "start") {
-          if (parent.firstChild !== host) parent.insertBefore(host, parent.firstChild);
+          if (parent.firstChild !== host) {
+            batch.clear();
+            parent.insertBefore(host, parent.firstChild);
+          }
         } else if (place === "end" || !place || place.parentElement !== parent) {
-          if (parent.lastChild !== host) parent.appendChild(host);
+          if (parent.lastChild !== host) {
+            batch.clear();
+            parent.appendChild(host);
+          }
         } else if (host.nextSibling !== place) {
+          batch.clear();
           parent.insertBefore(host, place);
         }
+        const containers = new Map();
         for (const child of [...host.children]) {
           if (!wanted.has(child.dataset.slotItemId)) {
+            batch.clear();
             codexPlusRunSlotCleanup(child);
             child.remove();
+          } else {
+            containers.set(child.dataset.slotItemId, child);
           }
         }
         // 按注册顺序就位：只在顺序不对时挪动，已就位的节点不碰（挪动会让里面的输入框失焦）。
         let previous = null;
         const placeAfterPrevious = (container) => {
           const expected = previous ? previous.nextElementSibling : host.firstElementChild;
-          if (expected !== container) host.insertBefore(container, expected);
+          if (expected !== container) {
+            batch.clear();
+            host.insertBefore(container, expected);
+          }
           previous = container;
         };
+        const infoKey = info ? JSON.stringify(info) : "";
         for (const item of slotItems) {
           const version = String(codexPlusUiSlotVersions.get(item.id) || 0);
-          let container = [...host.children].find((child) => child.dataset.slotItemId === item.id);
+          let container = containers.get(item.id);
+          if (container?.parentElement !== host) container = null;
           // 同一个宿主换了归属（会话行被复用给别的会话）时整项重画。
-          const infoKey = info ? JSON.stringify(info) : "";
           if (container && container.dataset.slotVersion === version && (container.__codexPlusSlotInfo ?? "") === infoKey) {
             placeAfterPrevious(container);
             continue;
           }
+          batch.clear();
           if (container) {
             codexPlusRunSlotCleanup(container);
             container.textContent = "";

@@ -16,6 +16,64 @@ const timelineMarker = "data-dream-has-timeline-composer";
 const layoutFixtures = process.env.CODEX_THEME_LAYOUT_CSS_OUTPUT
   ? JSON.parse(fs.readFileSync(process.env.CODEX_THEME_LAYOUT_CSS_OUTPUT, "utf8")) : null;
 
+async function checkMarkdownTables(page) {
+  // 原生宽表格借用正文两侧的空间。收起摘要栏时正文已达上限，外侧留白仍会变大。
+  await page.setContent(`<html data-dream-skin="active"><style>
+    * { box-sizing: border-box }
+    .pane { container-type: inline-size; width: 1300px }
+    .pane.open { width: 1000px }
+    article { max-width: 800px; margin: auto }
+    [data-wide-block] {
+      --markdown-table-gutter: calc(50cqi - 50%);
+      --markdown-table-panel-gutter: calc(var(--markdown-table-gutter) / 2);
+      --edge-fade-distance: 96px;
+    }
+    [data-wide-block][data-scrollable] {
+      box-sizing: content-box; width: 100%;
+      padding-inline: var(--markdown-table-panel-gutter);
+      margin-inline: calc(-1 * var(--markdown-table-panel-gutter));
+    }
+    [data-wide-block][data-scrollable] > .horizontal-scroll-fade-mask {
+      display: flex; margin-inline: inherit; overflow-x: auto;
+      padding-inline-start: var(--markdown-table-gutter);
+      margin-inline-start: calc(-1 * var(--markdown-table-gutter));
+    }
+    .wrapper, table { min-width: 100%; width: fit-content; flex-shrink: 0 }
+    table { border-spacing: 0 }
+    td { min-width: 144px }
+  </style><div class="pane open"><article data-markdown-text-style="assistant-message">
+    <div data-markdown-table="true" data-wide-block data-scrollable="true">
+      <div class="horizontal-scroll-fade-mask"><div class="wrapper">
+        <table><tr><td>项目</td><td>原版</td><td>当前</td><td>说明</td></tr></table>
+      </div></div>
+    </div>
+  </article></div></html>`);
+  await page.addStyleTag({content: asset("upstream/dream-skin/windows/dream-skin.css")});
+  await page.addStyleTag({content: asset("dream-skin-native-shell-compat.css")});
+  for (const open of [true, false, true]) {
+    const result = await page.evaluate(open => {
+      document.querySelector(".pane").classList.toggle("open", open);
+      const prose = document.querySelector("article").getBoundingClientRect();
+      const scroller = document.querySelector(".horizontal-scroll-fade-mask");
+      const table = document.querySelector("table");
+      const rect = table.getBoundingClientRect();
+      const fits = scroller.scrollWidth === scroller.clientWidth;
+      table.style.minWidth = "1200px";
+      const fade = getComputedStyle(scroller).getPropertyValue("--edge-fade-distance").trim();
+      scroller.scrollLeft = scroller.scrollWidth;
+      const last = table.rows[0].lastElementChild.getBoundingClientRect();
+      const reachable = scroller.scrollLeft > 0 && Math.abs(last.right - prose.right) <= 1;
+      scroller.scrollLeft = 0;
+      table.style.minWidth = "";
+      return { width: scroller.clientWidth, offset: rect.left - prose.left, fits, reachable, fade };
+    }, open);
+    assert.deepEqual(result, { width: 800, offset: 0, fits: true, reachable: true, fade: "12px" }, `summary open=${open}`);
+  }
+  await page.evaluate(() => document.documentElement.removeAttribute("data-dream-skin"));
+  assert.equal(await page.$eval("[data-wide-block]", n => getComputedStyle(n).paddingLeft), "50px");
+  console.log("Markdown tables fit the reply with summary open/closed and scroll when oversized");
+}
+
 async function run() {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CODEX_TEST_BROWSER_PATH });
   try {
@@ -97,6 +155,7 @@ async function run() {
       console.log(`${platform}: stylesheet, mutation and cleanup regressions passed`);
     }
 
+    await checkMarkdownTables(page);
     await page.setContent(`<html data-dream-skin="active" data-dream-art-wide="true" data-dream-task-mode="full"><body>
       <main data-app-shell-main-surface><section id="directory" class="@container/skills-grid"><div data-app-shell-inline-page-header></div></section>
       <section id="other"><div data-app-shell-inline-page-header></div></section></main></body></html>`);

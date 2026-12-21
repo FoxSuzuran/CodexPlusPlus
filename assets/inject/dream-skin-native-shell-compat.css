@@ -71,3 +71,11 @@ html[data-dream-skin="active"] aside.app-shell-left-panel
   box-shadow: 0 4px 16px rgb(var(--ds-bg-rgb) / .12) !important;
   color: var(--ds-text) !important;
 }
+
+/* 梦皮已将宽表格限制在正文内。同步取消原生外框和滚动层借用的两侧空间，
+   否则收起摘要栏反而会挤窄表格。真正溢出时只在滚动边缘留一小段渐隐。 */
+html[data-dream-skin="active"] [data-markdown-text-style] [data-markdown-table="true"][data-wide-block] {
+  --markdown-table-gutter: 0px;
+  --markdown-table-panel-gutter: 0px;
+  --edge-fade-distance: 12px;
+}

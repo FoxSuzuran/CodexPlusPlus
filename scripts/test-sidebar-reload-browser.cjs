@@ -13,7 +13,8 @@ function runtime(filename) {
     "syncActionGroupsLayout", "removeActionGroups", "closeSessionMoreMenu", "disposeSessionMoreMenu",
     "sessionInlineActionsMissing", "pruneSessionMoreMenus", "pruneRemovedSessionActions",
     "closeSessionMoreMenus", "installSessionMoreMenuKeydown", "toggleSessionMoreMenu",
-    "installSessionMoreMenuAutoClose", "installActionButtonEvents", "refreshActionButton",
+    "installSessionMoreMenuAutoClose", "installActionButtonEvents",
+    ...(source.includes("function refreshActionButton(") ? ["refreshActionButton"] : []),
     "sessionRefFromRow", "sessionRowActionContext", "isClientNewThreadId", "normalizedCodexThreadUuid",
     "attachButton", "tryAttachButton", "refreshExtensionSessionRows",
   ].map(name => {
@@ -47,7 +48,7 @@ async function replay(browser, before, size) {
     </style><aside>${Array.from({length:size},(_,i)=>row(i)).join("")}</aside>
     <main>${"<div><span>reply</span></div>".repeat(1500)}</main>`);
     await page.evaluate(source=>{
-      const callbacks = [], events = [];
+      const callbacks = [], events = [], mounted = new WeakSet();
       let items=[], menuQueries=0, hostLookups=0, cleanups=0, scheduled=0, notifications=0;
       const query=document.querySelectorAll.bind(document);
       document.querySelectorAll=selector=>{
@@ -83,8 +84,8 @@ async function replay(browser, before, size) {
         api.pruneRemovedSessionActions(records);
       });
       observer.observe(document.body,{childList:true,subtree:true});
-      const inline={id:"delete",label:"D",placement:"inline",onActivate:({row,button,session_id,title})=>{
-        events.push({connected:button.isConnected,matched:row.contains(button),session_id,title});
+      const inline={id:"delete",label:"D",placement:"inline",onMount:({button})=>mounted.add(button),onActivate:({row,button,session_id,title})=>{
+        events.push({connected:button.isConnected,matched:row.contains(button),mounted:mounted.has(button),session_id,title});
       }};
       const more={id:"export",label:"E"};
       window.reloadTest={
@@ -142,7 +143,7 @@ async function replay(browser, before, size) {
       if (!before) {
         assert.ok(row.layouts<=10,JSON.stringify(row));
         assert.ok(row.menuQueries<=3);
-        assert.equal(row.scheduled,stage==="attach"||stage==="rebuild"?1:0);
+        assert.equal(row.scheduled,0,"mounted buttons must not be replaced by delayed clones");
         assert.equal(row.hostLookups,0);
       }
       if (before && stage==="attach") assert.ok(row.layouts>size);
@@ -155,7 +156,7 @@ async function replay(browser, before, size) {
         assert.equal(events[0].title,"rebuilt");
         results.openWrites=openWrites;
         if (!before) {
-          assert.ok(events[0].connected && events[0].matched);
+          assert.ok(events[0].connected && events[0].matched && events[0].mounted);
           assert.equal(openWrites,2);
         }
       }

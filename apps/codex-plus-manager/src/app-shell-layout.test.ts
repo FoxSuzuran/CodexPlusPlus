@@ -6,13 +6,11 @@ import ts from "typescript";
 import { readAppSource } from "./app-source.test-helper.ts";
 import { createElement, Fragment } from "react";
 import { action, entry as poolEntry, find, gatewayData, gatewayUI, nodes as views, text as words } from "./gateway-ui.test-helper.ts";
-import * as agents from "./sidebar-agents.ts";
 import * as gateway from "./gateway-model.ts";
 import { runningInstancesForProfile } from "./multi-launch-model.ts";
 import { loginIdentityArgs } from "./native-auth-model.ts";
 import * as notice from "./notice-model.ts";
 import { resolveRouteAlias } from "./route-aliases.ts";
-import { resolveSkillAgentColumns } from "./skill-agent-batch.ts";
 import { installSwitchOnlyClicks } from "./switch-only.ts";
 import { TOUR_STEPS } from "./onboarding-model.ts";
 
@@ -426,6 +424,73 @@ test("接入本地服务仅更新 Codex，沿用上次的排除项；空池或�
   }
 });
 
+test("直连切回聚合时旧默认模型失效会自动回退可用模型，并按 Codex 路由组校验 (#3884)", async () => {
+  // 1. 无参切回聚合：上次保存的模型已不在当前共享供应商里，自动回退到池里第一个可用模型并清空旧 defaultModelSelection。
+  {
+    const payload = gatewayData(poolEntry("test"));
+    payload.gateway.bindings.codex = {
+      ...gateway.blankBinding(),
+      model: "old-relay/deepseek-v4",
+      defaultModelSelection: {
+        providerId: "old-relay",
+        providerSource: "relay",
+        upstreamModel: "deepseek-v4",
+        providerRemoved: true,
+      },
+      poolExclude: ["skip"],
+    };
+    const calls: any[] = [];
+    const connect = evaluate(initial("connectCodexGateway"), {
+      ...gateway, codexConnecting: false, setCodexConnecting: noop, showNotice: noop, publishGatewayPayload: noop, refreshSettings: noop,
+      isSuccessStatus: (status: string) => status === "ok", navigate: (page: string) => calls.push(page),
+      invoke: async (cmd: string, args: unknown) => { if (cmd === "load_gateway") return payload; calls.push([cmd, args]); return { status: "ok" }; },
+    });
+    await connect();
+    assert.equal(calls.length, 1);
+    assert.ok(Array.isArray(calls[0]), `expected save_gateway_binding call, got ${JSON.stringify(calls)}`);
+    const [[cmd, { agent, binding, reconnect }]] = calls;
+    assert.deepEqual(
+      [cmd, agent, binding.model, binding.defaultModelSelection, binding.poolExclude, binding.enabled, reconnect],
+      ["save_gateway_binding", "codex", "m", null, ["skip"], true, true],
+    );
+  }
+
+  // 2. Codex 专属路由组仅存在于 agentGroups["codex"]：切回聚合应直接沿用该路由组，不误报模型缺失。
+  {
+    const payload: any = gatewayData(poolEntry("test"));
+    payload.groups = [];
+    payload.agentGroups = [
+      { agent: "codex", groups: [{ id: "daily", name: "Daily", mode: "failover", disabled: false, members: [{ provider: "test", model: "m" }] }] },
+    ];
+    payload.gateway.bindings.codex = { ...gateway.blankBinding(), model: "group/daily" };
+    const calls: any[] = [];
+    const connect = evaluate(initial("connectCodexGateway"), {
+      ...gateway, codexConnecting: false, setCodexConnecting: noop, showNotice: noop, publishGatewayPayload: noop, refreshSettings: noop,
+      isSuccessStatus: (status: string) => status === "ok", navigate: (page: string) => calls.push(page),
+      invoke: async (cmd: string, args: unknown) => { if (cmd === "load_gateway") return payload; calls.push([cmd, args]); return { status: "ok" }; },
+    });
+    await connect();
+    assert.equal(calls.length, 1);
+    assert.ok(Array.isArray(calls[0]), `expected save_gateway_binding call, got ${JSON.stringify(calls)}`);
+    const [[cmd, { agent, binding, reconnect }]] = calls;
+    assert.deepEqual([cmd, agent, binding.model, binding.enabled, reconnect], ["save_gateway_binding", "codex", "group/daily", true, true]);
+  }
+
+  // 3. 池内启用供应商都没有任何模型时无法回退：不保存并跳转 gateway。
+  {
+    const payload = gatewayData({ ...poolEntry("empty-models"), models: [] });
+    payload.gateway.bindings.codex = { ...gateway.blankBinding(), model: "old-relay/deepseek-v4" };
+    const calls: any[] = [];
+    const connect = evaluate(initial("connectCodexGateway"), {
+      ...gateway, codexConnecting: false, setCodexConnecting: noop, showNotice: noop, publishGatewayPayload: noop, refreshSettings: noop,
+      isSuccessStatus: (status: string) => status === "ok", navigate: (page: string) => calls.push(page),
+      invoke: async (cmd: string, args: unknown) => { if (cmd === "load_gateway") return payload; calls.push([cmd, args]); return { status: "ok" }; },
+    });
+    await connect();
+    assert.deepEqual(calls, ["gateway"]);
+  }
+});
+
 test("直连引用与旧版副本不提供重复加入，只有当前聚合可以搬成模型组", async () => {
   const calls: unknown[] = [];
   const link = evaluate(functionSource("useCodexPoolLink"), {
@@ -496,12 +561,15 @@ test("直连供应商编辑使用弹窗，多开和连接列表保留在背景�
   for (const cmd of ["save_gateway_provider_extras", "save_gateway_provider_limits"]) assert.ok(nodes(detail, ts.isStringLiteral).some((node) => node.text === cmd));
 });
 
-test("Skills 分组与每行共用可见列，隐藏内置 Agent 不影响自动发现的扩展 Agent", () => {
+test("Skills 分组与每行共用管理面板的可见列，独立于侧栏隐藏设置", () => {
   const file = parse(readSource("./SkillsPage.tsx"));
   const page = component("SkillsPage", file);
-  const columns = evaluate(initial("agentColumns", page), { ...agents, resolveSkillAgentColumns, MCP_AGENTS: ["codex", "claude", "grok"],
-    hiddenAgents: ["claude"], showGrok: false, data: { agentSkillsDirs: { dsh: "test", grok: "test", claude: "test" } } });
-  assert.deepEqual(columns, ["codex", "dsh"]);
+  const hook = nodes(page, ts.isCallExpression).find((call) => call.expression.getText() === "useAgentColumns");
+  assert.ok(hook && ts.isVariableDeclaration(hook.parent));
+  assert.deepEqual(hook.arguments.slice(0, 3).map(arg => arg.getText()), ['"skills"', "managementAgents", "connected"]);
+  assert.match(hook.parent.name.getText(), /columns: agentColumns/);
+  assert.doesNotMatch(page.getText(), /hiddenSidebarAgents|filterVisibleMcpAgents/);
+  assert.ok(tags(page).some(tag => tag.tagName.getText() === "AgentColumnScroll"));
   assert.equal(prop("SkillRow", "agentColumns", page), "agentColumns");
   for (const [root, control] of [[page, "GroupAgentSelect"], [component("SkillRowView", file), "AgentToggle"]] as const) {
     const map = nodes(root, ts.isCallExpression).find((call) => call.expression.getText() === "agentColumns.map");
@@ -527,6 +595,7 @@ test("服务设置与请求避震由本地服务页共用，直连高级页不�
   assert.match(functionSource("SharedServiceSettings"), /helperMaxRequestBodyMib/);
   const retry = functionSource("RequestRetrySettings");
   assert.match(retry, /protocolProxyAutoRetryStatusCodes/);
+  assert.match(retry, /protocolProxyAutoRetryTotalWaitSeconds/);
   assert.match(retry, /request_max_retries \/ stream_max_retries/);
   assert.doesNotMatch(functionSource("ProxySettingsScreen"), /helperMaxRequestBodyMib|protocolProxyAutoRetryMaxAttempts/);
   assert.match(prop("RelayScreen", "advanced"), /<ProxySettingsScreen/);
@@ -792,6 +861,10 @@ test("虚拟账号与供应商登录区分，阻止不可用身份，应用选�
     assert.equal(local.disabled, current !== "local");
     assert.equal(local.hint, "需要官方登录");
   }
+  const currentOptions = evaluate(options, { current: "", state: { accounts: [], currentLoginRevision: "test-revision" } });
+  assert.equal(currentOptions.find((item: Props) => item.value === "current:test-revision")?.label, "保存并使用当前 ChatGPT 登录");
+  const unavailable = evaluate(options, { current: "", state: { accounts: [] } });
+  assert.equal(unavailable.some((item: Props) => item.value.startsWith("current:")), false);
   const calls: unknown[] = [];
   for (const value of ["local", "account:ref"]) {
     const save = evaluate(initial("save", auth), { loginIdentityArgs, state: { accounts: [{ id: "ref", email: "private@example.test" }] },

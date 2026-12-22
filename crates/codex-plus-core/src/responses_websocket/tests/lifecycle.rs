@@ -190,7 +190,7 @@ async fn ws_retains_observed_usage_when_terminal_delivery_fails() {
             "",
             &mut response,
             &terminal.to_string().into(),
-            "response.completed",
+            &terminal,
             true,
         )
         .await

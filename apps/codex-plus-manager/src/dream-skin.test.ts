@@ -10,7 +10,7 @@ import {
 import { readAppSource } from "./app-source.test-helper.ts";
 
 const inject = new URL("../../../assets/inject/", import.meta.url);
-const style = await readFile(new URL("renderer-inject/10-style.js", inject), "utf8");
+const style = await readFile(new URL("dream-skin-runtime.js", inject), "utf8");
 const page = await readFile(new URL("renderer-inject/96-dream-skin-page.js", inject), "utf8");
 const photo = "data:image/webp;base64,UklGRg==";
 
@@ -48,6 +48,55 @@ function skinPage(platform = "windows") {
   `)(platform, bridge, Reader, String, root);
   return { root, calls, api };
 }
+
+describe("optional skin extension (#3825)", () => {
+  it("keeps a fresh renderer free of the engine and releases it after confirmed removal", async () => {
+    const base = await readFile(new URL("renderer-inject.js", inject), "utf8");
+    assert.doesNotMatch(base, /function (refreshDreamSkin|installDreamSkin|ensureDreamSkinCompanion)\(/);
+    assert.equal(base.split("// Dream skin runtime: optional module (#3825).").length, 2);
+    const root = { isConnected: true, innerHTML: "", closest: () => null };
+    const actions: string[] = [];
+    let confirmed = false;
+    let installed = false;
+    let detached = 0;
+    const ask = async ({ options }: { options: Array<{ value: string }> }) => confirmed ? options[0] : null;
+    const post = async (route: string, payload: { action: string; confirmed?: boolean }) => {
+      assert.equal(route, "/dream-skin");
+      actions.push(payload.action);
+      if (payload.action !== "overview") {
+        assert.equal(payload.confirmed, true);
+        installed = payload.action === "installModule";
+      }
+      return { status: "ok", moduleInstalled: installed, enabled: false, themes: [] };
+    };
+    class Button {
+      dataset = { skinAction: "module" };
+      closest(selector: string) { return selector === "[data-skin-action]" ? this : null; }
+    }
+    const api = new Function("root", "codexPlusDreamSkinPlatform", "postJson", "escapeHtml", "codexPlusAsk", "Element", "detachCodexPlusDreamSkinRuntime",
+      page + "\ncodexPlusSkinState.root = root; return { state: codexPlusSkinState, load: codexPlusSkinLoad, click: codexPlusSkinHandleClick }"
+    )(root, "windows", post, String, ask, Button, () => { detached++; });
+    await api.load();
+    assert.ok(root.innerHTML.includes("皮肤拓展"));
+    assert.doesNotMatch(root.innerHTML, /data-skin-tab|data-skin-action="sample"|data-skin-action="toggle"/);
+    await api.click({ target: new Button(), isTrusted: true });
+    confirmed = true;
+    await api.click({ target: new Button(), isTrusted: false });
+    assert.deepEqual(actions, ["overview"]);
+    await api.click({ target: new Button(), isTrusted: true });
+    assert.equal(api.state.data.enabled, false);
+    assert.ok(root.innerHTML.includes('data-skin-action="sample"'));
+    api.state.previews = { some: photo };
+    api.state.market = { entries: [photo] };
+    const before = detached;
+    await api.click({ target: new Button(), isTrusted: true });
+    assert.equal(detached, before + 1);
+    assert.deepEqual(api.state.previews, {});
+    assert.equal(api.state.market, null);
+    assert.doesNotMatch(root.innerHTML, /data-skin-tab|data-skin-action="sample"|data-skin-action="toggle"/);
+    assert.deepEqual(actions, ["overview", "installModule", "uninstallModule"]);
+  });
+});
 
 describe("dream skin theme helpers", () => {
   it("uses the Codex-Dream-Skin theme.json defaults", () => {
@@ -337,5 +386,133 @@ describe("dream skin theme helpers", () => {
 
     assert.equal(config.app?.security?.assetProtocol, undefined);
     assert.doesNotMatch(cargo, /protocol-asset/);
+  });
+
+  it("supports in-place builtin edit, rename, delete, restore and empty list in Codex skin page (#3888)", async () => {
+    const builtinTheme = {
+      key: "builtin",
+      id: "dream-neutral",
+      name: "Dream Skin",
+      kind: "builtin",
+      builtin: true,
+      active: true,
+      modified: false,
+      hasPreview: false,
+    };
+    const root = { isConnected: true, innerHTML: "", closest: () => null, querySelector: () => null };
+    const calls: Array<[string, Record<string, unknown>]> = [];
+    let overview: Record<string, unknown> = {
+      status: "ok",
+      moduleInstalled: true,
+      enabled: false,
+      paused: false,
+      builtinHidden: false,
+      themes: [builtinTheme],
+    };
+    const bridge = async (route: string, payload: Record<string, unknown>) => {
+      calls.push([route, payload]);
+      if (payload.action === "load") {
+        return { status: "ok", config: { id: "dream-neutral", name: "Dream Skin", tagline: "orig" }, builtin: true };
+      }
+      if (payload.action === "save") {
+        overview = {
+          ...overview,
+          builtinHidden: true,
+          themes: [{
+            key: "stored:dream-skin",
+            id: "dream-skin",
+            name: (payload.config as { name: string }).name,
+            kind: "stored",
+            builtin: false,
+            active: true,
+            modified: true,
+            hasPreview: true,
+          }],
+        };
+        return { ...overview, savedId: "dream-skin", savedKey: "stored:dream-skin" };
+      }
+      if (payload.action === "delete") {
+        overview = { ...overview, builtinHidden: true, themes: [] };
+        return overview;
+      }
+      if (payload.action === "restoreBuiltin") {
+        overview = { ...overview, builtinHidden: false, themes: [builtinTheme] };
+        return overview;
+      }
+      if (payload.action === "activate") {
+        overview = { ...overview, enabled: true };
+        return overview;
+      }
+      return overview;
+    };
+    const ask = async ({ options }: { options: Array<{ value: string }> }) => ({ value: options[0].value, text: "我的皮肤" });
+    const api = new Function("codexPlusDreamSkinPlatform", "postJson", "escapeHtml", "codexPlusAsk", "root", `
+      ${page}
+      codexPlusSkinState.root = root;
+      return {
+        state: codexPlusSkinState,
+        load: codexPlusSkinLoad,
+        edit: codexPlusSkinEdit,
+        save: codexPlusSkinSave,
+        rename: codexPlusSkinRename,
+        del: codexPlusSkinDelete,
+        restoreBuiltin: codexPlusSkinRestoreBuiltin,
+        render: codexPlusSkinRender,
+      };
+    `)("macos", bridge, String, ask, root);
+
+    // 初始未启用皮肤：内置标签应为「内置」（非「模板」），应显示编辑、重命名、删除，不显示「恢复内置主题」。
+    await api.load();
+    assert.ok(root.innerHTML.includes('<span class="codex-plus-skin-badge">内置</span>'));
+    assert.ok(!root.innerHTML.includes('<span class="codex-plus-skin-badge">模板</span>'));
+    assert.ok(root.innerHTML.includes('data-skin-action="rename" data-key="builtin"'));
+    assert.ok(root.innerHTML.includes('data-skin-action="delete" data-key="builtin"'));
+    assert.ok(!root.innerHTML.includes('data-skin-action="restore-builtin"'));
+
+    // 编辑内置主题：名称保持原样「Dream Skin」（不再改成「副本」），取消编辑什么都不变。
+    await api.edit(builtinTheme);
+    assert.equal(api.state.editing.config.name, "Dream Skin");
+    assert.equal(api.state.editing.dirty, false);
+    assert.ok(!root.innerHTML.includes("Dream Skin 副本"));
+
+    // 保存并应用：发送 replaceBuiltin: true，并用后端返回的 savedKey 激活。
+    await api.save(true);
+    const saveCall = calls.find(([, p]) => p.action === "save")![1];
+    assert.equal(saveCall.replaceBuiltin, true);
+    assert.equal((saveCall.config as { name: string }).name, "Dream Skin");
+    const activateCall = calls.find(([, p]) => p.action === "activate")![1];
+    assert.equal(activateCall.key, "stored:dream-skin");
+    assert.ok(root.innerHTML.includes('data-skin-action="restore-builtin"'));
+
+    // 启用且正在使用内置主题时：不显示删除按钮。
+    overview = { status: "ok", moduleInstalled: true, enabled: true, paused: false, builtinHidden: false, themes: [builtinTheme] };
+    await api.load();
+    assert.ok(!root.innerHTML.includes('data-skin-action="delete" data-key="builtin"'));
+    assert.ok(root.innerHTML.includes('data-skin-action="rename" data-key="builtin"'));
+
+    // 删除后列表为空且出现「恢复内置主题」；点恢复后内置项回来且按钮消失。
+    overview = { status: "ok", moduleInstalled: true, enabled: false, paused: false, builtinHidden: false, themes: [builtinTheme] };
+    await api.load();
+    await api.del(builtinTheme);
+    assert.ok(root.innerHTML.includes("主题库是空的。"));
+    assert.ok(root.innerHTML.includes('data-skin-action="restore-builtin"'));
+    await api.restoreBuiltin();
+    assert.ok(root.innerHTML.includes("Dream Skin"));
+    assert.ok(!root.innerHTML.includes('data-skin-action="restore-builtin"'));
+  });
+
+  it("clears upstream sidebar mode-switch ::after dot across all affected skin engines (#3888)", async () => {
+    const compat = await readFile(new URL("dream-skin-native-shell-compat.css", inject), "utf8");
+    for (const rootSelector of [
+      'html[data-dream-skin="active"]',
+      "html.codex-dream-skin",
+      "html.codex-glass-vision-skin",
+    ]) {
+      assert.ok(
+        compat.includes(`${rootSelector} aside.app-shell-left-panel button[aria-label^="切换模式"]::after`),
+        `missing mode-switch ::after override for ${rootSelector}`,
+      );
+    }
+    assert.match(compat, /button\[aria-label\^="切换模式"\]::after\s*\{[^}]*content:\s*none\s*!important/s);
   });
 });

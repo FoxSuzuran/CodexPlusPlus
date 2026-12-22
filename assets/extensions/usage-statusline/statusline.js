@@ -57,6 +57,8 @@
     /** 拓展装着时为 true：观察与轮询只在这期间跑。 */
     running: false,
     timer: 0,
+    pollJob: null,
+    emptyRounds: 0,
     threadId: "",
     failures: 0,
     inFlight: new Set(),
@@ -69,7 +71,7 @@
     turnUsageInFlight: new Map(),
     turnUsageLiveInFlight: new Map(),
     observer: null,
-    placementFrame: 0,
+    placementFrame: null,
     /** 页面里出现过新版 composer 标记后就不再走旧版兜底。 */
     modernDom: false,
     /** 已经写过的诊断原因，每个页面生命周期一条只记一次。 */
@@ -382,7 +384,8 @@
     if (seen.has(fullKey) || seen.size >= codexPlusUsageDiagnosticLimit) return;
     seen.add(fullKey);
     try {
-      Promise.resolve(codexPlusUsageHost.diagnose(event, detail)).catch(() => {});
+      const payload = typeof detail === "function" ? detail() : detail;
+      Promise.resolve(codexPlusUsageHost.diagnose(event, payload)).catch(() => {});
     } catch (_) {
       // 诊断失败不能影响状态栏本身。
     }
@@ -439,7 +442,8 @@
     } else {
       return;
     }
-    codexPlusUsageDiagnoseOnce(event, Object.values(detail).join("|"), { ...detail, dom: codexPlusUsageDomProbe() });
+    // 旧布局下每次轮询都会经过这里，只在真正上报时统计页面节点。
+    codexPlusUsageDiagnoseOnce(event, Object.values(detail).join("|"), () => ({ ...detail, dom: codexPlusUsageDomProbe() }));
   }
 
   /** 旧版 Codex 的 rollout 可能缺窗口或轮 id：照样显示（对应项为 --），只记一次缺了什么。 */
@@ -1065,6 +1069,10 @@
 
   function codexPlusUsageSchedule(delay) {
     if (!codexPlusUsageState.running || document.hidden) return;
+    if (codexPlusUsageState.pollJob) {
+      codexPlusUsageState.pollJob.schedule(delay);
+      return;
+    }
     clearTimeout(codexPlusUsageState.timer);
     codexPlusUsageState.timer = window.setTimeout(codexPlusUsageTick, delay);
   }
@@ -1094,6 +1102,7 @@
     if (changed) {
       codexPlusUsageState.threadId = threadId;
       codexPlusUsageState.failures = 0;
+      codexPlusUsageState.emptyRounds = 0;
       codexPlusUsageState.lastFingerprint = "";
     }
     codexPlusUsageShow(node);
@@ -1150,7 +1159,7 @@
       : incomingRequests;
     const snapshot = codexPlusUsageSnapshot({ threadId, requests, events: bundle.events });
     codexPlusUsageState.cache.delete(threadId);
-    codexPlusUsageState.cache.set(threadId, { requests, snapshot });
+    codexPlusUsageState.cache.set(threadId, { requests, snapshot, latestAt: Date.parse(bundle.events.at(-1)?.t) });
     if (codexPlusUsageState.cache.size > 32) {
       codexPlusUsageState.cache.delete(codexPlusUsageState.cache.keys().next().value);
     }
@@ -1161,6 +1170,14 @@
     if (!document.body || typeof MutationObserver !== "function") return;
     // 旧版 Codex 没有前三个标记，输入框结构变化只能靠旧类名感知（issue #2753）。
     const selector = `[data-codex-composer-root], ${codexPlusUsageCardSelector}, [data-above-composer-conversation-id], ${codexPlusUsageLegacyCardSelector}`;
+    const optimize = window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false;
+    const selected = '[data-app-action-sidebar-thread-selected="true"], [data-app-action-sidebar-thread-active="true"], [aria-current="page"], [aria-current="true"]';
+    const sync = () => {
+      codexPlusUsageState.placementFrame = null;
+      if (!codexPlusUsageState.running) return;
+      const placement = codexPlusUsageSyncPlacement();
+      if (placement?.changed) codexPlusUsageSchedule(0);
+    };
     const badgeTargets = ".turn-action-controls, [data-assistant-message-sent-time], [data-codex-plus-turn-usage]";
     codexPlusUsageState.observer = new MutationObserver((records) => {
       if (document.hidden) {
@@ -1180,6 +1197,8 @@
         }
         if (record.target?.closest?.('[data-app-shell-active-page="false"]')) continue;
         if (record.type === "attributes") {
+          if (optimize && record.attributeName === "data-app-action-sidebar-thread-id"
+              && !record.target.matches(selected)) continue;
           if (["data-content-search-turn-key", "data-response-update-turn", "data-local-conversation-final-assistant",
             "data-assistant-message-sent-time"].includes(record.attributeName)) codexPlusUsageState.badgesDirty = true;
           relevant = true;
@@ -1200,13 +1219,12 @@
         }
       }
       if (!relevant || document.hidden) return;
-      if (codexPlusUsageState.placementFrame) return;
-      codexPlusUsageState.placementFrame = requestAnimationFrame(() => {
-        codexPlusUsageState.placementFrame = 0;
-        if (!codexPlusUsageState.running) return;
-        const placement = codexPlusUsageSyncPlacement();
-        if (placement?.changed) codexPlusUsageSchedule(0);
-      });
+      if (codexPlusUsageState.placementFrame !== null) return;
+      if (optimize && typeof window.requestAnimationFrame === "function") {
+        codexPlusUsageState.placementFrame = window.requestAnimationFrame(sync);
+      } else {
+        sync();
+      }
     });
     codexPlusUsageState.observer.observe(document.body, {
       subtree: true,
@@ -1255,7 +1273,7 @@
     }
   }
 
-  async function codexPlusUsageTick() {
+  async function codexPlusUsageTick(active = false) {
     if (!codexPlusUsageState.running) return;
     if (!codexPlusUsageEnabled()) {
       codexPlusUsageHide();
@@ -1305,13 +1323,20 @@
       return;
     }
     if (snapshot) {
-      // 刚有事件说明本轮在跑，加密轮询；本轮已经结束就拉长间隔。
-      codexPlusUsageSchedule(snapshot.stale ? codexPlusUsageIdleIntervalMs : codexPlusUsageActiveIntervalMs);
+      // 速度文字的淡化阈值是两分钟，不能据此让已结束的轮次继续每秒取数。
+      const scheduled = Boolean(codexPlusUsageState.pollJob);
+      const latestAt = codexPlusUsageState.cache.get(threadId)?.latestAt;
+      const quiet = scheduled && !active && !(Date.now() - latestAt < 15000);
+      codexPlusUsageState.emptyRounds = 0;
+      if (quiet) codexPlusUsageSchedule(15000);
+      else codexPlusUsageSchedule(snapshot.stale && !scheduled ? codexPlusUsageIdleIntervalMs : codexPlusUsageActiveIntervalMs);
       return;
     }
     // 会话已经确定、只是还没写出 token 事件（新会话第一轮）：先显示占位符，
     // 用较慢的间隔等第一条数据，避免空转。
-    codexPlusUsageSchedule(codexPlusUsageWarmupIntervalMs);
+    codexPlusUsageState.emptyRounds += 1;
+    const idle = codexPlusUsageState.pollJob && !active && codexPlusUsageState.emptyRounds > 3;
+    codexPlusUsageSchedule(idle ? 15000 : codexPlusUsageWarmupIntervalMs);
   }
 
   /**
@@ -1325,7 +1350,9 @@
     if (!codexPlusUsageState.observer) codexPlusUsageObserve();
     document.addEventListener?.("visibilitychange", codexPlusUsageVisibilityChanged);
     codexPlusUsageSyncDom();
-    codexPlusUsageSchedule(600);
+    const scheduler = window.__codexPlusReadScheduler;
+    if (scheduler) codexPlusUsageState.pollJob = scheduler.watch(codexPlusUsageTick, { initialMs: 600 });
+    else codexPlusUsageSchedule(600);
   }
 
   /** 立即重新挂载、取一次数（插槽容器变了时由 main.js 调）。 */
@@ -1340,8 +1367,10 @@
       syncCodexPlusUsageStatusLine();
       return;
     }
-    cancelAnimationFrame(codexPlusUsageState.placementFrame);
-    codexPlusUsageState.placementFrame = 0;
+    if (codexPlusUsageState.placementFrame !== null) {
+      window.cancelAnimationFrame(codexPlusUsageState.placementFrame);
+      codexPlusUsageState.placementFrame = null;
+    }
     clearTimeout(codexPlusUsageState.timer);
     codexPlusUsageState.timer = 0;
   }
@@ -1349,12 +1378,16 @@
   function stopCodexPlusUsageStatusLine() {
     codexPlusUsageState.running = false;
     document.removeEventListener?.("visibilitychange", codexPlusUsageVisibilityChanged);
+    codexPlusUsageState.pollJob?.stop();
+    codexPlusUsageState.pollJob = null;
     clearTimeout(codexPlusUsageState.timer);
     codexPlusUsageState.timer = 0;
     codexPlusUsageState.observer?.disconnect();
     codexPlusUsageState.observer = null;
-    cancelAnimationFrame(codexPlusUsageState.placementFrame);
-    codexPlusUsageState.placementFrame = 0;
+    if (codexPlusUsageState.placementFrame !== null) {
+      window.cancelAnimationFrame(codexPlusUsageState.placementFrame);
+      codexPlusUsageState.placementFrame = null;
+    }
     codexPlusUsageState.badgesDirty = true;
     codexPlusUsageState.paintedThread = "";
     codexPlusUsageState.waitingHistory = "";

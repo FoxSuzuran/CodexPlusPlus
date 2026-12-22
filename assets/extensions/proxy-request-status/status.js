@@ -29,6 +29,7 @@
     /** 拓展装着时为 true：轮询只在这期间跑。 */
     running: false,
     pollTimer: 0,
+    pollJob: null,
     tickTimer: 0,
     identityObserver: null,
     clock: null,
@@ -275,7 +276,7 @@
     if (!node) return;
     codexPlusProxyStatusState.shownThreadId = threadId;
     codexPlusProxyStatusState.lastShownAtMs = codexPlusProxyStatusState.nowMs;
-    if (codexPlusProxyStatusState.pollTimer && !codexPlusProxyStatusState.tickTimer) {
+    if ((codexPlusProxyStatusState.pollJob || codexPlusProxyStatusState.pollTimer) && !codexPlusProxyStatusState.tickTimer) {
       codexPlusProxyStatusState.tickTimer = window.setInterval(codexPlusProxyStatusTick, codexPlusProxyStatusTickMs);
     }
     const text = codexPlusProxyStatusText();
@@ -369,12 +370,15 @@
       codexPlusProxyStatusState.identityObserver = null;
       return;
     }
-    if (codexPlusProxyStatusState.pollTimer) return;
+    if (codexPlusProxyStatusState.pollTimer || codexPlusProxyStatusState.identityObserver) return;
     codexPlusProxyStatusState.nowMs = Date.now();
-    codexPlusProxyStatusState.pollTimer = window.setInterval(
-      () => void codexPlusProxyStatusRefresh(),
-      codexPlusProxyStatusPollMs,
-    );
+    if (!codexPlusProxyStatusState.pollJob) {
+      codexPlusProxyStatusState.pollTimer = window.setInterval(
+        () => void codexPlusProxyStatusRefresh(),
+        codexPlusProxyStatusPollMs,
+      );
+      void codexPlusProxyStatusRefresh();
+    }
     // 其他会话仍在回复时无需运行秒表，原生切页标记变化后立即重判归属。
     if (document.body && typeof MutationObserver === "function") {
       const state = codexPlusProxyStatusState;
@@ -388,7 +392,6 @@
         attributeFilter: ["data-app-shell-active-page", "data-above-composer-conversation-id", "data-composer-placement"],
       });
     }
-    void codexPlusProxyStatusRefresh();
   }
 
   /** 轮询与倒计时随拓展装卸和窗口可见性启停。 */
@@ -397,6 +400,17 @@
     codexPlusProxyStatusState.running = true;
     codexPlusProxyStatusInstallStyle();
     codexPlusProxyStatusRender();
+    const state = codexPlusProxyStatusState;
+    const scheduler = window.__codexPlusReadScheduler;
+    if (scheduler) {
+      state.pollJob = scheduler.watch(async (active) => {
+        state.nowMs = Date.now();
+        await codexPlusProxyStatusRefresh();
+        if (state.failures) return { retryMs: Math.min(30000, 2500 * 2 ** Math.min(state.failures - 1, 4)) };
+        if (active || state.requests.length) return codexPlusProxyStatusPollMs;
+        return state.slotHosts.size ? 12000 : 20000;
+      }, { onTurn: true });
+    }
     document.addEventListener?.("visibilitychange", syncCodexPlusProxyStatusTimers);
     syncCodexPlusProxyStatusTimers();
   }
@@ -404,6 +418,8 @@
   /** 停用 / 热重载：停掉轮询，摘掉状态条与样式（留一个隐藏节点等于每次重载多挂一个）。 */
   function stopCodexPlusProxyStatus() {
     codexPlusProxyStatusState.running = false;
+    codexPlusProxyStatusState.pollJob?.stop();
+    codexPlusProxyStatusState.pollJob = null;
     document.removeEventListener?.("visibilitychange", syncCodexPlusProxyStatusTimers);
     syncCodexPlusProxyStatusTimers();
     codexPlusProxyStatusState.requests = [];

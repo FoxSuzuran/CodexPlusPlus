@@ -21,7 +21,24 @@
     row?.classList?.remove("codex-session-more-open");
     const button = menu.__codexSessionMoreGroup?.querySelector?.(`.${moreButtonClass}`);
     button?.setAttribute("aria-expanded", "false");
-    if (refocus && button?.isConnected) button.focus({ preventScroll: true });
+    if (!refocus || !button?.isConnected) return;
+    button.focus({ preventScroll: true });
+    // 原生 Esc 处理会在下一帧又把焦点移到输入框。只纠正这一次，
+    // 用户已经点击、按键、切窗或者行被重建时，不再主动切回。
+    const guard = new AbortController();
+    const cancel = () => guard.abort();
+    const capture = { capture: true, signal: guard.signal };
+    window.addEventListener("pointerdown", cancel, capture);
+    window.addEventListener("keydown", cancel, capture);
+    window.addEventListener("blur", cancel, { signal: guard.signal });
+    window.setTimeout(() => {
+      if (guard.signal.aborted) return;
+      cancel();
+      if (menu.hidden && menu.isConnected && button.isConnected
+        && document.activeElement?.matches?.('[data-codex-composer-root] .ProseMirror[contenteditable="true"]')) {
+        button.focus({ preventScroll: true });
+      }
+    }, 48);
   }
 
   function disposeSessionMoreMenu(menu) {
@@ -275,23 +292,6 @@
     );
     tooltip.style.left = `${left}px`;
     tooltip.style.top = `${Math.max(8, top)}px`;
-  }
-
-  function refreshActionButton(button, row, activate) {
-    // 保留原生挂载后的克隆替换。同一轮共用一次任务，避免每个按钮都单独触发移除观察器。
-    if (!refreshActionButton.pending) {
-      const pending = refreshActionButton.pending = [];
-      setTimeout(() => {
-        refreshActionButton.pending = null;
-        for (const { button, row, activate } of pending) {
-          if (!button.isConnected || !row.contains(button) || document.activeElement === button) continue;
-          const replacement = button.cloneNode(true);
-          installActionButtonEvents(row, replacement, activate);
-          button.replaceWith(replacement);
-        }
-      }, 0);
-    }
-    refreshActionButton.pending.push({ button, row, activate });
   }
 
   // 会话行图标按钮的线性图标统一画在 16 栅格上，线宽 1.05、圆角端点：与 Codex
@@ -553,9 +553,9 @@
         runCodexPlusExtensionCallback(item.scriptKey, "rowAction.onActivate", () =>
           item.onActivate(sessionRowActionContext(row, { button: currentButton, event })));
       };
+      // 直接保留 onMount 见到的按钮和监听。逐个定时克隆既会丢掉拓展监听，又让每次替换都清查所有菜单。
       installActionButtonEvents(row, button, activate);
       group.appendChild(button);
-      refreshActionButton(button, row, activate);
     });
     row.appendChild(group);
     // 先套上原生按钮外观再量布局，避免尺寸在测量后才变化。

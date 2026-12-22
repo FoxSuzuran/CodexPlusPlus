@@ -97,7 +97,8 @@ async function run() {
       for (const [key, value] of Object.entries(values)) runtime = runtime.replaceAll(key, () => JSON.stringify(value));
       await page.setContent(`
         <style>#backdrop {background:rgb(12,34,56)}</style>
-        <aside class="app-shell-left-panel"></aside><header class="app-header-tint"></header>
+        <aside class="app-shell-left-panel"><button aria-label="切换模式">Codex</button></aside>
+        <header class="app-header-tint"></header>
         <main data-app-shell-main-surface>
           <section id="timeline" data-app-action-timeline-scroll>
             <div id="footer" class="pointer-events-none absolute">
@@ -115,6 +116,8 @@ async function run() {
         ({id, marker, expected}) => document.getElementById(id).hasAttribute(marker) === expected,
         {id, marker, expected});
       await marked("footer", timelineMarker, true);
+      assert.equal(await page.$eval('button[aria-label="切换模式"]', n =>
+        getComputedStyle(n, "::after").content), "none", "mode switch should not paint a decoration");
       assert.equal(await page.$eval("#decoy", n => n.hasAttribute("data-dream-has-timeline-composer")), false);
       assert.equal(await page.$eval("#backdrop", n => getComputedStyle(n).backgroundColor), "rgba(0, 0, 0, 0)");
       const nativeHas = await page.evaluate(() => {

@@ -152,15 +152,18 @@ test("takeover rechecks session ownership under the launch guard before exit or 
   const worker = body.indexOf("std::thread::spawn(move ||");
   const guard = body.indexOf("try_acquire_launch_guard_for_takeover()", worker);
   const ownership = body.indexOf("codex_plus_launcher::session_snapshot().owned", guard);
-  const recheck = body.indexOf("let restarting =", ownership);
+  const recheck = body.indexOf("check_live_connection(actual_port, restarting, manual)?", ownership);
+  const prepare = body.indexOf("check(&AppProbe::Running(instance.clone()))?", recheck);
   const budget = body.indexOf("push_restart(", worker);
   const exit = body.indexOf("quiesce_desktop_app(", worker);
   assert.ok(worker >= 0 && guard > worker && ownership > guard,
     "探针快照可能过期，执行线程必须拿锁后重读会话归属");
   assert.match(body.slice(ownership, recheck), /return;/,
     "已归属会话必须在计算重启和退出之前返回");
-  assert.ok(recheck > ownership && budget > recheck && exit > budget,
+  assert.ok(recheck > ownership && prepare > recheck && budget > prepare && exit > budget,
     "CDP 重查、重启预算和退出必须在归属复核之后");
+  assert.equal(body.slice(worker, exit).match(/push_restart\(/g)?.length, 1,
+    "同一次接管不能重复扣减重启预算");
   assert.ok(!body.slice(0, worker).includes("push_restart("),
     "拿锁前不能消耗重启预算");
 });

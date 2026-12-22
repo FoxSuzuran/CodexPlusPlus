@@ -4,6 +4,7 @@ import { setImmediate } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
 import { sameLocalSessionFilter } from "./management-model.ts";
+import { classifyCodexExitNotice } from "./launch-status.ts";
 import { parse } from "@babel/parser";
 import { transformSync } from "esbuild";
 import { mergeRotatedAuthContents, rebaseSettingsEdits } from "./settings-rebase.ts";
@@ -347,6 +348,8 @@ test("concurrent overview requests share one health check", async () => {
   const result = new Promise((resolve) => { finish = resolve; });
   const updates: unknown[] = [];
   const refresh = action("refreshOverview", {
+    classifyCodexExitNotice,
+    handledTerminalLaunchRef: { current: null },
     overviewRequestSequence: { current: 0 },
     overviewRequestRef: { current: null },
     prevLaunchStatusRef: { current: null },

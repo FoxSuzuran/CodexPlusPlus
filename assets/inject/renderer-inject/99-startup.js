@@ -30,8 +30,10 @@
     // 先同步藏起已删会话的重建行（首帧前生效，#2791），再按原规则排扫描。
     runScanStep(() => hideDeletedSessionRowsInMutations(mutations));
     // 挂载后的微任务内对齐阅读位置，避免等待轻量扫描期间先绘制原生恢复位置。
-    runScanStep(() => syncThreadScrollStateForMutations(mutations));
-    runScanStep(() => codexPlusModelPickerDiscover(mutations));
+    if (!sidebarRowContentOnly(mutations)) {
+      runScanStep(() => syncThreadScrollStateForMutations(mutations));
+      runScanStep(() => codexPlusModelPickerDiscover(mutations));
+    }
     scheduleScan(mutations);
   });
   const startSessionDeleteObserver = () => {

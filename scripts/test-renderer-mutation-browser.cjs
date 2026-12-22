@@ -24,7 +24,7 @@ function functions(script) {
     const page = await browser.newPage();
     await page.setContent(`<main><section data-testid="conversation-turn" data-content-search-turn-key="1">
       <div class="prose" id="stream"></div></section></main><nav data-app-navigation-rail></nav>`);
-    const run = async script => page.evaluate(script => {
+    const run = async script => page.evaluate(({script, timing}) => {
       const selectors = { sidebarThread: "[data-app-action-sidebar-thread-id]",
         appHeader: "header", archiveNav: "[data-archive]", pluginNavButton: "[data-plugin]",
         disabledInstallButton: "[data-disabled-install]" };
@@ -77,8 +77,57 @@ function functions(script) {
         target: stream, addedNodes: [document.createElement("p")], removedNodes: [],
       }));
       shouldScan(burst);
-      return { streamScans, marketplaceChecks };
-    }, functions(script));
+      const checks = marketplaceChecks;
+      // 同一批次的高亮分片往往共享父节点。用真实 MutationRecord 回放，
+      // 单独计数祖先查找和后代查询，避免把机器负载写进断言。
+      const scroller = document.createElement("div");
+      scroller.className = "thread-scroll-container";
+      scroller.innerHTML = '<section data-virtualized-turn><pre><code></code></pre></section>';
+      document.body.append(scroller);
+      const code = scroller.querySelector("code");
+      const observer = new MutationObserver(() => {});
+      observer.observe(code, { childList: true });
+      for (let i = 0; i < 512; i++) {
+        const token = document.createElement("span");
+        token.textContent = `token${i}`;
+        code.append(token);
+      }
+      const tokens = observer.takeRecords();
+      code.append(document.createTextNode("text"));
+      const text = observer.takeRecords();
+      const controls = document.createElement("div");
+      controls.innerHTML = "<div data-codex-approval-surface></div>";
+      code.append(controls);
+      const approval = observer.takeRecords();
+      observer.disconnect();
+      const closest = Element.prototype.closest, query = Element.prototype.querySelector;
+      let ancestors = 0, descendants = 0;
+      Element.prototype.closest = function (...args) { ancestors++; return closest.apply(this, args); };
+      Element.prototype.querySelector = function (...args) { descendants++; return query.apply(this, args); };
+      try {
+        if (shouldScan(tokens) || shouldScan(text)) throw Error("streaming tokens triggered a scan");
+      } finally {
+        Element.prototype.closest = closest;
+        Element.prototype.querySelector = query;
+      }
+      if (!shouldScan([...tokens, ...approval])) throw Error("missed nested approval after tokens");
+      if (!shouldScan([...tokens, { type: "childList", target: document.querySelector("nav"),
+        addedNodes: [document.querySelector("nav")], removedNodes: [] }])) throw Error("missed mixed navigation");
+      const times = [];
+      if (timing) {
+        for (let i = 0; i < 26; i++) {
+          const start = performance.now();
+          for (let n = 0; n < 10; n++) {
+            if (shouldScan(tokens)) throw Error("token scan");
+          }
+          if (i >= 6) times.push((performance.now() - start) / 10);
+        }
+        times.sort((a, b) => a - b);
+      }
+      scroller.remove();
+      return { streamScans, marketplaceChecks: checks, records: tokens.length, ancestors, descendants,
+        ...(timing ? { p50Ms: times[9], p95Ms: times[18] } : {}) };
+    }, { script: functions(script), timing: process.env.CODEX_RENDERER_TIMING === "1" });
     if (process.env.CODEX_RENDERER_BASELINE) {
       const baseline = await run(fs.readFileSync(process.env.CODEX_RENDERER_BASELINE, "utf8"));
       console.log(JSON.stringify({ baseline }));
@@ -86,7 +135,14 @@ function functions(script) {
     const candidate = await run(source);
     assert.equal(candidate.streamScans, 0, "streamed descendants must not trigger full scans");
     assert.equal(candidate.marketplaceChecks, 1, "resolve the scan selector once per mutation batch");
+    assert.equal(candidate.records, 512);
+    assert.ok(candidate.ancestors <= 6, "resolve turn ancestry once for each batch");
+    assert.equal(candidate.descendants, 0, "leaf tokens have no controls below them");
     console.log(JSON.stringify({ candidate, structuralCases: 11 }));
+    if (process.env.CODEX_RENDERER_TIMING === "1" && process.env.CODEX_RENDERER_BASELINE) {
+      console.log(JSON.stringify({ repeatCandidate: await run(source) }));
+      console.log(JSON.stringify({ repeatBaseline: await run(fs.readFileSync(process.env.CODEX_RENDERER_BASELINE, "utf8")) }));
+    }
 
     await page.setContent(`<style>[data-app-shell-active-page="false"]{display:none}</style>
       <div data-app-shell-active-page="false"><div data-codex-composer-root data-composer-placement="thread">

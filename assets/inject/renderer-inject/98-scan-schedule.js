@@ -23,6 +23,7 @@
 
   const scanRelevantBaseSelector = [
       selectors.sidebarThread,
+      ...(typeof codexPlusIsWindowsPlatform !== "undefined" && codexPlusIsWindowsPlatform ? ['[role="dialog"] input[aria-label]', '[role="dialog"][data-codex-plus-project-form]'] : []),
       '[data-app-action-sidebar-section-heading="Chats"]',
       '[data-app-action-sidebar-section-heading="Projects"]',
       '[data-codex-archive-page-row="true"]',
@@ -45,6 +46,8 @@
       'aside.app-shell-left-panel nav',
       'nav[aria-label="聊天历史记录"]',
       'nav[aria-label="Chat history"]',
+      '.sidebar-navigation[style*="--sidebar-customization-row-count"]',
+      '[role="menuitem"][data-sidebar-destination]',
       'nav[data-app-navigation-rail]',
       // 审批卡片出现时补上拓展的 approval 插槽。
       "[data-codex-approval-surface]",
@@ -81,25 +84,41 @@
       (node.matches?.(structural) || node.querySelector?.(structural) || nodeLooksLikeCodexUserBubble(node)));
   }
 
-  function isVirtualizedTurnMutation({ type, target, addedNodes, removedNodes, attributeName }) {
-    if (!target.closest?.(".thread-scroll-container")) return false;
+  function isVirtualizedTurnMutation({ type, target, addedNodes, removedNodes, attributeName }, scope) {
     const turn = "[data-measured-turn], [data-virtualized-turn], [data-turn-key]";
-    const withinTurn = target.closest(turn);
-    if (type !== "childList") return !!withinTurn && attributeName !== "data-above-composer-conversation-id";
-    const nodes = [...addedNodes, ...removedNodes].filter((node) => node.nodeType === 1);
-    if (!withinTurn && (!nodes.length || !nodes.every((node) => node.matches(turn)))) return false;
-    // 审批与嵌入式输入区仍可能需要全局注册的动作。
     const controls = "[data-codex-approval-surface], [data-codex-composer-root], .composer-footer, [data-above-composer-conversation-id]";
-    return !target.closest(controls) && !nodes.some((node) => node.matches(controls) || node.querySelector(controls));
+    // 同批高亮分片常写入同一个 code 元素。只在本次同步扫描中复用祖先判断。
+    if (scope.target !== target) {
+      scope.target = target;
+      scope.inScroller = !!target.closest?.(".thread-scroll-container");
+      scope.inTurn = scope.inScroller && !!target.closest(turn);
+      scope.inControl = undefined;
+    }
+    if (!scope.inScroller) return false;
+    if (type !== "childList") return scope.inTurn && attributeName !== "data-above-composer-conversation-id";
+    scope.inControl ??= !!target.closest(controls);
+    if (scope.inControl) return false;
+    // 即使父节点相同，后续记录仍可能插入审批按钮或移除嵌入式输入框。
+    let sawElement = false;
+    for (const nodes of [addedNodes, removedNodes]) {
+      for (const node of nodes) {
+        if (node.nodeType !== 1) continue;
+        sawElement = true;
+        if (!scope.inTurn && !node.matches(turn)) return false;
+        if (node.matches(controls) || (node.childElementCount !== 0 && node.querySelector(controls))) return false;
+      }
+    }
+    return scope.inTurn || sawElement;
   }
 
   function shouldScheduleScan(mutations) {
     if (!mutations) return true;
     const relevantSelector = scanRelevantSelector();
+    const scope = {};
     return mutations.some((mutation) => {
       if (mutation.attributeName === "data-app-shell-active-page" || mutation.attributeName === "data-codex-composer-root") return true;
       // 挂卸原生回合和展开其输出不需要再扫侧栏；消息插槽有自己的对话区观察器。
-      if (isVirtualizedTurnMutation(mutation)) return false;
+      if (isVirtualizedTurnMutation(mutation, scope)) return false;
       if (isChatContentMutation(mutation, relevantSelector)) return false;
       const target = mutation.target;
       if (isExtensionUiNode(target)) return false;
@@ -124,9 +143,18 @@
       window.__codexSessionDeleteScanPending = true;
       return;
     }
+    // 只合并滚动期间现有会话行内的悬停 / 标题变化。持续滚动也有上限，保留拓展的完整扫描。
+    if (sidebarScanDeadline) {
+      const remaining = Math.min(sidebarScanDeadline, lastSidebarScrollAt + 120) - Date.now();
+      if (remaining > 0) {
+        window.__codexSessionDeleteScanTimer = setTimeout(runScheduledScan, remaining);
+        return;
+      }
+      sidebarScanDeadline = 0;
+    }
     window.__codexSessionDeleteScanPending = false;
     scan();
-    if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiIsEnglish()) {
+    if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiWantsTranslation()) {
       codexPlusRefreshInjectedLocale();
     }
   }
@@ -147,15 +175,39 @@
     const sessionActionsNeedScan = pruneRemovedSessionActions(mutations);
     const slotsNeedScan = pruneRemovedCodexPlusUiSlots(mutations);
     window.__codexSessionDeleteLastMutations = mutations;
-    if (window.__codexSessionDeleteScanPending) return;
+    if (window.__codexSessionDeleteScanPending) {
+      // 新行、身份变化、审批、弹窗及宿主按钮补挂仍按原有时序运行。
+      if (sidebarScanDeadline && (sessionActionsNeedScan || slotsNeedScan || !sidebarRowContentOnly(mutations))) {
+        sidebarScanDeadline = 0;
+      }
+      return;
+    }
     // 原生页面可能只移除带归属标记的按钮组或插槽；宿主仍在时需要补回。
     if (!sessionActionsNeedScan && !slotsNeedScan && !shouldScheduleScan(mutations)) return;
     window.__codexSessionDeleteScanPending = true;
     if (document.hidden) return;
+    const now = Date.now();
+    if (!sessionActionsNeedScan && !slotsNeedScan && now - lastSidebarScrollAt < 120 && sidebarRowContentOnly(mutations)) {
+      sidebarScanDeadline = now + 800;
+    }
     window.__codexSessionDeleteScanTimer = setTimeout(runScheduledScan, 200);
   }
 
+  let lastSidebarScrollAt = -Infinity;
+  let sidebarScanDeadline = 0;
+  // 独立于只读轮询开关，供同一构建在不同 GPU 上采集侧栏对照。
+  const optimizeSidebarScroll = window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false;
+  function sidebarRowContentOnly(mutations) {
+    return optimizeSidebarScroll && mutations?.length > 0 && mutations.every(({ type, target }) =>
+      type === "childList" && target?.closest?.(selectors.sidebarThread));
+  }
+  function onSidebarScroll(event) {
+    if (!document.hidden && event.target?.closest?.(selectors.sidebarScrollRoot)) lastSidebarScrollAt = Date.now();
+  }
+
   const onScanVisibilityChange = () => {
+    sidebarScanDeadline = 0;
+    lastSidebarScrollAt = -Infinity;
     if (document.hidden) {
       clearTimeout(window.__codexSessionDeleteScanTimer);
       window.__codexSessionDeleteScanTimer = null;
@@ -175,8 +227,10 @@
     } else if (window.__codexSessionDeleteDeferredPending) scheduleDeferredScan();
   };
   document.addEventListener("visibilitychange", onScanVisibilityChange);
+  if (optimizeSidebarScroll) document.addEventListener("scroll", onSidebarScroll, { capture: true, passive: true });
   window.__codexPlusScanScheduleCleanup = () => {
     document.removeEventListener("visibilitychange", onScanVisibilityChange);
+    document.removeEventListener("scroll", onSidebarScroll, true);
     clearTimeout(window.__codexSessionDeleteScanTimer);
     cancelAnimationFrame(window.__codexSessionDeleteDeferredRaf);
     window.__codexSessionDeleteScanPending = false;
@@ -211,7 +265,7 @@
       }
       try {
         installCodexPlusNavigationEntries();
-        if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiIsEnglish()) {
+      if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiWantsTranslation()) {
           codexPlusRefreshInjectedLocale();
         }
       } catch {}

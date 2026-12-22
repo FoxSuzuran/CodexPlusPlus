@@ -1426,13 +1426,14 @@ pub async fn install_bridge(
             )
             .await?;
         collect_script_identifier(&response, &mut registered_script_ids);
-        session
+        let response = session
             .send_command(
                 5,
                 "Runtime.evaluate",
                 runtime_evaluate_params(&bridge_script),
             )
             .await?;
+        check_install_evaluation(response, 5)?;
 
         for (index, script) in new_document_scripts.iter().enumerate() {
             let started = std::time::Instant::now();
@@ -1447,13 +1448,14 @@ pub async fn install_bridge(
             collect_script_identifier(&response, &mut registered_script_ids);
             let registered_ms = started.elapsed().as_millis();
             let message_id = next_message_id();
-            session
+            let response = session
                 .send_command(
                     message_id,
                     "Runtime.evaluate",
                     runtime_evaluate_params(script),
                 )
                 .await?;
+            check_install_evaluation(response, message_id)?;
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "bridge.script_installed",
                 json!({
@@ -1558,6 +1560,15 @@ pub async fn install_bridge(
         spawn_app_server_client_capture(&generation.target, generation.clone());
     });
 
+    Ok(())
+}
+
+// CDP 协议成功时脚本仍可能抛异常。发布新桥接前检查，错误日志不带页面内容或堆栈。
+fn check_install_evaluation(response: Value, message_id: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        ensure_runtime_evaluate_succeeded(response).is_ok(),
+        "Runtime.evaluate id {message_id} raised an exception during bridge installation"
+    );
     Ok(())
 }
 

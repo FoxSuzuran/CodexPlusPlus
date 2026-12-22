@@ -3,17 +3,27 @@
     {
       "name": "00-prelude.js",
       "description": "IIFE 开头、环境守卫、平台探测与常量",
-      "lines": 892
+      "lines": 966
     },
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3129
+      "lines": 3224
+    },
+    {
+      "name": "01-i18n-tw.generated.js",
+      "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
+      "lines": 3369
     },
     {
       "name": "01-registry.js",
       "description": "拓展注册中心、扩展选择器登记与失败上报",
       "lines": 235
+    },
+    {
+      "name": "02-read-scheduler.js",
+      "description": "内置只读轮询的可见性、轮次唤醒与错峰调度",
+      "lines": 128
     },
     {
       "name": "09-extension-presentation.generated.js",
@@ -23,7 +33,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 4268
+      "lines": 3557
     },
     {
       "name": "11-native-style-cache.js",
@@ -38,7 +48,7 @@
     {
       "name": "30-service-tier.js",
       "description": "供应商会话适配、请求桥接与原生状态模块定位",
-      "lines": 1676
+      "lines": 1728
     },
     {
       "name": "31-config-read-deadline.js",
@@ -63,12 +73,12 @@
     {
       "name": "34-statsig-overrides.js",
       "description": "Statsig 界面增强：升级推销、网络超时、记忆开关的客户端覆盖",
-      "lines": 348
+      "lines": 504
     },
     {
       "name": "40-backend-settings.js",
       "description": "后端设置读写、心跳同步、按清单生成的设置页、用户脚本与市场状态、拓展 UI",
-      "lines": 4063
+      "lines": 4326
     },
     {
       "name": "41-extension-detail.js",
@@ -83,12 +93,12 @@
     {
       "name": "41-extension-publish.js",
       "description": "侧栏内发布拓展到 GitHub：检查、版本草稿、提交、结果与分享",
-      "lines": 204
+      "lines": 205
     },
     {
       "name": "42-provider-editing.generated.js",
       "description": "生成文件：与管理器共用的供应商编辑纯函数（relay-profile-editing.ts，scripts/assemble-provider-editing.mjs 打包）",
-      "lines": 3880
+      "lines": 4042
     },
     {
       "name": "43-provider-page.js",
@@ -123,12 +133,12 @@
     {
       "name": "50-navigation.js",
       "description": "导航入口安装、rail 按钮、页面布局与选中态同步",
-      "lines": 191
+      "lines": 192
     },
     {
       "name": "60-plugin-marketplace.js",
       "description": "插件市场请求/响应补丁、本地兜底与合并",
-      "lines": 2228
+      "lines": 2248
     },
     {
       "name": "62-plugin-market-adapter.js",
@@ -138,7 +148,7 @@
     {
       "name": "70-model-catalog.js",
       "description": "全局状态、模型目录、模型白名单与解锁",
-      "lines": 2386
+      "lines": 2451
     },
     {
       "name": "71-model-picker-groups.js",
@@ -178,7 +188,7 @@
     {
       "name": "85-side-chat-save.js",
       "description": "本地旁支保存：主历史读取引用、原生缓存采集与普通会话恢复",
-      "lines": 522
+      "lines": 589
     },
     {
       "name": "85-weixin-desktop-sync.js",
@@ -193,12 +203,12 @@
     {
       "name": "91-extension-api.js",
       "description": "对外接口层 window.codexPlus：路由白名单、UI 注册、toast",
-      "lines": 617
+      "lines": 625
     },
     {
       "name": "91-extension-runtime.js",
       "description": "拓展运行时内核 codexPlus.extension：实例寿命、自动撤销、事件总线与 waterfall 中间件",
-      "lines": 1778
+      "lines": 1947
     },
     {
       "name": "91-remote-events.js",
@@ -213,12 +223,12 @@
     {
       "name": "91-extension-rpc.js",
       "description": "拓展 RPC 层拦截：按 capnweb 帧接 agent/pre-step、agent/request 与 codex/request",
-      "lines": 1217
+      "lines": 1274
     },
     {
       "name": "92-extension-host.js",
       "description": "拓展宿主：把注册中心里的第三方项渲染成 DOM",
-      "lines": 593
+      "lines": 594
     },
     {
       "name": "92-extension-slots.js",
@@ -243,12 +253,12 @@
     {
       "name": "95-conversation-view.js",
       "description": "会话视图运行时、官方用量策略重写、扫描主循环",
-      "lines": 717
+      "lines": 731
     },
     {
       "name": "96-feature-lab.js",
       "description": "内置拓展 Feature Lab：原生实验开关列表与启停",
-      "lines": 2346
+      "lines": 2675
     },
     {
       "name": "96-hooks-editor.js",
@@ -268,17 +278,22 @@
     {
       "name": "96-daily-ui.js",
       "description": "新任务偏好、侧栏显示项目与消息书签",
-      "lines": 456
+      "lines": 848
     },
     {
       "name": "96-dream-skin-page.js",
       "description": "Codex++ 设置页的「皮肤」分区：主题库、社区、市场、编辑与恢复",
-      "lines": 743
+      "lines": 814
     },
     {
       "name": "96-builtin-extensions.js",
       "description": "内置拓展：自带功能挂到拓展内核（可停用、可被 replaces 顶替）、多开身份提示、会话标题中间件",
-      "lines": 468
+      "lines": 496
+    },
+    {
+      "name": "96-project-picker.js",
+      "description": "Windows 原生创建项目对话框的本机目录备用入口",
+      "lines": 125
     },
     {
       "name": "96-paste-fix.js",
@@ -303,7 +318,7 @@
     {
       "name": "98-scan-schedule.js",
       "description": "扫描相关性判定与调度，启动重试",
-      "lines": 225
+      "lines": 279
     },
     {
       "name": "98-avatar-overlay-layout.js",
@@ -313,7 +328,7 @@
     {
       "name": "99-startup.js",
       "description": "启动序列：resize 处理、MutationObserver 与事件绑定",
-      "lines": 82
+      "lines": 84
     },
     {
       "name": "99-tail.js",

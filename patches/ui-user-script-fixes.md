@@ -4,6 +4,8 @@
 
 2026-12-28。保留 1.0.6 的日历与范围统计，继续使用内置状态栏快照，合并流式读数，隐藏时暂停更新。统计范围内有缺失缓存数据的日期时，命中率显示为未知。使用 `tokenlens-1.0.6-local.patch` 更新上游 `tokenlens.js` 的副本，副本文件名为 `market-tokenlens-for-codex.js`。浏览器回归入口为 `node scripts/test-tokenlens-latency-browser.cjs`。
 
+下表按 LF 换行计算。在副本目录中执行 `git -c core.autocrlf=false apply <补丁路径>` 可避免 Windows 自动换行影响校验值。
+
 | 文件 | SHA-256 |
 | --- | --- |
 | 上游 1.0.6 | `9d2e080e7ca7a53ce13dd9d63ec22fecccde8a9f3872452c87675a8ac335f3fb` |

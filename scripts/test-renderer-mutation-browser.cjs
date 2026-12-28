@@ -31,7 +31,7 @@ function functions(script) {
       const [codexPlusPageClass, codexPlusSidebarNavId, codexPlusRailNavId, codexPlusRailExtensionsId,
         codexPlusRailProviderId, codexPlusRailRemoteId, codexPlusRailWeixinId, codexPlusRailTasksId,
         codexServiceTierBadgeClass, sessionShareButtonClass, sessionCopyMenuItemClass,
-        capacityAutoRetryChipId] = Array.from({ length: 12 }, (_, i) => `fixture-${i}`);
+        capacityAutoRetryChipId, quotaAutoContinueChipId] = Array.from({ length: 13 }, (_, i) => `fixture-${i}`);
       const isCodexPlusExtensionNode = () => false;
       let marketplace = false;
       let marketplaceChecks = 0;

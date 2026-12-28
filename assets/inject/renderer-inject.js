@@ -65372,6 +65372,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
   let codexPlusEnhancePending = false;
   let codexPlusComposerRevision = 0;
   let codexPlusSlashBarSyncToken = 0;
+  let codexPlusSlashLayoutFrame = null;
   const codexPlusSlashEditorTokens = new WeakMap();
 
   const _composerHelperL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
@@ -65514,7 +65515,37 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
 
   function codexPlusHideSlashSkillsBar() {
     codexPlusSlashBarSyncToken += 1;
+    window.removeEventListener?.("resize", codexPlusScheduleSlashLayout);
+    window.removeEventListener?.("scroll", codexPlusScheduleSlashLayout, true);
+    if (codexPlusSlashLayoutFrame !== null) window.cancelAnimationFrame?.(codexPlusSlashLayoutFrame);
+    codexPlusSlashLayoutFrame = null;
     document.getElementById(codexPlusComposerSlashPanelId)?.remove();
+  }
+
+  function codexPlusScheduleSlashLayout(event) {
+    if (codexPlusSlashLayoutFrame !== null || event?.target?.id === codexPlusComposerSlashPanelId) return;
+    codexPlusSlashLayoutFrame = window.requestAnimationFrame(() => {
+      codexPlusSlashLayoutFrame = null;
+      const bar = document.getElementById(codexPlusComposerSlashPanelId);
+      const rect = codexPlusActiveSlashEditor()?.getBoundingClientRect?.();
+      if (!bar || !rect?.width) return codexPlusHideSlashSkillsBar();
+      codexPlusPositionSlashBar(bar, rect);
+    });
+  }
+
+  function codexPlusPositionSlashBar(bar, rect) {
+    const gap = 8, margin = 12;
+    const width = window.innerWidth || document.documentElement?.clientWidth || 1024;
+    const height = window.innerHeight;
+    const maxWidth = Math.max(0, Math.min(width - 2 * margin, 560, Math.max(260, Math.round(rect.width))));
+    const above = Math.round(rect.top) - gap - margin;
+    const below = height - Math.round(rect.top + rect.height) - gap - margin;
+    const flip = above < 140 && below > above;
+    bar.style.left = `${Math.max(margin, Math.min(Math.round(rect.left), width - margin - maxWidth))}px`;
+    bar.style.maxWidth = `${maxWidth}px`;
+    bar.style.top = flip ? `${Math.max(margin, height - below - margin)}px` : "auto";
+    bar.style.bottom = flip ? "auto" : `${Math.max(margin, height - above - margin)}px`;
+    bar.style.maxHeight = `${Math.max(0, Math.min(height - 2 * margin, flip ? below : above))}px`;
   }
 
   function codexPlusComposerSessionChanged() {
@@ -65596,6 +65627,8 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       bar.setAttribute("data-codex-plus-ext", "composer-slash-skills");
       bar.style.cssText = [
         "position:fixed",
+        "box-sizing:border-box",
+        "overflow:auto",
         "z-index:2147483590",
         "display:flex",
         "align-items:center",
@@ -65609,11 +65642,11 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         "font:12px/16px ui-sans-serif,system-ui,-apple-system,sans-serif",
       ].join(";");
       document.body.appendChild(bar);
+      window.addEventListener("resize", codexPlusScheduleSlashLayout);
+      window.addEventListener("scroll", codexPlusScheduleSlashLayout, true);
     }
     if (rect && rect.width > 0) {
-      bar.style.left = `${Math.max(12, Math.round(rect.left))}px`;
-      bar.style.bottom = `${Math.max(12, Math.round(window.innerHeight - rect.top + 8))}px`;
-      bar.style.maxWidth = `${Math.min(560, Math.max(260, Math.round(rect.width)))}px`;
+      codexPlusPositionSlashBar(bar, rect);
     }
     bar.textContent = "";
     const tag = document.createElement("span");
@@ -65625,7 +65658,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       btn.type = "button";
       btn.textContent = `$${skill.id}`;
       btn.title = skill.description || skill.name || skill.id;
-      btn.style.cssText = "cursor:pointer;border:0;border-radius:6px;padding:3px 8px;background:var(--color-token-list-hover-background,rgba(255,255,255,.08));color:inherit;font:inherit";
+      btn.style.cssText = "cursor:pointer;border:0;border-radius:6px;padding:3px 8px;background:var(--color-token-list-hover-background,rgba(255,255,255,.08));color:inherit;font:inherit;max-width:100%;overflow-wrap:anywhere;white-space:normal";
       btn.addEventListener("mousedown", (event) => {
         event.preventDefault();
         codexPlusInsertSkillTrigger(editor, skill.id, latestFound, token, startHref);

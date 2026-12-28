@@ -34,7 +34,7 @@ async function replay(browser, label, files) {
     const result = await page.evaluate(async ({ helpers, slots, effects, label }) => {
       const stats = { label, reads: 0, writes: 0, observerTimers: 0, hashSteps: 0 };
       const setup = new Function("localStorage", "setTimeout", `
-        const sessionKey = x => x, codexPlusBackendSettingsLoaded = true, codexPlusMessageSlotRefreshDelayMs = 300,
+        const sessionKey = x => x, codexPlusUiSlotCleanups = new Map(), codexPlusBackendSettingsLoaded = true, codexPlusMessageSlotRefreshDelayMs = 300,
           codexPlusBackendSettings = {codexAppThreadScrollRestore:true, codexAppPluginMarketplaceUnlock:true},
           conversationViewDefaultWidth = 900, codexPlusSettingsKey = "settings",
           codexPlusRegistry = {slots:new Map([["proxy",{slot:"composer.above"}],["usage",{slot:"composer.below"}]]),

@@ -154,6 +154,7 @@ function createHarness(options: {
   };
 
   const windowObj: any = {
+    innerWidth: 1280,
     innerHeight: 800,
     location: { href: "http://localhost/threads/a" },
     history: historyObj,
@@ -162,6 +163,9 @@ function createHarness(options: {
       const list = winListeners.get(type) || [];
       list.push(fn);
       winListeners.set(type, list);
+    },
+    removeEventListener(type: string, fn: (event: any) => void) {
+      winListeners.set(type, (winListeners.get(type) || []).filter(entry => entry !== fn));
     },
     setTimeout(fn: () => void) {
       timers.push(fn);
@@ -241,6 +245,33 @@ function createHarness(options: {
 }
 
 const flushAsync = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("slash panel stays inside narrow windows, flips below the editor and stops tracking on close", async () => {
+  const h = createHarness({ postJson: async () => ({ status: "ok", skills: [{ id: "pdf" }] }) });
+  const editor = h.body.appendChild(createFakeElement("div", { contenteditable: "true" }));
+  h.document.activeElement = editor;
+  h.setSelection(createTextNode("/p", editor), 2);
+  h.dispatchDoc("input", { target: editor });
+  await flushAsync();
+  const bar = h.document.getElementById("codex-plus-slash-skills-bar");
+  assert.equal(bar.style.bottom, "408px");
+  h.window.innerWidth = 252;
+  editor.getBoundingClientRect = () => ({ left: 180, width: 72, height: 28, top: 30 });
+  const frames: (() => void)[] = [];
+  h.window.requestAnimationFrame = (fn: () => void) => frames.push(fn);
+  for (let index = 0; index < 12; index++) h.dispatchWin("resize", {});
+  h.dispatchWin("scroll", {});
+  assert.equal(frames.length, 1);
+  frames.shift()!();
+  assert.equal(bar.style.left, "12px");
+  assert.equal(bar.style.maxWidth, "228px");
+  assert.equal(bar.style.top, "66px");
+  assert.equal(bar.style.bottom, "auto");
+  h.dispatchWin("keydown", { key: "Escape" });
+  h.dispatchWin("scroll", {});
+  h.dispatchWin("resize", {});
+  assert.equal(frames.length, 0);
+});
 
 test("typing a slash query shares one lookup and only renders the latest match", async () => {
   let requests = 0;

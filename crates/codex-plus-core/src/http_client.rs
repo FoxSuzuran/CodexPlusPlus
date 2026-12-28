@@ -129,7 +129,8 @@ fn build_client_with_proxy_choice(
         builder = builder.redirect(policy);
     }
     if let Some(timeout) = options.pool_idle_timeout {
-        builder = builder.pool_idle_timeout(timeout);
+        // 只限制突发并发结束后保留的空闲套接字，不限制活动的 SSE 或 WS。
+        builder = builder.pool_idle_timeout(timeout).pool_max_idle_per_host(RELAY_IDLE_PER_HOST);
     }
     match proxy {
         ProxyChoice::Direct => builder = builder.no_proxy(),
@@ -165,6 +166,7 @@ fn build_proxied_client_with_timeouts(
 
 /// 转发上游用的 client 最多缓存几个（按 UA × 代理 × 环境区分，一般只有个位数）。
 const RELAY_CLIENT_CACHE_LIMIT: usize = 32;
+const RELAY_IDLE_PER_HOST: usize = 8;
 /// 缓存 client 里空闲连接最多留多久。比 reqwest 默认的 90 秒短：一轮对话里相邻请求
 /// 通常只隔几秒，30 秒足够复用；空闲更久的连接可能已被中转 / NAT 悄悄断开，不再拿来用。
 const RELAY_CLIENT_POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -535,6 +537,46 @@ pub fn vlm_http_client_for(
 mod loopback_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn relay_pool_caps_idle_sockets_after_a_burst_without_limiting_active_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let client = cached_relay_client("pool-test", ProxyChoice::Direct, None).unwrap();
+        let mut requests = Vec::new();
+        for _ in 0..RELAY_IDLE_PER_HOST + 2 {
+            let request = client.get(&url);
+            requests.push(tokio::spawn(async move { request.send().await?.bytes().await }));
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut peers = Vec::new();
+            for _ in 0..requests.len() {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    header.push(peer.read_u8().await.unwrap());
+                }
+                peers.push(peer);
+            }
+            let (tx, mut closed) = tokio::sync::mpsc::channel(peers.len());
+            for mut peer in peers {
+                peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let _ = peer.read_u8().await;
+                    let _ = tx.send(()).await;
+                });
+            }
+            for request in requests {
+                assert_eq!(request.await.unwrap().unwrap().as_ref(), b"ok");
+            }
+            for _ in 0..2 {
+                closed.recv().await.unwrap();
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(100), closed.recv()).await.is_err());
+        }).await.unwrap();
+    }
 
     #[tokio::test]
     async fn loopback_client_keeps_the_request_timeout() {

@@ -1135,6 +1135,7 @@ fn log_ws_upstream_failure(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UpstreamCloseReason {
+    HeartbeatTimeout,
     SendTimeout {
         message_bytes: usize,
         bytes_written: u64,
@@ -1172,6 +1173,7 @@ impl UpstreamCloseReason {
     /// 构造脱敏诊断详情，明确区分上游发送超时、写入错误与远端关闭，绝不记录请求正文。
     fn diagnostic_detail(&self) -> Option<Value> {
         Some(match self {
+            Self::HeartbeatTimeout => json!({ "reason": "heartbeat_timeout", "duringSend": false }),
             Self::SendTimeout {
                 message_bytes,
                 bytes_written,
@@ -1249,6 +1251,7 @@ impl UpstreamCloseReason {
 
     fn client_message(&self) -> &'static str {
         match self {
+            Self::HeartbeatTimeout => "WS 上游心跳超时，连接已关闭，未自动重发",
             Self::SendTimeout { .. } => {
                 "WS 上游发送超时（写入停滞）；生成结果可能不完整，未自动重发"
             }
@@ -1308,6 +1311,7 @@ impl UpstreamCloseReason {
                 "WS upstream read_error (duringSend={during_send}, errorKind={error_kind}, ioKind={})",
                 io_kind.as_deref().unwrap_or("none")
             ),
+            Self::HeartbeatTimeout => "WS upstream heartbeat_timeout".to_string(),
             Self::DownstreamClosed => "disconnected".to_string(),
         }
     }
@@ -1372,99 +1376,121 @@ fn start_connection_with_stall_timeout<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    start_connection_with_timeouts(id, socket, events, stall_timeout, Duration::from_secs(25))
+}
+
+fn start_connection_with_timeouts<S>(
+    id: String,
+    socket: WebSocketStream<ProgressStream<S>>,
+    events: tokio::sync::mpsc::Sender<UpstreamEvent>,
+    stall_timeout: Duration,
+    heartbeat: Duration,
+) -> Connection
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (sender, mut commands) = tokio::sync::mpsc::channel::<Message>(64);
     let task = tokio::spawn(async move {
         let progress = socket.get_ref().progress().clone();
         let (mut sink, mut stream) = socket.split();
         let stall_timeout_ms = stall_timeout.as_millis().min(u64::MAX as u128) as u64;
+        let mut unanswered = 0;
         let close_reason = loop {
+            // 只在收发都空闲时探测。Ping 和业务帧共用写入进度保护，不插入大请求中途。
+            // 按实际发出的探测次数判断，休眠或本地背压不会一次耗尽宽限。
             tokio::select! {
-                command = commands.recv() => match command {
-                    Some(message) => {
-                        let message_bytes = ws_message_len(&message);
-                        let bytes_before = progress.bytes_written();
-                        let send_started = Instant::now();
-                        progress.mark_activity_now();
-                        let send_fut = sink.send(message);
-                        tokio::pin!(send_fut);
-                        let mut deadline = tokio::time::Instant::now() + stall_timeout;
-                        let send_outcome = loop {
-                            tokio::select! {
-                                result = &mut send_fut => match result {
-                                    Ok(()) => break None,
-                                    Err(error) => {
-                                        let (error_kind, io_kind) = classify_ws_error(&error);
-                                        break Some(UpstreamCloseReason::WriteError {
-                                            error_kind,
-                                            io_kind,
-                                            message_bytes,
-                                            bytes_written: progress.bytes_written().saturating_sub(bytes_before),
-                                            elapsed_ms: send_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                                            stall_timeout_ms,
-                                        });
-                                    }
-                                },
-                                event = stream.next() => match event {
-                                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                                    Some(Ok(Message::Close(frame))) => {
-                                        break Some(UpstreamCloseReason::RemoteClose {
-                                            close_code: frame.as_ref().map(|f| u16::from(f.code)),
-                                            eof: false,
-                                            during_send: true,
-                                            message_bytes: Some(message_bytes),
-                                            bytes_written: Some(progress.bytes_written().saturating_sub(bytes_before)),
-                                            elapsed_ms: Some(send_started.elapsed().as_millis().min(u64::MAX as u128) as u64),
-                                        });
-                                    }
-                                    None => {
-                                        break Some(UpstreamCloseReason::RemoteClose {
-                                            close_code: None,
-                                            eof: true,
-                                            during_send: true,
-                                            message_bytes: Some(message_bytes),
-                                            bytes_written: Some(progress.bytes_written().saturating_sub(bytes_before)),
-                                            elapsed_ms: Some(send_started.elapsed().as_millis().min(u64::MAX as u128) as u64),
-                                        });
-                                    }
-                                    Some(Err(error)) => {
-                                        log_ws_read_error("upstream", "", &error, ws_message_limit_bytes());
-                                        let (error_kind, io_kind) = classify_ws_error(&error);
-                                        break Some(UpstreamCloseReason::ReadError {
-                                            error_kind,
-                                            io_kind,
-                                            during_send: true,
-                                            message_bytes: Some(message_bytes),
-                                            bytes_written: Some(progress.bytes_written().saturating_sub(bytes_before)),
-                                            elapsed_ms: Some(send_started.elapsed().as_millis().min(u64::MAX as u128) as u64),
-                                        });
-                                    }
-                                    Some(Ok(frame)) => {
-                                        if events.send(UpstreamEvent::Frame(id.clone(), frame)).await.is_err() {
-                                            break Some(UpstreamCloseReason::DownstreamClosed);
-                                        }
-                                    }
-                                },
-                                _ = tokio::time::sleep_until(deadline) => {
-                                    let idle = progress.idle_duration();
-                                    if idle >= stall_timeout {
-                                        break Some(UpstreamCloseReason::SendTimeout {
-                                            message_bytes,
-                                            bytes_written: progress.bytes_written().saturating_sub(bytes_before),
-                                            elapsed_ms: send_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                                            stall_timeout_ms,
-                                        });
-                                    }
-                                    deadline = tokio::time::Instant::now() + stall_timeout.saturating_sub(idle);
-                                }
-                            }
-                        };
-                        if let Some(reason) = send_outcome {
-                            break reason;
+                command = tokio::time::timeout(heartbeat, commands.recv()) => {
+                    let message = match command {
+                        Ok(Some(message)) => message,
+                        Ok(None) => break UpstreamCloseReason::DownstreamClosed,
+                        Err(_) if unanswered >= 3 => break UpstreamCloseReason::HeartbeatTimeout,
+                        Err(_) => {
+                            unanswered += 1;
+                            Message::Ping(Default::default())
                         }
+                    };
+                    let message_bytes = ws_message_len(&message);
+                    let bytes_before = progress.bytes_written();
+                    let send_started = Instant::now();
+                    progress.mark_activity_now();
+                    let send_fut = sink.send(message);
+                    tokio::pin!(send_fut);
+                    let mut deadline = tokio::time::Instant::now() + stall_timeout;
+                    let send_outcome = loop {
+                        tokio::select! {
+                            result = &mut send_fut => match result {
+                                Ok(()) => break None,
+                                Err(error) => {
+                                    let (error_kind, io_kind) = classify_ws_error(&error);
+                                    break Some(UpstreamCloseReason::WriteError {
+                                        error_kind,
+                                        io_kind,
+                                        message_bytes,
+                                        bytes_written: progress.bytes_written().saturating_sub(bytes_before),
+                                        elapsed_ms: send_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                                        stall_timeout_ms,
+                                    });
+                                }
+                            },
+                            event = stream.next() => match { unanswered = 0; event } {
+                                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                                Some(Ok(Message::Close(frame))) => {
+                                    break Some(UpstreamCloseReason::RemoteClose {
+                                        close_code: frame.as_ref().map(|f| u16::from(f.code)),
+                                        eof: false,
+                                        during_send: true,
+                                        message_bytes: Some(message_bytes),
+                                        bytes_written: Some(progress.bytes_written().saturating_sub(bytes_before)),
+                                        elapsed_ms: Some(send_started.elapsed().as_millis().min(u64::MAX as u128) as u64),
+                                    });
+                                }
+                                None => {
+                                    break Some(UpstreamCloseReason::RemoteClose {
+                                        close_code: None,
+                                        eof: true,
+                                        during_send: true,
+                                        message_bytes: Some(message_bytes),
+                                        bytes_written: Some(progress.bytes_written().saturating_sub(bytes_before)),
+                                        elapsed_ms: Some(send_started.elapsed().as_millis().min(u64::MAX as u128) as u64),
+                                    });
+                                }
+                                Some(Err(error)) => {
+                                    log_ws_read_error("upstream", "", &error, ws_message_limit_bytes());
+                                    let (error_kind, io_kind) = classify_ws_error(&error);
+                                    break Some(UpstreamCloseReason::ReadError {
+                                        error_kind,
+                                        io_kind,
+                                        during_send: true,
+                                        message_bytes: Some(message_bytes),
+                                        bytes_written: Some(progress.bytes_written().saturating_sub(bytes_before)),
+                                        elapsed_ms: Some(send_started.elapsed().as_millis().min(u64::MAX as u128) as u64),
+                                    });
+                                }
+                                Some(Ok(frame)) => {
+                                    if events.send(UpstreamEvent::Frame(id.clone(), frame)).await.is_err() {
+                                        break Some(UpstreamCloseReason::DownstreamClosed);
+                                    }
+                                }
+                            },
+                            _ = tokio::time::sleep_until(deadline) => {
+                                let idle = progress.idle_duration();
+                                if idle >= stall_timeout {
+                                    break Some(UpstreamCloseReason::SendTimeout {
+                                        message_bytes,
+                                        bytes_written: progress.bytes_written().saturating_sub(bytes_before),
+                                        elapsed_ms: send_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                                        stall_timeout_ms,
+                                    });
+                                }
+                                deadline = tokio::time::Instant::now() + stall_timeout.saturating_sub(idle);
+                            }
+                        }
+                    };
+                    if let Some(reason) = send_outcome {
+                        break reason;
                     }
-                    None => break UpstreamCloseReason::DownstreamClosed,
                 },
-                event = stream.next() => match event {
+                event = stream.next() => match { unanswered = 0; event } {
                     Some(Ok(Message::Close(frame))) => break UpstreamCloseReason::RemoteClose {
                         close_code: frame.as_ref().map(|f| u16::from(f.code)),
                         eof: false,
@@ -2465,6 +2491,7 @@ async fn handle_with_limit(
                     {
                         let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
                         reg.connections.retain(|_, current| current != &id);
+                        reg.responses.retain(|_, affinity| affinity.connection != id);
                         reg.prune_idle_locks();
                     }
                     let failed: Vec<_> = active.iter().filter(|(_, r)| r.ready.connection == id).map(|(lane, _)| lane.clone()).collect();

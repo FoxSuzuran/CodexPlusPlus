@@ -1,6 +1,28 @@
 use super::*;
 
 #[tokio::test]
+async fn idle_upstream_probes_are_private_and_only_unanswered_probes_expire() {
+    let (client, server) = tokio::io::duplex(4096);
+    let socket = WebSocketStream::from_raw_socket(ProgressStream::new(client), Role::Client, None).await;
+    let mut peer = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+    let (tx, mut events) = tokio::sync::mpsc::channel(8);
+    let _conn = start_connection_with_timeouts(
+        "idle".into(), socket, tx, Duration::from_secs(2), Duration::from_millis(60),
+    );
+    for _ in 0..4 {
+        let ping = tokio::time::timeout(Duration::from_secs(3), peer.next()).await.unwrap().unwrap().unwrap();
+        assert!(matches!(ping, Message::Ping(_)));
+        peer.flush().await.unwrap();
+    }
+    peer.send(Message::Text("still alive".into())).await.unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(3), events.recv()).await.unwrap();
+    assert!(matches!(next, Some(UpstreamEvent::Frame(_, Message::Text(text))) if text == "still alive"));
+    // 对端保留 TCP 连接但停止读取，不能靠 EOF 发现这类失联。
+    let next = tokio::time::timeout(Duration::from_secs(3), events.recv()).await.unwrap();
+    assert!(matches!(next, Some(UpstreamEvent::Closed(id, UpstreamCloseReason::HeartbeatTimeout)) if id == "idle"));
+}
+
+#[tokio::test]
 async fn native_upgrade_preserves_auth_and_does_not_generate_during_prepare() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/responses", listener.local_addr().unwrap());

@@ -114,6 +114,7 @@ async fn bridge_routes_cover_all_current_paths() {
     let cases = [
         ("/settings/get", json!({})),
         ("/gateway/connection-generation", json!({})),
+        ("/quota/availability", json!({})),
         ("/settings/set", json!({"providerSyncEnabled": true})),
         ("/settings/catalog", json!({})),
         ("/settings/public", json!({})),
@@ -390,6 +391,24 @@ async fn thread_usage_history_selects_only_the_requested_view() {
 }
 
 #[tokio::test]
+async fn thread_usage_routes_refuse_explicit_remote_or_ambiguous_hosts() {
+    for (path, field) in [("/thread-usage-history", "history"), ("/thread-usage-live", "events")] {
+        for request in [
+            json!({"session_id": "s1", "host_id": "ssh:remote"}),
+            json!({"session_id": "s1", "hostId": "remote"}),
+            json!({"session_id": "s1", "hostId": "local", "host_id": "ssh:remote"}),
+            json!({"session_id": "s1", "hostId": null}),
+        ] {
+            let reply = handle_bridge_request(test_context(), path, request).await;
+            assert_eq!(reply["status"], "failed");
+            assert_eq!(reply[field], json!([]));
+        }
+        let request = json!({"session_id": "s1", "hostId": "local"});
+        assert_eq!(handle_bridge_request(test_context(), path, request).await["status"], "ok");
+    }
+}
+
+#[tokio::test]
 async fn thread_usage_live_route_returns_recent_token_events() {
     // 内置状态栏走的就是这条路由；它必须与 /thread-usage-history 分开，
     // 因为状态栏按秒级轮询，拿不动全量历史。
@@ -662,6 +681,15 @@ async fn whale_routes_only_work_while_an_extension_declares_them() {
     let result = handle_bridge_request(ctx.clone(), "/whale/session", json!({"session_id":"s1"})).await;
     assert_eq!(result["status"], "ok");
     assert_eq!(result["sessionId"], "s1");
+    for payload in [
+        json!({"session_id":"s1","hostId":"remote"}),
+        json!({"session_id":"s1","hostId":"local","host_id":"ssh:remote"}),
+    ] {
+        let result = handle_bridge_request(ctx.clone(), "/whale/session", payload).await;
+        assert_eq!(result["status"], "unavailable");
+        assert_eq!(result["complete"], false);
+        assert!(result["total"].is_null());
+    }
     let result = handle_bridge_request(ctx.clone(), "/whale/balance", json!({})).await;
     assert_eq!(result["status"], "unsupported");
     assert!(result["balances"].as_array().unwrap().is_empty());
@@ -1878,7 +1906,7 @@ async fn statusline_timing_payload_is_scoped_and_bounded_for_parallel_threads() 
 }
 
 #[test]
-fn user_script_manager_tolerates_bad_config_fields_and_updates_atomically() {
+fn user_script_manager_pauses_on_bad_switches_and_preserves_valid_choices_on_repair() {
     let temp = tempfile::tempdir().unwrap();
     let config_path = temp.path().join("user_scripts.json");
     std::fs::write(
@@ -1892,7 +1920,7 @@ fn user_script_manager_tolerates_bad_config_fields_and_updates_atomically() {
         config_path.clone(),
     );
 
-    assert_eq!(manager.load_config().enabled, true);
+    assert!(!manager.load_config().enabled);
     assert_eq!(manager.load_config().scripts.get("user:a.js"), Some(&false));
     assert!(!manager.load_config().scripts.contains_key("user:b.js"));
 
@@ -1900,7 +1928,7 @@ fn user_script_manager_tolerates_bad_config_fields_and_updates_atomically() {
     let saved = serde_json::from_str::<Value>(&std::fs::read_to_string(config_path).unwrap())
         .expect("config should remain valid JSON");
 
-    assert_eq!(saved["enabled"], true);
+    assert_eq!(saved["enabled"], false);
     assert_eq!(saved["scripts"]["user:a.js"], false);
     assert_eq!(saved["scripts"]["user:c.js"], false);
 }
@@ -2046,11 +2074,16 @@ fn install_market_script_ignores_checksum_mismatch_and_replaces_existing_file() 
 
     codex_plus_core::script_market::install_market_script_content(&manager, &script, b"new")
         .unwrap();
+    let backup = std::fs::read_dir(temp.path().join("extension_backups")).unwrap().next().unwrap().unwrap();
+    assert_eq!(std::fs::read(backup.path()).unwrap(), b"old");
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["filesModified"], false);
 
     assert_eq!(
         std::fs::read_to_string(user_dir.join("market-demo.js")).unwrap(),
         "new"
     );
+    std::fs::write(user_dir.join("market-demo.js"), "changed").unwrap();
+    assert_eq!(manager.inventory().unwrap()["scripts"][0]["filesModified"], true);
 }
 
 #[tokio::test]

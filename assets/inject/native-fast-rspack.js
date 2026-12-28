@@ -4,6 +4,9 @@
   // 26.1212 起 Rspack 将部分 `(0, n.fn)(...)` 优化为直接成员调用 `n.fn(...)`。
   const call = `(?:\\(0,${id}\\.${id}\\)|${id}\\.${id})`;
   const literal = '"[A-Za-z]\\w*"';
+  // 26.1215 起 UI 门控中的缺省 hostId 可能由局部变量内联为精确字面量 "local"（#3908），
+  // 或保留为模块常量成员访问（如 A.f）。仍拒绝其它字符串字面量。
+  const hostFallback = `(?:${id}(?:\\.${id})?|"local")`;
   const allow = (host, auth) => `window.__codexPlusNativeFastUnlock?.runtime?.allow?.(${host},${auth})===true`;
   const gates = [
     {
@@ -12,7 +15,7 @@
       // 放行逻辑挂在缓存读取后的局部绑定上，避免 hostId 切换或运行期开关变更被单键缓存污染。
       patterns: [
         [
-          `(?<host>${id})=${id}\\?\\.hostId\\?\\?${id},(?<identity>${id})=${call}\\(\\k<host>\\),`,
+          `(?<host>${id})=${id}\\?\\.hostId\\?\\?${hostFallback},(?<identity>${id})=${call}\\(\\k<host>\\),`,
           `(?<variable>${id})=(?<gate>\\k<identity>\\?\\.authMethod==="chatgpt"\\|\\|\\k<identity>\\?\\.authMethod==="personalAccessToken"(?:\\|\\|\\k<identity>\\?\\.authMethod===${literal})*),`,
           `(?<method>${id})=\\k<identity>\\?\\.authMethod\\?\\?null;[^{}]{0,300}\\{authMethod:\\k<method>,hostId:\\k<host>\\}`,
           `[^]{0,1500}?serviceTierAccess:`,
@@ -20,7 +23,7 @@
         [
           `function (?<helper>${id})\\((?<param>${id})\\)\\{return(?:"chatgpt"===\\k<param>\\|\\|"personalAccessToken"===\\k<param>(?:\\|\\|${literal}===\\k<param>)*| \\k<param>==="chatgpt"\\|\\|\\k<param>==="personalAccessToken"(?:\\|\\|\\k<param>===${literal})*)\\}`,
           `[^]{0,500}?`,
-          `(?<host>${id})=${id}\\?\\.hostId\\?\\?${id},(?<identity>${id})=${call}\\(\\k<host>\\),(?<auth>${id})=\\k<identity>\\?\\.authMethod;`,
+          `(?<host>${id})=${id}\\?\\.hostId\\?\\?${hostFallback},(?<identity>${id})=${call}\\(\\k<host>\\),(?<auth>${id})=\\k<identity>\\?\\.authMethod;`,
           // 两个槽位可重排，但各自的读写必须配对，结果不能覆盖身份。
           `(?<cache>${id})\\[(?<authSlot>\\d+)\\]!==\\k<auth>\\?\\((?<cached>${id})=\\k<helper>\\(\\k<auth>\\),`,
           `\\k<cache>\\[\\k<authSlot>\\]=\\k<auth>,\\k<cache>\\[(?!\\k<authSlot>\\])(?<resultSlot>\\d+)\\]=\\k<cached>\\):\\k<cached>=\\k<cache>\\[\\k<resultSlot>\\];`,
@@ -79,6 +82,19 @@
       distinct: ["manager", "host", "runtime", "account"],
       replacement: g => `(${g.gate}||${g.host}==="local"&&${allow(`${g.manager}.getHostId()`, `${g.account}?.type`)}&&typeof ${g.runtime}.isUsingCopilotInference==="function"&&!(await ${g.runtime}.isUsingCopilotInference()))`,
     },
+    {
+      kind: "model-speed-restore",
+      optional: true,
+      // 26.1212+/26.1215 切换模型时按 composer-speed-by-model-v1 恢复每模型速度档位，
+      // 会直接调用 ui-access 导出的纯 authMethod 白名单辅助函数；仅在本机 hostId 且开关开启时放行。
+      pattern: [
+        `"composer-speed-by-model-v1"[^]{0,1600}?`,
+        `if\\(null==${id}\\|\\|(?<gate>!${call}\\((?<auth>${id})\\.authMethod\\))\\)return\\{tier:null,owner:${id}\\};`,
+        `let ${id}=\\{hostId:(?<host>${id}),authMethod:\\k<auth>\\.authMethod\\}`,
+      ].join(""),
+      distinct: ["host", "auth"],
+      replacement: g => `(${g.gate}&&!(${allow(g.host, `${g.auth}.authMethod`)}))`,
+    },
   ];
 
   function isRuntime(source) {
@@ -88,7 +104,8 @@
 
   function relevant(source) {
     return source.includes("readServiceTier") || source.includes("serviceTierAccess:") && source.includes("authMethod")
-      || source.includes("query.setData") && source.includes("personalAccessToken");
+      || source.includes("query.setData") && source.includes("personalAccessToken")
+      || source.includes("composer-speed-by-model-v1");
   }
 
   function planPickerFactory(factories) {
@@ -162,7 +179,7 @@
       if (++attempt >= attempts || performance.now() >= deadline) return factories;
       if (!previous || previous.length !== factories.length
         || factories.some(({ key, source }, i) => key !== previous[i].key || source !== previous[i].source)) {
-        if (features.picker && !planPickerFactory(factories)) return factories;
+        if (features.picker && !features.fast && !planPickerFactory(factories)) return factories;
         const planned = features.fast ? planFactories(factories.filter(factory => relevant(factory.source))) : null;
         if (!planned || planned.ok || !["incomplete-gates", "invalid-factories"].includes(planned.diagnostics.reason)) return factories;
         previous = factories;
@@ -193,7 +210,7 @@
     for (const gate of gates) {
       const matches = factories.flatMap(factory => (gate.patterns ?? [gate.pattern]).flatMap(pattern =>
         [...factory.source.matchAll(new RegExp(pattern, "g"))].map(match => ({ factory, match }))));
-      diagnostics.matches[gate.kind] = matches.length;
+      if (!gate.optional || matches.length > 0) diagnostics.matches[gate.kind] = matches.length;
       if (matches.length !== 1) continue;
       const { factory, match } = matches[0];
       const g = match.groups;
@@ -207,7 +224,7 @@
       replacements.set(factory.key, edits);
     }
     if (Object.values(diagnostics.matches).some(n => n > 1)) return failed("ambiguous-gates");
-    if (Object.values(diagnostics.matches).some(n => n !== 1)) return failed("incomplete-gates");
+    if (gates.some(gate => !gate.optional && diagnostics.matches[gate.kind] !== 1)) return failed("incomplete-gates");
     const patched = [];
     for (const factory of factories) {
       const edits = replacements.get(factory.key);

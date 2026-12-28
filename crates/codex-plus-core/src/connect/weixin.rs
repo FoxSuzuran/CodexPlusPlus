@@ -10,7 +10,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 const CHANNEL_VERSION: &str = "codex-plus-weixin/1.0";
-const MAX_REPLY_CHARS: usize = 3_800;
+pub(super) const MAX_REPLY_CHARS: usize = 3_800;
 const MAX_API_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SMALL_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -142,6 +142,13 @@ struct WeixinTypingConfigResponse {
     typing_ticket: Option<String>,
 }
 
+#[derive(PartialEq)]
+pub(super) enum MediaSource {
+    Model(std::path::PathBuf, AttachmentKind),
+    Desktop(std::path::PathBuf, AttachmentKind),
+    InlineImage(String),
+}
+
 impl WeixinClient {
     pub(super) async fn send_workspace_attachment(
         &self,
@@ -151,12 +158,41 @@ impl WeixinClient {
         context_token: &str,
         permit: &super::outbound::OutboundPermit,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !context_token.trim().is_empty(),
+            "微信附件发送缺少 context_token"
+        );
+        let item = self
+            .upload_media(
+                to_user_id,
+                MediaSource::Model(path.to_owned(), kind),
+                permit,
+            )
+            .await?;
+        self.send_uploaded(to_user_id, &item, context_token, permit)
+            .await?
+            .check_status()
+    }
+
+    pub(super) async fn upload_media(
+        &self,
+        to_user_id: &str,
+        source: MediaSource,
+        permit: &super::outbound::OutboundPermit,
+    ) -> anyhow::Result<serde_json::Value> {
         permit.check_peer(to_user_id)?;
-        if context_token.trim().is_empty() {
-            bail!("微信附件发送缺少 context_token");
-        }
         permit.guard(async {
-            let upload = media::PreparedUpload::read_workspace(path, &permit.workspace).await?;
+            let upload = match source {
+                MediaSource::Model(path, kind) if permit.all_files() && path.is_absolute() => {
+                    media::PreparedUpload::desktop_file(path, kind).await?
+                }
+                MediaSource::Model(path, kind) => {
+                    media::PreparedUpload::read_workspace(&path, &permit.workspace, kind).await?
+                }
+                MediaSource::Desktop(path, kind) => media::PreparedUpload::desktop_file(path, kind).await?,
+                MediaSource::InlineImage(url) => media::PreparedUpload::inline_image(url).await?,
+            };
+            let kind = upload.kind;
             permit.check_peer(to_user_id)?;
             let response = self.post_media_api("ilink/bot/getuploadurl", &json!({
                 "filekey": upload.filekey,
@@ -169,6 +205,7 @@ impl WeixinClient {
                 "aeskey": upload.key_hex,
                 "base_info": { "channel_version": CHANNEL_VERSION }
             })).await?;
+            response.check_status()?;
             permit.check_peer(to_user_id)?;
             let download_param = self.media_client.upload(&upload, &response).await?;
             permit.check_peer(to_user_id)?;
@@ -187,17 +224,39 @@ impl WeixinClient {
                     }
                 }),
             };
-            self.post_media_api("ilink/bot/sendmessage", &json!({
-                "msg": {
-                    "from_user_id": "", "to_user_id": to_user_id,
-                    "client_id": Uuid::new_v4().to_string(),
-                    "message_type": 2, "message_state": 2,
-                    "item_list": [item], "context_token": context_token
-                },
-                "base_info": { "channel_version": CHANNEL_VERSION }
-            })).await?;
-            Ok(())
+            Ok(item)
         }).await
+    }
+
+    pub(super) async fn send_uploaded(
+        &self,
+        to_user_id: &str,
+        item: &serde_json::Value,
+        context_token: &str,
+        permit: &super::outbound::OutboundPermit,
+    ) -> anyhow::Result<media::MediaApiResponse> {
+        permit.check_peer(to_user_id)?;
+        anyhow::ensure!(
+            !context_token.trim().is_empty(),
+            "微信附件发送缺少 context_token"
+        );
+        permit
+            .guard(async {
+                self.post_media_api(
+                    "ilink/bot/sendmessage",
+                    &json!({
+                        "msg": {
+                            "from_user_id": "", "to_user_id": to_user_id,
+                            "client_id": Uuid::new_v4().to_string(),
+                            "message_type": 2, "message_state": 2,
+                            "item_list": [item], "context_token": context_token
+                        },
+                        "base_info": { "channel_version": CHANNEL_VERSION }
+                    }),
+                )
+                .await
+            })
+            .await
     }
 
     async fn post_media_api(
@@ -225,13 +284,6 @@ impl WeixinClient {
             serde_json::from_slice::<media::MediaApiResponse>(&bytes)
                 .map_err(|_| anyhow::anyhow!("微信媒体 API 响应格式无效"))?
         };
-        if result.ret != 0 || result.errcode != 0 {
-            bail!(
-                "微信媒体 API 被拒绝：ret={} errcode={}",
-                result.ret,
-                result.errcode
-            );
-        }
         Ok(result)
     }
 
@@ -367,14 +419,32 @@ impl WeixinClient {
     pub async fn send_text_chunks(
         &self,
         to_user_id: &str,
-        text: &str,
+        mut text: &str,
+        context_token: &str,
+    ) -> anyhow::Result<()> {
+        self.send_remaining(to_user_id, &mut text, context_token)
+            .await
+    }
+
+    /// 只在网关确认成功后推进，失败时调用方可直接保存尚未送达的后缀。
+    pub(super) async fn send_remaining(
+        &self,
+        to_user_id: &str,
+        text: &mut &str,
         context_token: &str,
     ) -> anyhow::Result<()> {
         if context_token.trim().is_empty() {
             bail!("微信回复缺少 context_token");
         }
         for chunk in chunk_text(text, MAX_REPLY_CHARS) {
-            self.send_text(to_user_id, &chunk, context_token).await?;
+            self.send_text(
+                to_user_id,
+                &chunk,
+                context_token,
+                &Uuid::new_v4().to_string(),
+            )
+            .await?;
+            *text = &text[chunk.len()..];
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Ok(())
@@ -399,8 +469,8 @@ impl WeixinClient {
                 "获取微信输入状态配置",
             )
             .await?;
-        let result: WeixinTypingConfigResponse = serde_json::from_slice(&response)
-            .context("微信输入状态配置响应格式无效")?;
+        let result: WeixinTypingConfigResponse =
+            serde_json::from_slice(&response).context("微信输入状态配置响应格式无效")?;
         if result.ret != 0 || result.errcode != 0 {
             bail!(
                 "获取微信输入状态配置被拒绝：ret={} errcode={} {}",
@@ -423,8 +493,7 @@ impl WeixinClient {
         to_user_id: &str,
         typing_ticket: &str,
     ) -> anyhow::Result<()> {
-        self.send_typing_status(to_user_id, typing_ticket, 2)
-            .await
+        self.send_typing_status(to_user_id, typing_ticket, 2).await
     }
 
     async fn send_typing_status(
@@ -487,17 +556,18 @@ impl WeixinClient {
         Ok(bytes)
     }
 
-    async fn send_text(
+    pub(super) async fn send_text(
         &self,
         to_user_id: &str,
         text: &str,
         context_token: &str,
+        client_id: &str,
     ) -> anyhow::Result<()> {
         let request_body = json!({
             "msg": {
                 "from_user_id": "",
                 "to_user_id": to_user_id,
-                "client_id": Uuid::new_v4().to_string(),
+                "client_id": client_id,
                 "message_type": 2,
                 "message_state": 2,
                 "item_list": [{
@@ -674,7 +744,7 @@ fn random_wechat_uin() -> String {
     base64::engine::general_purpose::STANDARD.encode(number.to_string())
 }
 
-fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
+pub(super) fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
     if max_chars == 0 || text.is_empty() {
         return Vec::new();
     }

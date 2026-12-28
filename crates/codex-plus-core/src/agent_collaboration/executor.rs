@@ -15,7 +15,7 @@ use tokio::process::{Child, Command};
 #[cfg(windows)]
 use super::antigravity_windows;
 
-use super::{AgentConfig, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, QueueTurn, Store, TaskRecord};
+use super::{AgentConfig, MAX_OUTPUT_BYTES, MAX_PROMPT_BYTES, QueueTurn, Store, TaskDirectory, TaskRecord};
 use crate::gateway::store::GatewayStore;
 
 /// 排在队首（前面只剩正在运行的那个）时检查是否轮到的间隔；本进程内任务结束时会立即唤醒，不必等满。
@@ -295,6 +295,8 @@ pub fn spawn_task(store: Store, id: String) {
     let launched = Arc::new(AtomicBool::new(false));
     let retained_launched = launched.clone();
     let handle = tokio::spawn(async move {
+        // 只让本监督任务及其在途数据库操作持有存活标记。宿主和历史 JoinHandle 不占用它。
+        let store = Store::new(store.path().to_path_buf());
         if !wait_for_turn(&store, &id).await {
             return;
         }
@@ -308,13 +310,8 @@ pub fn spawn_task(store: Store, id: String) {
                 session_id: String::new(),
             },
         };
-        let _ = store.finish(
-            &id,
-            outcome.status,
-            &outcome.answer,
-            &outcome.error,
-            &outcome.session_id,
-        );
+        persist_outcome(&store, &id, outcome).await;
+        drop(store);
         // 本进程排在后面的任务立即重新检查，不必等到下一次轮询。
         queue_wakeup().notify_waiters();
     });
@@ -324,6 +321,37 @@ pub fn spawn_task(store: Store, id: String) {
         id: retained_id,
         launched: retained_launched,
     });
+}
+
+/// 终态写入可以重试，已经运行过的 CLI 不能重试。保留原答复和会话直到提交或报告失败。
+async fn persist_outcome(store: &Store, id: &str, outcome: Outcome) {
+    let outcome = Arc::new(outcome);
+    for delay_ms in [0, 100, 300, 900, 2700, 5000] {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        let task_id = id.to_owned();
+        let result = outcome.clone();
+        let saved = on_store(store, move |store| {
+            store.finish(&task_id, result.status, &result.answer, &result.error, &result.session_id)
+        }).await;
+        if saved.is_ok() {
+            return;
+        }
+    }
+    let task_id = id.to_owned();
+    let fallback = on_store(store, move |store| {
+        store.finish(
+            &task_id, "interrupted", "",
+            "CLI 已退出，但多次保存结果失败。请检查工作区中已经完成的操作，任务不会自动重跑。",
+            "",
+        )
+    }).await;
+    // 若连失败记录也写不进，监督者退出时仍会释放锁，队列可按租约恢复。
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "agent_collaboration.finish_failed",
+        json!({"taskId": id, "status": outcome.status, "interruptedSaved": fallback.is_ok()}),
+    );
 }
 
 /// 进程正在退出时提交的任务从未启动：与排队中被放弃的任务一样标记为未启动、可重新提交，
@@ -392,7 +420,7 @@ async fn check_turn(store: &Store, id: &str, peek: bool) -> anyhow::Result<Queue
         if peek && let Some(ahead) = store.peek_queue(&id)? {
             return Ok(QueueTurn::Wait { ahead });
         }
-        store.poll_queue(&id)
+        store.poll_queue_inner(&id, true)
     })
     .await
 }
@@ -462,13 +490,8 @@ struct QuestionDir(PathBuf);
 impl QuestionDir {
     fn new() -> anyhow::Result<Self> {
         let path = std::env::temp_dir().join(format!("codex-plus-question-{}", uuid::Uuid::new_v4()));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&path).context("无法创建单次问答临时目录")?;
+        crate::paths::create_private_dir(&path)
+            .context("无法创建单次问答临时目录")?;
         Ok(Self(path))
     }
 }
@@ -502,8 +525,34 @@ fn configure_question(command: &mut Command, provider: Provider, model: &str) {
     command.args(args);
 }
 
+impl TaskDirectory {
+    fn bind(&self, command: &mut Command) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let directory = self.file.try_clone()?;
+            // 只对已核验的描述符执行 fchdir，避免检查后到 exec 前再次按名称解析目录。
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fchdir(directory.as_raw_fd()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let cwd = self.path.to_str().context("工作目录必须是有效 UTF-8 路径")?;
+            Self::verified(cwd, Some(self.identity()?))?;
+            command.current_dir(&self.path);
+        }
+        Ok(())
+    }
+}
+
 async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
-    let task = store.task(id)?;
+    let (task, cwd_identity) = store.task_with_directory(id)?;
     if store.worker_should_stop(id)? {
         return Ok(stopped_outcome(
             &task.session_id,
@@ -542,18 +591,10 @@ async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
     } else {
         None
     };
-    let requested_cwd = question_dir.as_ref()
-        .map(|directory| directory.0.as_path())
-        .unwrap_or_else(|| Path::new(&task.cwd));
-    if !requested_cwd.is_absolute() {
-        bail!("协作工作目录必须是绝对路径");
-    }
-    let cwd = requested_cwd
-        .canonicalize()
-        .context("协作工作目录不存在或不可访问")?;
-    if !cwd.is_dir() {
-        bail!("协作工作目录不是文件夹");
-    }
+    let cwd = match &question_dir {
+        Some(directory) => TaskDirectory::open(&directory.0)?,
+        None => TaskDirectory::verified(&task.cwd, cwd_identity)?,
+    };
     if !task.session_id.is_empty() {
         validate_session_id(&task.session_id)?;
     }
@@ -598,8 +639,8 @@ async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
             overlay.as_deref(),
         );
     }
+    cwd.bind(&mut command)?;
     command
-        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -612,16 +653,18 @@ async fn run_task(store: &Store, id: &str) -> anyhow::Result<Outcome> {
     let child = command
         .spawn()
         .context("无法启动原生 CLI，请检查路径和执行权限")?;
+    drop(command);
+    drop(cwd);
     let runtime_limit = Duration::from_secs(u64::from(config.max_runtime_minutes) * 60);
     supervise(store, &task, provider, child, runtime_limit).await
 }
 
 // 文件存在只表示可定位；发送任务前用有超时的帮助探测确认所需协议。
-async fn check_antigravity_protocol(executable: &Path, cwd: &Path) -> anyhow::Result<()> {
+async fn check_antigravity_protocol(executable: &Path, cwd: &TaskDirectory) -> anyhow::Result<()> {
     let mut command = Command::new(executable);
+    cwd.bind(&mut command)?;
     command
         .arg("--help")
-        .current_dir(cwd)
         .stdin(Stdio::null())
         .kill_on_drop(true);
     #[cfg(windows)]
@@ -832,16 +875,11 @@ async fn supervise(
     runtime_limit: Duration,
 ) -> anyhow::Result<Outcome> {
     let mut process_group = ProcessGroup::new(&child);
+    // Windows 上为所有协作 CLI 绑定 Job Object，确保终止时清理完整子进程树；
+    // 若宿主已处于不可嵌套的 Job 中导致绑定失败，则优雅降级回普通进程终止。
     #[cfg(windows)]
-    if matches!(provider, Provider::Antigravity | Provider::WorkBuddy | Provider::Trae) {
-        match antigravity_windows::OwnedJob::attach(&child) {
-            Ok(job) => process_group.antigravity_job = Some(job),
-            Err(error) => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                return Err(error).context("无法建立 CLI 任务专属进程组，未发送提示词");
-            }
-        }
+    if let Ok(job) = antigravity_windows::OwnedJob::attach(&child) {
+        process_group.antigravity_job = Some(job);
     }
     let mut stdout = child.stdout.take().context("无法读取 CLI stdout")?;
     let mut stderr = child.stderr.take().context("无法读取 CLI stderr")?;
@@ -855,6 +893,8 @@ async fn supervise(
     let mut writer_failed = false;
     let mut state = ProtocolState::new(provider, task.session_id.clone());
     let mut pending = Vec::new();
+    let mut discarding_long_line = false;
+    let protocol_error: String;
     let mut stdout_buf = [0_u8; 8192];
     let mut stderr_buf = [0_u8; 4096];
     let mut stderr_tail = VecDeque::new();
@@ -870,6 +910,7 @@ async fn supervise(
     let mut last_touch = Instant::now();
     let mut last_progress = Instant::now() - Duration::from_secs(1);
     let mut published_progress = String::new();
+    let mut control_read_failures: u32 = 0;
 
     let timeout_message = format!(
         "任务超过 {} 分钟上限，已终止 CLI；可在协作设置中调整运行上限，并检查工作区中可能已完成的操作",
@@ -880,6 +921,13 @@ async fn supervise(
             break None;
         }
         tokio::select! {
+            // 退出通知独立于 300 ms 的控制轮询。先退出时仍要读完两个管道。
+            status = child.wait(), if exit_status.is_none() => {
+                match status {
+                    Ok(status) => exit_status = Some(status),
+                    Err(_) => break Some(("无法取得 CLI 退出状态", "failed")),
+                }
+            }
             _ = tokio::time::sleep_until(deadline) => {
                 break Some((timeout_message.as_str(), "interrupted"));
             }
@@ -901,28 +949,46 @@ async fn supervise(
                 break Some((reason, "failed"));
             }
             _ = tick.tick() => {
-                match store.worker_should_stop(&task.id) {
-                    Ok(true) => break Some(("任务已取消、Agent 已停用或协作功能已关闭；CLI 已终止", "interrupted")),
-                    Ok(false) => {}
-                    Err(_) => break Some(("无法读取协作任务控制状态，已停止 CLI", "failed")),
+                let should_stop = {
+                    let store = store.clone();
+                    let task_id = task.id.clone();
+                    tokio::task::spawn_blocking(move || store.worker_should_stop(&task_id)).await
+                };
+                match should_stop {
+                    Ok(Ok(true)) => break Some(("任务已取消、Agent 已停用或协作功能已关闭；CLI 已终止", "interrupted")),
+                    Ok(Ok(false)) => {
+                        control_read_failures = 0;
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        // 容忍最多 3 次连续瞬时 SQLite 读取失败，避免偶发 BUSY 误杀正在运行的 CLI。
+                        control_read_failures += 1;
+                        if control_read_failures > 3 {
+                            break Some(("无法读取协作任务控制状态，已停止 CLI", "failed"));
+                        }
+                    }
                 }
                 if last_touch.elapsed() >= Duration::from_secs(10) {
-                    if store.touch(&task.id).is_err() {
+                    let touch_result = {
+                        let store = store.clone();
+                        let task_id = task.id.clone();
+                        tokio::task::spawn_blocking(move || store.touch(&task_id)).await
+                    };
+                    if !matches!(touch_result, Ok(Ok(()))) {
                         break Some(("无法保存任务心跳，已停止 CLI", "failed"));
                     }
                     last_touch = Instant::now();
-                }
-                if exit_status.is_none() {
-                    match child.try_wait() {
-                        Ok(status) => exit_status = status,
-                        Err(_) => break Some(("无法取得 CLI 退出状态", "failed")),
-                    }
                 }
                 if !state.progress.is_empty()
                     && state.progress != published_progress
                     && last_progress.elapsed() >= Duration::from_millis(500)
                 {
-                    if store.update_progress(&task.id, &state.progress).is_err() {
+                    let progress_result = {
+                        let store = store.clone();
+                        let task_id = task.id.clone();
+                        let progress = state.progress.clone();
+                        tokio::task::spawn_blocking(move || store.update_progress(&task_id, &progress)).await
+                    };
+                    if !matches!(progress_result, Ok(Ok(()))) {
                         break Some(("无法保存任务进度，已停止 CLI", "failed"));
                     }
                     published_progress.clone_from(&state.progress);
@@ -934,11 +1000,6 @@ async fn supervise(
                 if !matches!(result, Ok(Ok(()))) {
                     // 子进程提前失败退出时写 stdin 常会触发 BrokenPipe：保留宽限时间把 stderr 与真实退出码读完整（#3456）。
                     writer_failed = true;
-                    if exit_status.is_none() {
-                        if let Ok(status) = child.try_wait() {
-                            exit_status = status;
-                        }
-                    }
                     early_exit_deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(2));
                 }
             }
@@ -950,34 +1011,51 @@ async fn supervise(
                 if count == 0 {
                     stdout_closed = true;
                     if !pending.is_empty() {
-                        if state.parse_line(&pending).is_err() {
-                            break Some(("CLI 输出不是有效的 NDJSON 协议", "failed"));
+                        if let Err(error) = state.parse_line(&pending) {
+                            protocol_error = protocol_failure(&error, pending.len());
+                            break Some((protocol_error.as_str(), "failed"));
                         }
                         pending.clear();
                     }
                 } else {
-                    stdout_size += count;
-                    if stdout_size > MAX_STDOUT_BYTES {
-                        break Some(("CLI 输出超过 16 MiB 限制，已停止任务", "failed"));
-                    }
-                    let mut invalid = false;
+                    let mut invalid = None;
                     for byte in &stdout_buf[..count] {
+                        if discarding_long_line {
+                            // 正在跳过一条超长的工具事件（#3958）：不缓存、不计入总量，到换行为止。
+                            discarding_long_line = *byte != b'\n';
+                            continue;
+                        }
+                        stdout_size += 1;
                         if *byte == b'\n' {
-                            if state.parse_line(&pending).is_err() {
-                                invalid = true;
+                            if let Err(error) = state.parse_line(&pending) {
+                                invalid = Some(protocol_failure(&error, pending.len()));
                                 break;
                             }
                             pending.clear();
-                        } else {
-                            pending.push(*byte);
-                            if pending.len() > MAX_LINE_BYTES {
-                                invalid = true;
+                            continue;
+                        }
+                        pending.push(*byte);
+                        if pending.len() > MAX_LINE_BYTES {
+                            if !is_oversized_tool_event(provider, &pending) {
+                                invalid = Some(
+                                    "CLI 单行输出超过 1 MiB 限制，且不是可以跳过的工具事件，已停止任务"
+                                        .to_owned(),
+                                );
                                 break;
                             }
+                            // 工具输出的内容本来就不使用：丢掉这一条，任务继续。
+                            stdout_size -= pending.len();
+                            pending.clear();
+                            discarding_long_line = true;
+                            state.progress = "已跳过一条超过 1 MiB 的工具输出，任务继续…".to_owned();
                         }
                     }
-                    if invalid {
-                        break Some(("CLI 输出无效、答案过长或单行超过 1 MiB 限制，已停止任务", "failed"));
+                    if let Some(reason) = invalid {
+                        protocol_error = reason;
+                        break Some((protocol_error.as_str(), "failed"));
+                    }
+                    if stdout_size > MAX_STDOUT_BYTES {
+                        break Some(("CLI 输出超过 16 MiB 限制，已停止任务", "failed"));
                     }
                 }
             }
@@ -1003,12 +1081,7 @@ async fn supervise(
             }
         }
         if stdout_closed && !state.succeeded && state.failure.is_none() {
-            // stdout 关闭不代表 stderr 已读完或子进程已退出；先回收退出状态并给短暂宽限读完 stderr，避免遮蔽原始诊断（#3456）。
-            if exit_status.is_none() {
-                if let Ok(status) = child.try_wait() {
-                    exit_status = status;
-                }
-            }
+            // stdout 关闭后给 stderr 和退出通知留出宽限时间，避免遮蔽原始诊断（#3456）。
             if !(exit_status.is_some() && stderr_closed) {
                 early_exit_deadline.get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(2));
             }
@@ -1024,7 +1097,7 @@ async fn supervise(
         let _ = writer.await;
     }
     if let Some((reason, status)) = stop_reason {
-        terminate(&mut child, &mut process_group).await;
+        process_group.terminate(&mut child).await.context("终止协作 CLI 失败")?;
         let error = state.failure.unwrap_or_else(|| {
             if status == "failed" {
                 format_cli_failure_error(
@@ -1155,7 +1228,7 @@ fn format_cli_failure_error(
 }
 
 /// 只管理以 process_group(0) 创建的本次任务组，不向用户现有 CLI/桌面进程发信号。
-struct ProcessGroup {
+pub(crate) struct ProcessGroup {
     #[cfg(unix)]
     id: Option<i32>,
     armed: bool,
@@ -1179,41 +1252,72 @@ impl ProcessGroup {
         }
     }
 
-    fn kill(&self) {
+    /// Hooks 试运行必须先取得整组的控制权，之后才允许命令开始执行。
+    pub(crate) fn for_hook(child: &Child) -> anyhow::Result<Self> {
+        let group = Self::new(child);
+        #[cfg(unix)]
+        anyhow::ensure!(group.id.is_some(), "无法确定试运行进程组");
+        #[cfg(windows)]
+        let group = {
+            let mut group = group;
+            let job = antigravity_windows::OwnedJob::attach(child)?;
+            job.resume_suspended(child)?;
+            group.antigravity_job = Some(job);
+            group
+        };
+        Ok(group)
+    }
+
+    fn kill(&self) -> std::io::Result<()> {
         #[cfg(windows)]
         if let Some(job) = &self.antigravity_job {
-            job.terminate();
+            job.terminate()?;
         }
         #[cfg(unix)]
-        if self.armed {
-            if let Some(id) = self.id {
-                unsafe extern "C" {
-                    fn kill(pid: i32, signal: i32) -> i32;
-                }
-                // id 来自本次已创建的独立进程组；负数只指向该组，SIGKILL=9。
-                unsafe {
-                    kill(-id, 9);
+        if self.armed && let Some(id) = self.id {
+            // SAFETY: id 来自本次已创建的独立进程组，负数只指向该组。
+            if unsafe { libc::kill(-id, libc::SIGKILL) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
                 }
             }
         }
+        Ok(())
     }
 
-    fn disarm(&mut self) {
+    pub(crate) async fn terminate(&mut self, child: &mut Child) -> std::io::Result<()> {
+        let killed = self.kill();
+        let _ = child.start_kill();
+        child.wait().await?;
+        if let Err(error) = killed {
+            // macOS 在组中只有待回收的僵尸进程时会返回 EPERM。回收后只探测
+            // 原组是否确实已经消失，仍有成员或不能确认时保留终止错误。
+            #[cfg(unix)]
+            if error.raw_os_error() == Some(libc::EPERM)
+                && let Some(id) = self.id
+                // SAFETY: 组号由本次子进程提供，信号 0 不发送实际信号。
+                && unsafe { libc::kill(-id, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                self.disarm();
+                return Ok(());
+            }
+            return Err(error);
+        }
+        self.disarm();
+        Ok(())
+    }
+
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
-        self.kill();
+        let _ = self.kill();
     }
-}
-
-async fn terminate(child: &mut Child, process_group: &mut ProcessGroup) {
-    process_group.kill();
-    let _ = child.start_kill();
-    let _ = child.wait().await;
-    process_group.disarm();
 }
 
 fn stopped_outcome(session_id: &str, reason: &str) -> Outcome {
@@ -1223,6 +1327,74 @@ fn stopped_outcome(session_id: &str, reason: &str) -> Outcome {
         error: reason.to_owned(),
         session_id: session_id.to_owned(),
     }
+}
+
+/// 协议错误的说明：保留具体原因（不是 JSON、缺字段、答案超限等）和这一行的长度，便于定位（#3958）。
+fn protocol_failure(error: &anyhow::Error, line_bytes: usize) -> String {
+    let reason = if error.is::<serde_json::Error>() || error.is::<std::str::Utf8Error>() {
+        format!("不是有效的 NDJSON（{error}）")
+    } else {
+        format!("{error:#}")
+    };
+    format!("CLI 输出处理失败：{reason}；该行 {line_bytes} 字节")
+}
+
+/// 一条超长事件的开头（已读到的前 1 MiB）能否确认它是工具事件：工具输出只影响进度显示，可以跳过；
+/// 答案、完成、失败和认不出来的事件都不能跳过，否则任务会带着缺失的结果「成功」。
+fn is_oversized_tool_event(provider: Provider, head: &[u8]) -> bool {
+    let (kind, item_kind) = event_kinds(head);
+    match provider {
+        Provider::Codex | Provider::Trae => {
+            matches!(
+                kind.as_deref(),
+                Some("item.started" | "item.updated" | "item.completed")
+            ) && item_kind.is_some_and(|item| item != "agent_message")
+        }
+        // Claude 协议里工具结果是 user 消息；最终答案只在 result 事件里。
+        Provider::Claude | Provider::WorkBuddy => kind.as_deref() == Some("user"),
+        Provider::DeepSeek | Provider::Antigravity => false,
+    }
+}
+
+/// 从不完整的 JSON 对象里取顶层 `type` 和 `item.type`；读到截断处为止，已经读出的照样返回。
+fn event_kinds(head: &[u8]) -> (Option<String>, Option<String>) {
+    use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
+
+    struct Kinds<'a> {
+        kind: &'a mut Option<String>,
+        item: Option<&'a mut Option<String>>,
+    }
+    impl<'de> DeserializeSeed<'de> for Kinds<'_> {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            deserializer.deserialize_map(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Kinds<'_> {
+        type Value = ();
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("CLI 事件对象")
+        }
+        fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                match (key.as_str(), self.item.as_deref_mut()) {
+                    ("type", _) => *self.kind = Some(map.next_value()?),
+                    ("item", Some(item)) => {
+                        map.next_value_seed(Kinds { kind: item, item: None })?
+                    }
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let (mut kind, mut item) = (None, None);
+    let _ = Kinds { kind: &mut kind, item: Some(&mut item) }
+        .deserialize(&mut serde_json::Deserializer::from_slice(head));
+    (kind, item)
 }
 
 struct ProtocolState {
@@ -1869,7 +2041,8 @@ mod tests {
                     &task,
                     provider,
                     command.spawn().unwrap(),
-                    Duration::from_secs(10),
+                    // 测试机起 Node 可能很慢；正常情况下进程一结束就返回，不会等满。
+                    Duration::from_secs(60),
                 )
                 .await
                 .unwrap();
@@ -2296,11 +2469,11 @@ mod tests {
                 &task,
                 Provider::Codex,
                 command.spawn().unwrap(),
-                Duration::from_secs(3),
+                Duration::from_secs(10),
             )
             .await
             .unwrap();
-            assert_eq!(result.status, expected);
+            assert_eq!(result.status, expected, "exit={exit}, {}", result.error);
             assert_eq!(result.session_id, "native-123");
             assert_eq!(
                 std::fs::read_to_string(directory.path().join("input.txt")).unwrap(),
@@ -2460,6 +2633,145 @@ mod tests {
             requires_approval: false,
             })
             .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_write_retries_keep_the_answer_without_relaunching_the_cli() {
+        let (directory, store, running, _) = fixture(
+            r#"/bin/cat > /dev/null
+echo started >> runs
+printf '%s\n' '{"type":"thread.started","thread_id":"session-1"}' '{"type":"item.completed","item":{"type":"agent_message","text":"saved answer"}}' '{"type":"turn.completed"}'"#,
+        );
+        store.finish(&running.id, "failed", "", "fixture", "").unwrap();
+        let task = queued_task(&store, directory.path(), "临时写入失败");
+        let next = queued_task(&store, directory.path(), "下一个");
+        let db = rusqlite::Connection::open(store.path()).unwrap();
+        db.execute_batch(
+            r#"CREATE TRIGGER block_result BEFORE UPDATE ON collaboration_state
+               WHEN instr(NEW.payload, '"status":"completed"') > 0
+               BEGIN SELECT RAISE(ABORT, 'fixture'); END;"#,
+        ).unwrap();
+        spawn_task(store.clone(), task.id.clone());
+        let runs = directory.path().join("runs");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !runs.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(store.task(&task.id).unwrap().status, "running");
+        assert!(!store.claim(&next.id).unwrap());
+        db.execute_batch("DROP TRIGGER block_result").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while store.task(&task.id).unwrap().status == "running" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        let done = store.task(&task.id).unwrap();
+        assert_eq!(done.status, "completed", "{}", done.error);
+        assert_eq!(done.answer, "saved answer");
+        assert_eq!(done.session_id, "session-1");
+        assert_eq!(std::fs::read_to_string(runs).unwrap(), "started\n");
+        assert!(store.claim(&next.id).unwrap());
+    }
+
+    #[test]
+    fn lost_supervisors_release_only_their_own_queue_slots_in_a_live_host() {
+        let (directory, store, initial) = fixture_task("codex");
+        store.finish(&initial.id, "completed", "", "", "").unwrap();
+        let running = queued_task(&store, directory.path(), "监督者已退出");
+        let waiting = queued_task(&store, directory.path(), "排队者已退出");
+        let next = queued_task(&store, directory.path(), "存活");
+        let worker = Store::new(store.path().to_owned());
+        let queued = Store::new(store.path().to_owned());
+        assert_eq!(worker.poll_queue_inner(&running.id, true).unwrap(), QueueTurn::Start);
+        assert_eq!(queued.poll_queue(&waiting.id).unwrap(), QueueTurn::Wait { ahead: 1 });
+        assert_eq!(store.poll_queue(&next.id).unwrap(), QueueTurn::Wait { ahead: 2 });
+        store.with_state(|state| {
+            for task in &mut state.tasks {
+                task.updated_at_ms = 1;
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(store.task(&running.id).unwrap().status, "running");
+        assert_eq!(store.task(&waiting.id).unwrap().status, "queued");
+        drop(worker);
+        drop(queued);
+        assert_eq!(store.task(&running.id).unwrap().status, "interrupted");
+        assert_eq!(store.task(&waiting.id).unwrap().status, "failed");
+        assert!(store.claim(&next.id).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaced_directories_are_rejected_at_approval_and_launch() {
+        let (directory, store, running, _) = fixture("echo started > ran");
+        store.finish(&running.id, "completed", "", "", "").unwrap();
+        for link in [false, true] {
+            let path = directory.path().join(format!("project-{link}"));
+            let other = directory.path().join(format!("other-{link}"));
+            std::fs::create_dir(&path).unwrap();
+            let request = super::super::TaskRequest {
+                agent_id: "codex".into(),
+                prompt: "仅允许原项目".into(),
+                cwd: path.to_string_lossy().into_owned(),
+                continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: true,
+            };
+            let approved = store.submit(request.clone()).unwrap();
+            let pending = store.submit(request.clone()).unwrap();
+            let parent = store.submit(request.clone()).unwrap();
+            store.finish(&parent.id, "completed", "done", "", "session-1").unwrap();
+            if !link {
+                // 旧记录没有目录身份，审批时要补齐，否则同名替换仍能绕过启动检查。
+                store.with_state(|state| {
+                    state.cwd_identities.remove(&approved.id);
+                    Ok(())
+                }).unwrap();
+            }
+            store.approve(&approved.id).unwrap();
+            std::fs::rename(&path, path.with_extension("moved")).unwrap();
+            if link {
+                std::fs::create_dir(&other).unwrap();
+                std::os::unix::fs::symlink(&other, &path).unwrap();
+            } else {
+                std::fs::create_dir(&path).unwrap();
+            }
+            let error = store.approve(&pending.id).unwrap_err();
+            assert!(error.to_string().contains("工作目录已变化"));
+            assert_eq!(store.task(&pending.id).unwrap().status, "awaiting_approval");
+            let mut continuation = request;
+            continuation.continue_task_id = Some(parent.id);
+            assert!(store.submit(continuation).unwrap_err().to_string().contains("工作目录"));
+            assert!(store.claim(&approved.id).unwrap());
+            let error = run_task(&store, &approved.id).await.err().unwrap();
+            assert!(error.to_string().contains("工作目录已变化"));
+            assert!(!path.join("ran").exists());
+            store.finish(&approved.id, "failed", "", "fixture", "").unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaced_directories_cannot_redirect_an_already_verified_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let original = temp.path().join("moved-project");
+        let other = temp.path().join("other");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let directory = TaskDirectory::open(&project).unwrap();
+        let mut command = Command::new("/bin/sh");
+        directory.bind(&mut command).unwrap();
+        std::fs::rename(&project, &original).unwrap();
+        std::os::unix::fs::symlink(&other, &project).unwrap();
+        let result = command.args(["-c", "echo ran > marker"]).status().await.unwrap();
+        assert!(result.success());
+        assert!(original.join("marker").is_file());
+        assert!(!other.join("marker").exists());
     }
 
     /// 进程正在退出时提交的任务没有启动：标记为未启动、可重新提交，而不是结果不确定的 interrupted。
@@ -2758,5 +3070,107 @@ mod tests {
             "未包含真实退出码：{}",
             outcome.error
         );
+    }
+
+    /// 用 Node 假 CLI 逐条输出事件：Windows 没有 /bin/sh。
+    async fn run_event_script(id: &str, script: &str) -> Outcome {
+        let (directory, store, task) = fixture_task(id);
+        let path = directory.path().join("events.cjs");
+        std::fs::write(&path, script).unwrap();
+        let mut command = Command::new("node");
+        command
+            .arg(&path)
+            .current_dir(directory.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
+        #[cfg(unix)]
+        command.process_group(0);
+        supervise(
+            &store,
+            &task,
+            Provider::from_id(id).unwrap(),
+            command.spawn().unwrap(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap()
+    }
+
+    const EVENT_SCRIPT_HEAD: &str = r#"
+process.stdin.resume();
+const big = (size) => "x".repeat(size);
+const lines = [];
+const emit = (event) => lines.push(typeof event === "string" ? event : JSON.stringify(event));
+const done = () => process.stdout.write(lines.join("\n") + "\n", () => process.exit(0));
+"#;
+
+    /// 超过 1 MiB 的工具事件跳过后继续（#3958）。紧跟在它后面的事件常与它落在同一次读取里，不能一起丢掉；
+    /// 跳过的内容也不占 16 MiB 总量。
+    #[tokio::test]
+    async fn supervise_skips_oversized_tool_event_and_keeps_task_running() {
+        let codex = format!(
+            r#"{EVENT_SCRIPT_HEAD}
+emit({{ type: "thread.started", thread_id: "sess-test" }});
+for (let index = 0; index < 9; index += 1) {{
+  emit({{ type: "item.completed", item: {{ id: `item_${{index}}`, type: "command_execution", aggregated_output: big(2 * 1024 * 1024 + index) }} }});
+}}
+// 只比上限多几个字节：越过上限、换行和后面的事件落在同一次读取里。
+const barely = (text) => JSON.stringify({{ type: "item.completed", item: {{ id: "barely", type: "command_execution", aggregated_output: text }} }});
+emit(barely(big(1024 * 1024 + 8 - barely("").length)));
+emit({{ type: "item.completed", item: {{ id: "last", type: "agent_message", text: "done" }} }});
+emit({{ type: "turn.completed" }});
+done();"#
+        );
+        let outcome = run_event_script("codex", &codex).await;
+        assert_eq!(outcome.status, "completed", "{}", outcome.error);
+        assert_eq!(outcome.answer, "done");
+
+        let claude = format!(
+            r#"{EVENT_SCRIPT_HEAD}
+emit({{ type: "system", session_id: "sess-test" }});
+emit({{ type: "user", message: {{ role: "user", content: [{{ type: "tool_result", content: big(1200000) }}] }}, session_id: "sess-test" }});
+emit({{ type: "result", subtype: "success", is_error: false, result: "done", session_id: "sess-test" }});
+done();"#
+        );
+        let outcome = run_event_script("claude", &claude).await;
+        assert_eq!(outcome.status, "completed", "{}", outcome.error);
+        assert_eq!(outcome.answer, "done");
+    }
+
+    /// 答案本身超长、不是 JSON、缺 type：任务仍失败，并各自说明原因（#3958）。
+    #[tokio::test]
+    async fn supervise_reports_distinct_protocol_failures() {
+        for (event, expected) in [
+            (r#"{ type: "item.completed", item: { type: "agent_message", text: big(1200000) } }"#, "单行输出超过 1 MiB"),
+            (r#"{ type: "item.completed", item: { type: "agent_message", text: big(300 * 1024) } }"#, "CLI 答案超过 256 KiB 限制"),
+            (r#""not json""#, "不是有效的 NDJSON"),
+            (r#"{ item: {} }"#, "CLI 事件缺少 type"),
+        ] {
+            let script = format!(
+                r#"{EVENT_SCRIPT_HEAD}
+emit({{ type: "thread.started", thread_id: "sess-test" }});
+emit({event});
+emit({{ type: "item.completed", item: {{ type: "agent_message", text: "later" }} }});
+emit({{ type: "turn.completed" }});
+done();"#
+            );
+            let outcome = run_event_script("codex", &script).await;
+            assert_eq!(outcome.status, "failed", "{expected}");
+            assert!(outcome.error.contains(expected), "{expected}：{}", outcome.error);
+        }
+    }
+
+    #[test]
+    fn oversized_event_is_only_skippable_when_its_kind_is_known() {
+        let codex = |head: &str| is_oversized_tool_event(Provider::Codex, head.as_bytes());
+        assert!(codex(r#"{"type":"item.completed","item":{"id":"1","type":"command_execution","aggregated_output":"xx"#));
+        assert!(!codex(r#"{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"xx"#));
+        assert!(!codex(r#"{"type":"item.completed","item":{"aggregated_output":"xx"#), "类型在截断之后，认不出来");
+        assert!(!codex(r#"{"type":"turn.failed","error":{"message":"xx"#));
+        assert!(!is_oversized_tool_event(Provider::Claude, br#"{"type":"result","result":"xx"#));
     }
 }

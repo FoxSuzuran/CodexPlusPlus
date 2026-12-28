@@ -40,14 +40,16 @@
     return String(editor.innerText || editor.textContent || "");
   }
 
-  function codexPlusReplaceComposerText(editor, nextText) {
+  function codexPlusReplaceComposerText(editor, nextText, { allowFallback = true } = {}) {
     if (!editor) return false;
     editor.focus();
+    if (document.activeElement !== editor && !editor.contains?.(document.activeElement)) return false;
     if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
       editor.select?.();
       if (typeof document.execCommand === "function" && document.execCommand("insertText", false, nextText)) {
         return true;
       }
+      if (!allowFallback) return false;
       editor.value = nextText;
       editor.dispatchEvent(new Event("input", { bubbles: true }));
       return true;
@@ -62,13 +64,25 @@
         return true;
       }
     }
+    if (!allowFallback) return false;
     editor.textContent = nextText;
     editor.dispatchEvent(new Event("input", { bubbles: true }));
     return true;
   }
 
+  function codexPlusPromptComposerTarget(editor) {
+    if (!editor?.isConnected || (document.activeElement !== editor && !editor.contains?.(document.activeElement))
+        || !visibleElement(editor) || typeof codexPlusComposerTarget !== "function") return null;
+    const target = codexPlusComposerTarget(editor);
+    if (!target || (target.threadId && !target.hostId)) return null;
+    if (typeof codexPlusDictationEditor === "function" && codexPlusDictationEditor(target.root) !== editor) return null;
+    return target;
+  }
+
   async function codexPlusEnhanceCurrentComposerPrompt(editor) {
     if (codexPlusEnhancePending) return;
+    const target = codexPlusPromptComposerTarget(editor);
+    if (!target) return;
     const original = codexPlusReadComposerText(editor);
     const draft = original.trim();
     if (!draft) {
@@ -77,6 +91,7 @@
       }
       return;
     }
+    const owner = window.__codexPlusComposerHelpersCleanup;
     codexPlusEnhancePending = true;
     const revision = codexPlusComposerRevision;
     const href = window.location?.href;
@@ -84,12 +99,23 @@
     try {
       const locale = (typeof codexPlusUiIsEnglish === "function" && codexPlusUiIsEnglish()) ? "en" : "zh";
       const result = await postJson("/prompt/enhance", { prompt: draft, locale });
-      if (!editor.isConnected || href !== window.location?.href || revision !== codexPlusComposerRevision
-          || codexPlusFindComposerEditor(document.activeElement) !== editor || codexPlusReadComposerText(editor) !== original) return;
       if (result?.status !== "ok" || !result?.enhanced) {
         throw new Error(result?.message || _composerHelperL("提示词增强失败", "Failed to enhance prompt"));
       }
-      codexPlusReplaceComposerText(editor, String(result.enhanced));
+      if (owner !== window.__codexPlusComposerHelpersCleanup) return;
+      const enhanced = String(result.enhanced);
+      const current = codexPlusPromptComposerTarget(editor);
+      if (revision !== codexPlusComposerRevision || !current || current.root !== target.root || current.threadId !== target.threadId
+        || current.hostId !== target.hostId || window.location.href !== href
+        || codexPlusReadComposerText(editor) !== original) {
+        showToast(_composerHelperL("输入框已变化，可复制增强后的提示词", "The composer changed. Copy the enhanced prompt instead."), {
+          actionLabel: _composerHelperL("复制", "Copy"),
+          durationMs: 15000,
+          onAction: () => navigator.clipboard.writeText(enhanced),
+        });
+        return;
+      }
+      codexPlusReplaceComposerText(editor, enhanced);
       if (typeof showToast === "function") {
         showToast(_composerHelperL("提示词已增强（可按撤销键恢复原文）", "Prompt enhanced (Undo restores original)"));
       }
@@ -145,19 +171,23 @@
     const before = String(node.textContent || "").slice(0, selection.anchorOffset);
     const match = before.match(/(?:^|\s)\/([a-zA-Z0-9._-]{0,48})$/);
     if (!match) return null;
-    return { query: match[1] || "", replaceLen: (match[1] || "").length + 1 };
+    return { query: match[1], node, from: selection.anchorOffset - match[1].length - 1, to: selection.anchorOffset };
   }
 
-  function codexPlusInsertSkillTrigger(editor, skillId, replaceLen) {
+  function codexPlusInsertSkillTrigger(editor, skillId, expected, token, startHref) {
+    if (token !== codexPlusSlashBarSyncToken) return;
+    const active = codexPlusFindComposerEditor(document.activeElement);
+    const current = active === editor && editor.isConnected && codexPlusSlashSkillsBarEnabled()
+      && String(window.location?.href || "") === startHref && codexPlusSlashQueryBeforeCaret(editor);
     codexPlusHideSlashSkillsBar();
-    editor.focus();
+    if (!current || current.node !== expected.node || current.from !== expected.from
+        || current.to !== expected.to || current.query !== expected.query) return;
     const selection = window.getSelection?.();
-    if (selection && typeof selection.modify === "function") {
-      for (let i = 0; i < replaceLen; i += 1) {
-        selection.modify("extend", "backward", "character");
-      }
+    if (typeof selection?.setBaseAndExtent !== "function") return;
+    selection.setBaseAndExtent(current.node, current.from, current.node, current.to);
+    if (!document.execCommand?.("insertText", false, `$${skillId} `)) {
+      selection.collapse(current.node, current.to);
     }
-    document.execCommand?.("insertText", false, `$${skillId} `);
   }
 
   async function codexPlusSyncSlashSkillsBar(editor) {
@@ -234,39 +264,34 @@
       btn.style.cssText = "cursor:pointer;border:0;border-radius:6px;padding:3px 8px;background:var(--color-token-list-hover-background,rgba(255,255,255,.08));color:inherit;font:inherit";
       btn.addEventListener("mousedown", (event) => {
         event.preventDefault();
-        const active = codexPlusActiveSlashEditor();
-        const current = active && codexPlusSlashQueryBeforeCaret(active);
-        if (!current || token !== codexPlusSlashBarSyncToken || current.query !== latestFound.query) {
-          codexPlusHideSlashSkillsBar();
-          return;
-        }
-        codexPlusInsertSkillTrigger(active, skill.id, current.replaceLen);
+        codexPlusInsertSkillTrigger(editor, skill.id, latestFound, token, startHref);
       });
       bar.appendChild(btn);
     }
   }
 
   function codexPlusSubscribeComposerEvent(event, handler) {
-    if (typeof codexPlusExtensionListeners === "undefined" || !codexPlusExtensionListeners) return;
+    if (typeof codexPlusExtensionListeners === "undefined" || !codexPlusExtensionListeners) return () => {};
     let bucket = codexPlusExtensionListeners.get(event);
     if (!bucket) {
       bucket = new Set();
       codexPlusExtensionListeners.set(event, bucket);
     }
-    bucket.add({ scriptKey: "builtin:composer-helpers", handler });
+    const entry = { scriptKey: "builtin:composer-helpers", handler };
+    bucket.add(entry);
+    return () => {
+      bucket.delete(entry);
+      if (!bucket.size) codexPlusExtensionListeners.delete(event);
+    };
   }
 
   function installCodexPlusComposerHelpers() {
-    window.__codexPlusComposerHelpersCleanup?.();
-    const controller = new AbortController();
-    const capture = { capture: true, signal: controller.signal };
-    window.__codexPlusComposerHelpersCleanup = () => {
-      controller.abort();
-      codexPlusComposerSessionChanged();
-    };
-    window.__codexPlusComposerSessionChanged = codexPlusComposerSessionChanged;
+    try {
+      window.__codexPlusComposerHelpersCleanup?.();
+    } catch {}
+    let focusOutTimer = null;
     // 在 window 捕获阶段拦截 Mod+Shift+E，避免 Codex 在 document 捕获阶段截走按键。
-    window.addEventListener("keydown", (event) => {
+    const onKeyDown = (event) => {
       if (event.isComposing) return;
       if (event.key === "Escape" || (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey)) {
         codexPlusHideSlashSkillsBar();
@@ -277,32 +302,38 @@
         : (event.ctrlKey && !event.metaKey);
       if (mod && event.shiftKey && !event.altKey && String(event.key || "").toLowerCase() === "e") {
         const editor = codexPlusFindComposerEditor(event.target || document.activeElement);
-        if (!editor) return;
+        if (!codexPlusPromptComposerTarget(editor)) return;
         event.preventDefault();
         event.stopPropagation();
         void codexPlusEnhanceCurrentComposerPrompt(editor);
       }
-    }, capture);
-    document.addEventListener("input", (event) => {
+    };
+    const onInput = (event) => {
+      if (!codexPlusSlashSkillsBarEnabled()) {
+        codexPlusHideSlashSkillsBar();
+        return;
+      }
       const editor = codexPlusFindComposerEditor(event.target);
       if (!editor || event.isComposing) {
         codexPlusHideSlashSkillsBar();
         return;
       }
       void codexPlusSyncSlashSkillsBar(editor);
-    }, capture);
-    document.addEventListener("focusin", () => {
+    };
+    const onFocusIn = () => {
       if (!codexPlusActiveSlashEditor()) codexPlusHideSlashSkillsBar();
-    }, capture);
-    document.addEventListener("focusout", () => {
+    };
+    const onFocusOut = () => {
+      if (focusOutTimer !== null) window.clearTimeout(focusOutTimer);
       const token = codexPlusSlashBarSyncToken;
-      window.setTimeout(() => {
-        if (controller.signal.aborted || token !== codexPlusSlashBarSyncToken) return;
+      focusOutTimer = window.setTimeout(() => {
+        focusOutTimer = null;
+        if (token !== codexPlusSlashBarSyncToken) return;
         const editor = codexPlusActiveSlashEditor();
         if (!editor || !codexPlusSlashQueryBeforeCaret(editor)) codexPlusHideSlashSkillsBar();
       }, 150);
-    }, capture);
-    window.addEventListener("pointerdown", (event) => {
+    };
+    const onPointerDown = (event) => {
       const bar = document.getElementById(codexPlusComposerSlashPanelId);
       const editor = codexPlusActiveSlashEditor();
       if (!bar && !editor) return;
@@ -312,27 +343,80 @@
       if (!inBar && !inEditor) {
         codexPlusHideSlashSkillsBar();
       }
-    }, capture);
-    window.addEventListener("popstate", codexPlusComposerSessionChanged, capture);
-    window.addEventListener("hashchange", codexPlusComposerSessionChanged, capture);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("input", onInput, true);
+    document.addEventListener("focusin", onFocusIn, true);
+    document.addEventListener("focusout", onFocusOut, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("popstate", codexPlusComposerSessionChanged);
+    window.addEventListener("hashchange", codexPlusComposerSessionChanged);
+
+    const historyPatches = [];
+    window.__codexPlusComposerHistoryCallback = codexPlusComposerSessionChanged;
     if (window.history && !window.__codexPlusComposerHistoryPatched) {
       window.__codexPlusComposerHistoryPatched = true;
       for (const method of ["pushState", "replaceState"]) {
         const original = window.history[method];
         if (typeof original !== "function") continue;
-        window.history[method] = function (...args) {
+        const wrapper = function (...args) {
           const href = window.location?.href;
           const result = original.apply(this, args);
-          if (href !== window.location?.href) window.__codexPlusComposerSessionChanged?.();
+          try {
+            if (href !== window.location?.href) window.__codexPlusComposerHistoryCallback?.();
+          } catch {}
           return result;
         };
+        window.history[method] = wrapper;
+        historyPatches.push({ method, original, wrapper });
       }
     }
-    codexPlusSubscribeComposerEvent("sessionContext/changed", codexPlusComposerSessionChanged);
+
     const syncSettings = () => {
       if (!codexPlusSlashSkillsBarEnabled()) codexPlusHideSlashSkillsBar();
     };
-    codexPlusSubscribeComposerEvent("settings/changed", syncSettings);
-    codexPlusSubscribeComposerEvent("settings/loaded", syncSettings);
+    const unsubscribers = [
+      codexPlusSubscribeComposerEvent("sessionContext/changed", codexPlusComposerSessionChanged),
+      codexPlusSubscribeComposerEvent("settings/changed", syncSettings),
+      codexPlusSubscribeComposerEvent("settings/loaded", syncSettings),
+    ];
+
+    const cleanup = () => {
+      if (focusOutTimer !== null) {
+        window.clearTimeout(focusOutTimer);
+        focusOutTimer = null;
+      }
+      window.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("input", onInput, true);
+      document.removeEventListener("focusin", onFocusIn, true);
+      document.removeEventListener("focusout", onFocusOut, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("popstate", codexPlusComposerSessionChanged);
+      window.removeEventListener("hashchange", codexPlusComposerSessionChanged);
+      for (const unsubscribe of unsubscribers.splice(0)) {
+        try { unsubscribe(); } catch {}
+      }
+      if (window.__codexPlusComposerHistoryCallback === codexPlusComposerSessionChanged) {
+        window.__codexPlusComposerHistoryCallback = null;
+      }
+      if (historyPatches.length) {
+        let allRestored = true;
+        for (const { method, original, wrapper } of historyPatches) {
+          if (window.history && window.history[method] === wrapper) {
+            window.history[method] = original;
+          } else {
+            allRestored = false;
+          }
+        }
+        if (allRestored) {
+          window.__codexPlusComposerHistoryPatched = false;
+        }
+      }
+      codexPlusHideSlashSkillsBar();
+      if (window.__codexPlusComposerHelpersCleanup === cleanup) {
+        window.__codexPlusComposerHelpersCleanup = null;
+      }
+    };
+    window.__codexPlusComposerHelpersCleanup = cleanup;
   }
   installCodexPlusComposerHelpers();

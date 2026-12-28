@@ -78,11 +78,11 @@ Friendly link: <a href="https://linux.do">LINUX DO</a>
 | Routing, accounts and keys | Groups run in order, rotate, by weight, quota first, speed first, or manually, with optional conversation stickiness, and you can see how each request was routed; several accounts or keys per provider (new) with their own assignment mode, 429 cooldown, quota cooldown, 401 disable, and 5xx circuit breaking; optional per-key RPM and concurrency limits |
 | Subscriptions and relays | Sign in to ChatGPT, ChatGPT API, GitHub Copilot, and SuperGrok and see remaining quota, a quota timeline, and reset cards; sub2api / new-api relays are detected with their multiplier and balance; Gemini upstreams are supported |
 | Usage and request log | Daily cost, tokens, cache hits, and calls broken down by agent, provider, or model, plus hourly usage, a heatmap, and subscription quota trends; every request with status, retries, time to first token, tokens, cache, estimated cost, and the failure reason |
-| Direct mode | Official login, official login plus API, pure API, and Failover / Model aggregation providers; Responses / Chat Completions; model tests, Provider Doctor, third-party and deep-link imports. **Codex sign-in identity** picks a ChatGPT account, a virtual account (API key with ChatGPT-only entries), or no sign-in |
+| Direct mode | Official login, official login plus API, pure API, and Failover / Model aggregation providers; Responses / Chat Completions; model tests, Provider Doctor, third-party and deep-link imports. **Codex sign-in identity** picks a ChatGPT account or Pure API; with Pure API you can turn on **Unlock more entries** to open ChatGPT-only entries with an API key |
 | Models and context | Per-model context windows, prices, and reasoning levels; `model_catalog_json`; per-provider proxies; image generation models per agent |
 | Computer Use sharing | Expose the Computer Use and Chrome browser control built into the Codex desktop app (ChatGPT.app) over MCP to Claude Code, BaoCode, Antigravity, Claude Desktop, Codex CLI, DeepSeek Harness, ZCode, WorkBuddy, and Devin, with a selectable approval policy (macOS) |
 | Claude Desktop | Full-feature mode launches the official Claude through the local service with Chinese UI, dictation, Cowork, and page extensions; or use a patched copy. The official app's files stay untouched |
-| Session management | Codex, Claude Code, and Grok sessions in one list; bulk deletion with undo, Markdown export, project move, thread IDs, opt-in [turn rewind](docs/turn-rewind.md), and side chats saved as ordinary conversations |
+| Session management | View Codex, Claude Code, OpenCode, and Grok sessions together. OpenCode sessions are read-only and include a copyable resume command. Codex supports bulk deletion with undo, Markdown export, project moves, thread IDs, opt-in [turn rewind](docs/turn-rewind.md), and side chats saved as ordinary conversations. |
 | Codex multi-launch | Start an isolated Codex instance per provider identity, each with its own config, sessions, and user data directory; restart or stop each one individually |
 | Sub-agent collaboration | Delegate in natural language from a Codex chat to Codex CLI, DeepSeek Harness (dsh), Claude Code, or Google Antigravity (`agy`) and receive results in the same chat; tasks for a busy agent run concurrently up to a limit, then queue |
 | Codex enhancements | Built-in extensions switched on Codex's own **Codex++** settings page: plugin marketplace and model whitelist handling, session actions, paste fix, dictation with a global hotkey, native composer predictions, conversation width and scroll restore, native Fast unlock, Goals, next-step suggestions, skins, and image overlays |
@@ -250,9 +250,11 @@ Availability, speed improvements, and pricing depend on the provider. Enabling t
 
 ## Updates and Packages
 
-Codex++ publishes installers through GitHub Releases. Windows builds an NSIS installer, while macOS builds one universal DMG for Intel and Apple Silicon Macs. Each package contains one application executable.
+Codex++ publishes Windows installers and portable ZIP archives through GitHub Releases. The macOS universal DMG supports Intel and Apple Silicon Macs.
 
-When a new version is found, Codex++ downloads the installer in the background and shows its progress in a card at the bottom of the sidebar; nothing is installed until you click **Install**. You can also check for updates under **Settings → Version & updates**. Older macOS two-app versions require the manual migration described above.
+Installed copies can download updates in the background. The sidebar shows progress. Click **Install** to apply the update or check for updates under **Settings → Version & updates**. Older macOS two-app versions require the manual migration described above.
+
+For portable Windows copies, click **Open release page** and download the ZIP ending in `windows-x64.zip` or `windows-arm64.zip` for your device. Quit Codex++ from the system tray and extract the archive over the current folder.
 
 ## Data Locations
 
@@ -265,6 +267,12 @@ When a new version is found, Codex++ downloads the installer in the background a
 `~/.codex` above refers to the Codex home directory: it follows the `CODEX_HOME` environment variable when set, and defaults to `.codex` under the user profile otherwise.
 
 ## FAQ
+
+**Can signing in to several ChatGPT accounts lead to restrictions?**
+
+The number of accounts saved on this device alone cannot predict whether OpenAI will restrict an account. Use only accounts assigned to you, follow your organization’s rules, keep credentials private, and avoid rotating accounts to bypass service limits.
+
+To stop at a subscription’s configured cap, choose **Stop requests** under **ChatGPT subscription quota → When cap is reached** for that provider. Auto groups also stop checking later members at that point. If you receive a warning, follow the review or appeal instructions in OpenAI’s notice. [Account sharing policy](https://help.openai.com/en/articles/10471989-openai-account-sharing-policy) · [Terms of Use](https://openai.com/policies/terms-of-use/) · [Account warnings and appeals](https://help.openai.com/en/articles/10562188-openai-account-warnings-safety-suspensions-and-closures)
 
 **Where can I see remaining usage and organize local sessions?**
 

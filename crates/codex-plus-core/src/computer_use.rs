@@ -568,6 +568,7 @@ impl RuntimeLocation {
         env
     }
 
+    #[cfg(test)]
     fn self_command(&self) -> String {
         self_command_or(Some(self))
     }
@@ -844,7 +845,8 @@ fn ensure_asset(relative: &str, source: &str) -> anyhow::Result<PathBuf> {
         .map(|existing| existing == source)
         .unwrap_or(false);
     if !unchanged {
-        fs::write(&path, source).with_context(|| format!("无法写入 {}", path.display()))?;
+        crate::settings::atomic_write(&path, source.as_bytes())
+            .with_context(|| format!("无法写入 {}", path.display()))?;
     }
     Ok(path)
 }
@@ -857,6 +859,7 @@ pub fn locate_claude_runtime() -> anyhow::Result<Option<ClaudeRuntimeLocation>> 
 
 /// 按给定自定义路径（为空则自动探测本机 Claude.app）定位 Claude Computer Use 运行时。
 pub fn locate_claude_runtime_with(custom_path: &str) -> anyhow::Result<Option<ClaudeRuntimeLocation>> {
+    let auto_discovered = custom_path.trim().is_empty();
     let Some((source_path, swift_dir, native_dir, app_version)) =
         locate_claude_addons(custom_path)
     else {
@@ -865,7 +868,7 @@ pub fn locate_claude_runtime_with(custom_path: &str) -> anyhow::Result<Option<Cl
     let Some((node, electron_run_as_node)) = locate_claude_node() else {
         return Ok(None);
     };
-    let helper_path = locate_claude_helper(&source_path, &swift_dir)
+    let helper_path = locate_claude_helper(&source_path, &swift_dir, auto_discovered)
         .map(|path| path.to_string_lossy().into_owned());
     Ok(Some(ClaudeRuntimeLocation {
         source_path: source_path.to_string_lossy().into_owned(),
@@ -878,15 +881,105 @@ pub fn locate_claude_runtime_with(custom_path: &str) -> anyhow::Result<Option<Cl
     }))
 }
 
-fn locate_claude_helper(source_path: &Path, swift_dir: &Path) -> Option<PathBuf> {
-    let candidates = [
+#[cfg(target_os = "macos")]
+const ANTHROPIC_TEAM_ID: &str = "Q6L2SF6YDW";
+
+/// 路径存在且自身不是符号链接（防止把 `.app` / `.node` / helper 劫持到不可信位置）。
+fn is_non_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink())
+}
+
+/// 路径是普通文件且不是符号链接。
+fn is_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+/// 自动发现（Spotlight `mdfind`）得到的 `.app` 路径必须落在可信安装目录（`/Applications` 或 `~/Applications`），
+/// 排除 `Downloads` / `Desktop` / `tmp` 等不可信位置，且不接受符号链接或 `..` 遍历。
+fn is_trusted_auto_discovered_app_path(path: &Path, home: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    if path.extension().and_then(|ext| ext.to_str()) != Some("app") {
+        return false;
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let user_apps = home.join("Applications");
+    let in_trusted_root =
+        path.starts_with(Path::new("/Applications")) || path.starts_with(&user_apps);
+    if !in_trusted_root {
+        return false;
+    }
+    is_non_symlink_path(path)
+}
+
+/// 在 macOS 上严格校验自动发现的 Claude.app / `.node` / `app-cu-helper` 代码签名与 Anthropic TeamIdentifier。
+#[cfg(target_os = "macos")]
+fn verify_anthropic_code_signature(path: &Path) -> bool {
+    if !is_non_symlink_path(path) {
+        return false;
+    }
+    let verified = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !verified {
+        return false;
+    }
+    let Ok(output) = Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=2"])
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let expected = format!("TeamIdentifier={ANTHROPIC_TEAM_ID}");
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .any(|line| line.trim() == expected)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_anthropic_code_signature(path: &Path) -> bool {
+    is_non_symlink_path(path)
+}
+
+fn locate_claude_helper(
+    source_path: &Path,
+    swift_dir: &Path,
+    require_signature: bool,
+) -> Option<PathBuf> {
+    let local_candidates = [
         source_path.join("Contents/Helpers/app-cu-helper"),
         source_path.join("Helpers/app-cu-helper"),
         source_path.join("app-cu-helper"),
         swift_dir.join("app-cu-helper"),
-        PathBuf::from("/Applications/Claude.app/Contents/Helpers/app-cu-helper"),
     ];
-    candidates.into_iter().find(|path| path.is_file())
+    for path in local_candidates {
+        if is_non_symlink_file(&path)
+            && (!require_signature || verify_anthropic_code_signature(&path))
+        {
+            return Some(path);
+        }
+    }
+    let system_fallback = PathBuf::from("/Applications/Claude.app/Contents/Helpers/app-cu-helper");
+    if is_non_symlink_file(&system_fallback) && verify_anthropic_code_signature(&system_fallback) {
+        return Some(system_fallback);
+    }
+    None
 }
 
 fn claude_runtime_hint(custom_path: &str) -> String {
@@ -914,6 +1007,9 @@ fn claude_runtime_hint(custom_path: &str) -> String {
 /// 2. `app.asar.unpacked` 或 `node_modules` 目录
 /// 3. 扁平提取目录（直接包含 `computer_use.node` 和 `claude-native-binding.node`）
 fn resolve_claude_addons(root: &Path) -> Option<(PathBuf, PathBuf, PathBuf, Option<String>)> {
+    if !is_non_symlink_path(root) {
+        return None;
+    }
     let pairs = [
         (
             root.join("Contents/Resources/app.asar.unpacked/node_modules/@ant/claude-swift/build/Release"),
@@ -930,8 +1026,8 @@ fn resolve_claude_addons(root: &Path) -> Option<(PathBuf, PathBuf, PathBuf, Opti
         (root.to_path_buf(), root.to_path_buf()),
     ];
     for (swift_dir, native_dir) in pairs {
-        if swift_dir.join("computer_use.node").is_file()
-            && native_dir.join("claude-native-binding.node").is_file()
+        if is_non_symlink_file(&swift_dir.join("computer_use.node"))
+            && is_non_symlink_file(&native_dir.join("claude-native-binding.node"))
         {
             let version = read_bundle_version(root);
             return Some((root.to_path_buf(), swift_dir, native_dir, version));
@@ -947,17 +1043,22 @@ fn locate_claude_addons(custom_path: &str) -> Option<(PathBuf, PathBuf, PathBuf,
         return resolve_claude_addons(&expanded);
     }
     for candidate in candidate_claude_app_paths() {
-        if let Some(found) = resolve_claude_addons(&candidate) {
-            return Some(found);
+        if let Some((src, swift_dir, native_dir, version)) = resolve_claude_addons(&candidate)
+            && verify_anthropic_code_signature(&src)
+            && verify_anthropic_code_signature(&swift_dir.join("computer_use.node"))
+            && verify_anthropic_code_signature(&native_dir.join("claude-native-binding.node"))
+        {
+            return Some((src, swift_dir, native_dir, version));
         }
     }
     None
 }
 
 fn candidate_claude_app_paths() -> Vec<PathBuf> {
+    let home = home_dir();
     let mut paths = vec![
         PathBuf::from("/Applications/Claude.app"),
-        home_dir().join("Applications/Claude.app"),
+        home.join("Applications/Claude.app"),
     ];
     if let Ok(output) = Command::new("mdfind")
         .arg("kMDItemCFBundleIdentifier == \"com.anthropic.claudefordesktop\"")
@@ -967,8 +1068,10 @@ fn candidate_claude_app_paths() -> Vec<PathBuf> {
     {
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let line = line.trim();
-            if line.ends_with(".app") {
-                paths.push(PathBuf::from(line));
+            let candidate = PathBuf::from(line);
+            if is_trusted_auto_discovered_app_path(&candidate, &home) && !paths.contains(&candidate)
+            {
+                paths.push(candidate);
             }
         }
     }
@@ -1051,21 +1154,25 @@ fn candidate_app_paths() -> Vec<PathBuf> {
         PathBuf::from("/Applications/ChatGPT.app"),
         PathBuf::from("/Applications/Codex.app"),
     ];
-    if let Some(home) = crate::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) {
+    let home = crate::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    if let Some(home) = &home {
         paths.push(home.join("Applications/ChatGPT.app"));
         paths.push(home.join("Applications/Codex.app"));
     }
-    // Spotlight 兜底：应用可能被改过名字或装在非标准位置。
-    if let Ok(output) = Command::new("mdfind")
-        .arg("kMDItemCFBundleIdentifier == \"com.openai.chat\"")
-        .stderr(Stdio::null())
-        .output()
+    // Spotlight 兜底：仅接受可信安装目录（/Applications、~/Applications），忽略 Downloads/Desktop/tmp 等。
+    if let Some(home) = &home
+        && let Ok(output) = Command::new("mdfind")
+            .arg("kMDItemCFBundleIdentifier == \"com.openai.chat\"")
+            .stderr(Stdio::null())
+            .output()
         && output.status.success()
     {
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let line = line.trim();
-            if line.ends_with(".app") {
-                paths.push(PathBuf::from(line));
+            let candidate = PathBuf::from(line);
+            if is_trusted_auto_discovered_app_path(&candidate, home) && !paths.contains(&candidate)
+            {
+                paths.push(candidate);
             }
         }
     }
@@ -1290,6 +1397,47 @@ fn config_paths(target: Target) -> Vec<PathBuf> {
         Target::Antigravity => vec![antigravity_config_path()],
         Target::AntigravityBaoCode => vec![baocode_agy_config_path()],
         Target::AntigravityT3Code => t3_antigravity_config_paths(),
+    }
+}
+
+/// 回合钩子和浏览器 MCP 分别写在两个文件中。重试前要核对上次接入或移除的结果仍然有效。
+pub struct TurnHookTarget {
+    pub path: PathBuf,
+    mcp_config: PathBuf,
+    events: &'static [&'static str],
+}
+
+impl TurnHookTarget {
+    pub fn builtin(target: Target) -> Option<Self> {
+        use crate::claude_hooks;
+        let (path, events) = match target {
+            Target::ClaudeCode => (claude_hooks::claude_settings_path(), &claude_hooks::CLAUDE_EVENTS[..]),
+            Target::BaoCode => (claude_hooks::baocode_settings_path(), &claude_hooks::CLAUDE_EVENTS[..]),
+            Target::Devin => (claude_hooks::devin_settings_path(), &claude_hooks::DEVIN_EVENTS[..]),
+            _ => return None,
+        };
+        Some(Self { path, mcp_config: config_paths(target).into_iter().next()?, events })
+    }
+
+    pub fn custom(custom: &CustomTarget) -> Option<Self> {
+        Some(Self {
+            path: custom.claude_settings_path()?,
+            mcp_config: custom.config_path(),
+            events: &crate::claude_hooks::CLAUDE_EVENTS,
+        })
+    }
+
+    pub fn update(&self, install: bool) -> anyhow::Result<crate::claude_hooks::HookReceipt> {
+        with_lock(|| {
+            let registered = read_json_entry(&self.mcp_config, &["mcpServers"], BROWSER_SERVER_ID)?
+                .is_some_and(|entry| looks_like_ours(BROWSER_SERVER_ID, &entry, None));
+            ensure!(registered == install, "浏览器 MCP 接入状态已变化，请刷新后重试");
+            if install {
+                crate::claude_hooks::install_events_at(&self.path, self.events)
+            } else {
+                crate::claude_hooks::uninstall_at(&self.path)
+            }
+        })
     }
 }
 
@@ -1792,7 +1940,7 @@ fn status_at(
                         Ok(Some(existing)) if entry_matches(&existing, expected) => {
                             registered += 1
                         }
-                        Ok(Some(existing)) if looks_like_ours(&existing, codex_runtime) => {
+                        Ok(Some(existing)) if looks_like_ours(id, &existing, codex_runtime) => {
                             registered += 1;
                             stale += 1;
                         }
@@ -1811,7 +1959,8 @@ fn status_at(
             if let Some(failure) = failure {
                 (false, "foreign", failure)
             } else if let Some(foreign) = foreign {
-                (false, "foreign", foreign)
+                // 混合配置可以撤掉我们自己的条目，但同名冲突解除前不能继续接入。
+                (registered > 0, "foreign", foreign)
             } else if registered == 0 {
                 let mut message = "尚未接入".to_string();
                 // WorkBuddy 只在 mcp.json 不存在时写入示例服务器；由我们先建文件就不会再种。
@@ -1872,7 +2021,7 @@ fn status_at(
         && matches!(state, "registered" | "needs_update")
         && let Ok(Some(existing)) =
             read_json_entry(&claude_code_config_path(), &["mcpServers"], SERVER_ID)
-        && looks_like_ours(&existing, codex_runtime)
+        && looks_like_ours(SERVER_ID, &existing, codex_runtime)
     {
         message.push_str("；Claude Code 也已接入，Devin 会同时导入 ~/.claude.json 里的同名条目");
     }
@@ -1930,17 +2079,8 @@ fn install_at(
         | Target::Antigravity
         | Target::AntigravityBaoCode
         | Target::AntigravityT3Code => {
-            let key_path = target.json_key_path().unwrap_or(&["mcpServers"]);
-            let mut changed = false;
-            let mut backup: Option<PathBuf> = None;
-            for path in config_paths {
-                let receipt = install_json_entry_with(path, key_path, runtime, target)?;
-                changed |= receipt.changed;
-                if backup.is_none() {
-                    backup = receipt.backup_path.map(PathBuf::from);
-                }
-            }
-            receipt(target, changed, backup)
+            let result = update_json_entries(target, config_paths, JsonAction::Install(runtime))?;
+            receipt(target, result.changed, result.backup_path)
         }
         Target::Codex => bail!("{CODEX_NOT_INSTALLABLE}"),
         Target::Dsh => {
@@ -1973,17 +2113,8 @@ fn uninstall_at(target: Target, config_paths: &[PathBuf]) -> anyhow::Result<Inst
         | Target::Antigravity
         | Target::AntigravityBaoCode
         | Target::AntigravityT3Code => {
-            let key_path = target.json_key_path().unwrap_or(&["mcpServers"]);
-            let mut changed = false;
-            let mut backup: Option<PathBuf> = None;
-            for path in config_paths {
-                let receipt = uninstall_json_entry(path, key_path, target)?;
-                changed |= receipt.changed;
-                if backup.is_none() {
-                    backup = receipt.backup_path.map(PathBuf::from);
-                }
-            }
-            receipt(target, changed, backup)
+            let result = update_json_entries(target, config_paths, JsonAction::Uninstall)?;
+            receipt(target, result.changed, result.backup_path)
         }
         Target::Codex => uninstall_codex_entry(&config_paths[0], target),
         Target::Dsh => {
@@ -2021,76 +2152,146 @@ fn servers_at<'a>(
     Ok(node)
 }
 
-#[cfg(test)]
-fn install_json_entry(
-    path: &Path,
-    key_path: &[&str],
-    runtime: &RuntimeLocation,
-    target: Target,
-) -> anyhow::Result<InstallReceipt> {
-    install_json_entry_with(path, key_path, Some(runtime), target)
+#[derive(Clone, Copy)]
+enum JsonAction<'a> {
+    Install(Option<&'a RuntimeLocation>),
+    Uninstall,
 }
 
-fn install_json_entry_with(
-    path: &Path,
-    key_path: &[&str],
-    runtime: Option<&RuntimeLocation>,
-    target: Target,
-) -> anyhow::Result<InstallReceipt> {
-    let before = read_text(path)?;
-    let mut root = parse_json_object(before.as_deref().unwrap_or("{}"), path)?;
-    let servers = servers_at(&mut root, key_path, path)?;
+struct JsonEdit {
+    path: PathBuf,
+    before: Option<String>,
+    rendered: String,
+    backup: Option<PathBuf>,
+}
 
-    // CU 与浏览器是两个独立的 server，各自判定、各自写；只改自己那条。
-    let mut changed = false;
-    for (id, expected) in managed_entries(runtime) {
-        if let Some(existing) = servers.get(id) {
-            ensure!(
-                looks_like_ours(existing, runtime),
-                "{} 里已有同名 {} 且不是本功能写入的，未覆盖",
-                path.display(),
-                id
-            );
-            if entry_matches(existing, &expected) {
-                continue;
+#[derive(Debug)]
+struct JsonChanges {
+    changed: bool,
+    backup_path: Option<PathBuf>,
+}
+
+/// 按实际目标排序、去重并锁定整个批次。先读完所有配置并核对归属，之后才允许写盘。
+fn update_json_entries(
+    target: Target,
+    config_paths: &[PathBuf],
+    action: JsonAction<'_>,
+) -> anyhow::Result<JsonChanges> {
+    let key_path = target.json_key_path().context("此目标没有 JSON 配置")?;
+    let mut paths = std::collections::BTreeSet::new();
+    for path in config_paths {
+        let linked = crate::settings::resolve_symlink_target(path);
+        let path = linked.as_deref().unwrap_or(path);
+        let resolved = match path.canonicalize() {
+            Ok(resolved) => resolved,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(!path.is_symlink(), "{} 的链接目标不存在", path.display());
+                if matches!(action, JsonAction::Uninstall) {
+                    continue;
+                }
+                let parent = path.parent().context("配置文件缺少父目录")?;
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("无法创建目录 {}", parent.display()))?;
+                parent.canonicalize()?.join(path.file_name().context("配置文件名为空")?)
+            }
+            Err(error) => return Err(error).with_context(|| format!("无法定位 {}", path.display())),
+        };
+        paths.insert(resolved);
+    }
+    // 配置可以是链接，不同扩展名的真实文件也可能共用同一把 json.lock。
+    let lock_paths: std::collections::BTreeSet<_> =
+        paths.iter().map(|path| path.with_extension("json")).collect();
+    let _locks = lock_paths.iter()
+        .map(|path| crate::settings::lock_json_file(path))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut edits = Vec::new();
+    for path in paths {
+        let before = read_text(&path)?;
+        let mut root = parse_json_object(before.as_deref().unwrap_or_default(), &path)?;
+        let servers = servers_at(&mut root, key_path, &path)?;
+        let mut changed = false;
+        match action {
+            JsonAction::Install(runtime) => {
+                for (id, expected) in managed_entries(runtime) {
+                    if let Some(existing) = servers.get(id) {
+                        ensure!(
+                            looks_like_ours(id, existing, runtime),
+                            "{} 里已有同名 {} 且不是本功能写入的，未覆盖",
+                            path.display(), id
+                        );
+                        if entry_matches(existing, &expected) {
+                            continue;
+                        }
+                    }
+                    servers.insert(id.to_string(), expected);
+                    changed = true;
+                }
+            }
+            JsonAction::Uninstall => {
+                for id in [SERVER_ID, BROWSER_SERVER_ID] {
+                    if servers.get(id).is_some_and(|entry| looks_like_ours(id, entry, None)) {
+                        servers.remove(id);
+                        changed = true;
+                    }
+                }
             }
         }
-        servers.insert(id.to_string(), expected);
-        changed = true;
-    }
-    if !changed {
-        return receipt(target, false, None);
-    }
-    let rendered = format!("{}\n", serde_json::to_string_pretty(&root)?);
-    let backup = write_with_backup(path, before.as_deref(), &rendered)?;
-    receipt(target, true, backup)
-}
-
-fn uninstall_json_entry(
-    path: &Path,
-    key_path: &[&str],
-    target: Target,
-) -> anyhow::Result<InstallReceipt> {
-    let Some(before) = read_text(path)? else {
-        return receipt(target, false, None);
-    };
-    let mut root = parse_json_object(&before, path)?;
-    let mut removed = false;
-    let mut node = Some(&mut root);
-    for key in key_path {
-        node = node.and_then(|map| map.get_mut(*key)).and_then(Value::as_object_mut);
-    }
-    if let Some(servers) = node {
-        for id in [SERVER_ID, BROWSER_SERVER_ID] {
-            removed |= servers.remove(id).is_some();
+        if changed {
+            let rendered = format!("{}\n", serde_json::to_string_pretty(&root)?);
+            ensure!(rendered.len() as u64 <= MAX_CONFIG_BYTES, "{} 写入后将超过 8 MB", path.display());
+            edits.push(JsonEdit { path, before, rendered, backup: None });
         }
     }
-    if !removed {
-        return receipt(target, false, None);
+    commit_json_edits(&mut edits)?;
+    Ok(JsonChanges {
+        changed: !edits.is_empty(),
+        backup_path: edits.into_iter().find_map(|edit| edit.backup),
+    })
+}
+
+fn commit_json_edits(edits: &mut [JsonEdit]) -> anyhow::Result<()> {
+    for index in 0..edits.len() {
+        let edit = &mut edits[index];
+        // 预检已解析到最终路径，不能让后来出现的链接把本次写入重定向到其它配置。
+        let result = if edit.path.is_symlink() {
+            Err(anyhow::anyhow!("{} 在写入期间变成了链接，未覆盖", edit.path.display()))
+        } else {
+            write_with_backup(&edit.path, edit.before.as_deref(), &edit.rendered)
+        };
+        match result {
+            Ok(backup) => edit.backup = backup,
+            Err(error) => {
+                let mut pending = Vec::new();
+                for previous in edits[..index].iter().rev() {
+                    if let Err(reason) = rollback_json_edit(previous) {
+                        let source = previous.backup.as_ref()
+                            .map(|path| format!("备份 {}", path.display()))
+                            .unwrap_or_else(|| "原文件不存在".to_string());
+                        pending.push(format!("{}（{source}，{reason}）", previous.path.display()));
+                    }
+                }
+                if !pending.is_empty() {
+                    bail!("{error:#}。未能恢复以下配置：{}", pending.join("、"));
+                }
+                return Err(error);
+            }
+        }
     }
-    let rendered = format!("{}\n", serde_json::to_string_pretty(&root)?);
-    let backup = write_with_backup(path, Some(&before), &rendered)?;
-    receipt(target, true, backup)
+    Ok(())
+}
+
+fn rollback_json_edit(edit: &JsonEdit) -> anyhow::Result<()> {
+    // 其他工具可能在两次写入之间又改过该文件，只撤回仍是本次结果的版本。
+    ensure!(
+        !edit.path.is_symlink() && read_text(&edit.path)?.as_deref() == Some(&edit.rendered),
+        "配置已再次变化"
+    );
+    if let Some(original) = &edit.before {
+        crate::settings::atomic_write(&edit.path, original.as_bytes())?;
+    } else {
+        fs::remove_file(&edit.path)?;
+    }
+    Ok(())
 }
 
 fn uninstall_codex_entry(path: &Path, target: Target) -> anyhow::Result<InstallReceipt> {
@@ -2708,9 +2909,9 @@ fn send_json(stdin: &mut Option<ChildStdin>, value: &Value) -> anyhow::Result<()
 
 /// 结束整个进程组：cua-repl 的孙进程（node_repl）不会随父进程退出。
 fn kill_tree(child: &mut Child) {
-    let pid = child.id();
     #[cfg(unix)]
     {
+        let pid = child.id();
         let _ = Command::new("/bin/kill")
             .arg("-9")
             .arg(format!("-{pid}"))
@@ -2726,7 +2927,7 @@ fn kill_tree(child: &mut Child) {
 // 配置读写
 // ---------------------------------------------------------------------------
 
-fn with_lock<T>(run: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+pub(crate) fn with_lock<T>(run: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     let path = lock_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("无法创建目录 {}", parent.display()))?;
@@ -2783,38 +2984,55 @@ pub(crate) fn write_with_backup(
     before: Option<&str>,
     contents: &str,
 ) -> anyhow::Result<Option<PathBuf>> {
-    let mut backup_path = None;
-    if let Some(previous) = before {
-        // 其他程序不一定遵守本锁：读后变化就拒绝提交，不能覆盖用户的新配置。
-        let current = read_text(path)?;
-        if current.as_deref() != Some(previous) {
-            bail!("{} 在写入期间被其他程序修改，未覆盖", path.display());
-        }
-        backup_path = Some(backup(path, previous)?);
+    // 写入后仍须能被 read_text 读取；格式化和新增条目都可能使原本合规的文件超限。
+    ensure!(
+        contents.len() as u64 <= MAX_CONFIG_BYTES,
+        "{} 写入后将超过 8 MB",
+        path.display()
+    );
+    // 其他程序不一定遵守本锁：也要检查原本不存在、预检后才被创建的文件。
+    if read_text(path)?.as_deref() != before {
+        bail!("{} 在写入期间被其他程序修改，未覆盖", path.display());
     }
+    let backup_path = before.map(|previous| backup(path, previous)).transpose()?;
     crate::settings::atomic_write_with(path, |file| file.write_all(contents.as_bytes()))
         .with_context(|| format!("无法保存 {}", path.display()))?;
     Ok(backup_path)
 }
 
 fn backup(path: &Path, contents: &str) -> anyhow::Result<PathBuf> {
-    let stamp = SystemTime::now()
+    let mut stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_secs())
-        .unwrap_or(0);
+        .unwrap_or_default().as_nanos() as u64;
     // 用「原文件名 + 后缀」而不是换扩展名：`.claude.json` 换扩展会变成 `.claude.backup-…`，
     // 用户按文件名找不到备份。
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config".to_string());
-    let backup_path = path.with_file_name(format!("{file_name}.codex-plus-backup-{stamp}"));
-    // 同一秒里连着保存两次：留第一份（改动前的原样）。直接覆盖写又不截断，会留下旧内容的尾巴。
-    if backup_path.exists() {
-        return Ok(backup_path);
+    // 每次实际改动都要能找回紧邻的原文；同一时刻也不得复用已有备份或跟随同名链接。
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    let mut file = open_private(&backup_path)?;
-    file.write_all(contents.as_bytes())?;
+    let (backup_path, mut file) = loop {
+        let backup_path = path.with_file_name(format!("{file_name}.codex-plus-backup-{stamp}"));
+        match options.open(&backup_path) {
+            Ok(file) => break (backup_path, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                stamp = stamp.checked_add(1).context("无法分配备份名称")?;
+            }
+            Err(error) => return Err(error).with_context(|| format!("无法备份 {}", path.display())),
+        }
+    };
+    if let Err(error) = file.write_all(contents.as_bytes()).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&backup_path);
+        return Err(error).with_context(|| format!("无法备份 {}", path.display()));
+    }
     prune_backups(path);
     Ok(backup_path)
 }
@@ -2834,8 +3052,12 @@ fn prune_backups(path: &Path) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(suffix) = name.strip_prefix(&pattern) {
-            let stamp = suffix.parse::<u64>().unwrap_or(0);
+        // 只轮转 backup() 生成的原名 + 十进制时间戳，保留用户另存的说明文件和链接。
+        if let Some(suffix) = name.strip_prefix(&pattern)
+            && let Ok(stamp) = suffix.parse::<u64>()
+            && suffix == stamp.to_string()
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
             items.push((stamp, entry.path()));
         }
     }
@@ -2854,11 +3076,16 @@ fn read_json_entry(
         return Ok(None);
     };
     let root = parse_json_object(&text, path)?;
-    let mut node = Some(&root);
+    let mut node = &root;
     for key in key_path {
-        node = node.and_then(|map| map.get(*key)).and_then(Value::as_object);
+        let Some(value) = node.get(*key) else {
+            return Ok(None);
+        };
+        node = value.as_object().with_context(|| {
+            format!("{} 的 {} 不是对象，未修改", path.display(), key_path.join("."))
+        })?;
     }
-    Ok(node.and_then(|servers| servers.get(server_id)).cloned())
+    Ok(node.get(server_id).cloned())
 }
 
 /// 客户端会重写配置（Claude Desktop 会把 `type` 之类规范化掉），
@@ -2876,26 +3103,34 @@ fn env_of(entry: &Value) -> Option<&Value> {
         .and_then(|env| env.get(crate::paths::STATE_DIR_ENV))
 }
 
-fn looks_like_ours(entry: &Value, runtime: Option<&RuntimeLocation>) -> bool {
-    let command = entry
-        .get("command")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let first_arg = entry
-        .get("args")
-        .and_then(Value::as_array)
-        .and_then(|items| items.first())
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    // CU 与浏览器是两个条目，都算本功能写入的。
-    if first_arg == "--codex-plus-cu-mcp" || first_arg == "--codex-plus-browser-mcp" {
+fn looks_like_ours(id: &str, entry: &Value, runtime: Option<&RuntimeLocation>) -> bool {
+    let Some(command) = entry.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some([Value::String(arg)]) = entry.get("args").and_then(Value::as_array).map(Vec::as_slice)
+    else {
+        return false;
+    };
+    // 逐项校验服务名、代理命令及对应的启动参数；只占用了名字的外部服务不能移除。
+    if matches!((id, arg.as_str()),
+        (SERVER_ID, "--codex-plus-cu-mcp") | (BROWSER_SERVER_ID, "--codex-plus-browser-mcp")
+    ) {
         return command == self_command_or(runtime) || is_codex_plus_binary(command);
     }
-    // 兼容早期直连 cua-repl 的写法：升级后仍能识别成自己的条目并改写。
-    if let Some(runtime) = runtime {
-        return command == runtime.node && first_arg == runtime.cua_repl;
+    // 早期的桌面操控直接启动随应用分发的 cua-repl；卸载时原运行时可能已经不在。
+    if id != SERVER_ID {
+        return false;
     }
-    false
+    if runtime.is_some_and(|r| command == r.node && arg == &r.cua_repl) {
+        return true;
+    }
+    let command = command.replace('\\', "/");
+    let Some(root) = command.strip_suffix("/cua_node/bin/node") else {
+        return false;
+    };
+    arg.replace('\\', "/")
+        .strip_suffix("/cua_node/lib/node_modules/@oai/cua-repl/bin/cua-repl.mjs")
+        == Some(root)
 }
 
 /// 同一份配置可能在 debug / release / 安装位置之间被复用：只认「是不是
@@ -2907,7 +3142,7 @@ fn is_codex_plus_binary(command: &str) -> bool {
         .map(|name| {
             let lower = name.to_string_lossy().to_lowercase();
             let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-            stem.starts_with("codexplusplus") || stem.starts_with("codex-plus-plus")
+            matches!(stem, "codexplusplus" | "codex-plus-plus")
         })
         .unwrap_or(false)
 }
@@ -2962,6 +3197,26 @@ fn codex_entry_looks_like_ours(entry: &toml_edit::Item) -> bool {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn mcp_backup_rotation_only_prunes_canonical_timestamps() {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join("claude.json");
+        let path = |suffix: &str| dir.path().join(format!("claude.json.codex-plus-backup-{suffix}"));
+        let custom = ["2026-before-upgrade.json", "000123", "+123", "18446744073709551616"];
+        for suffix in custom {
+            fs::write(path(suffix), "saved").unwrap();
+        }
+        for index in 0..=MAX_BACKUPS {
+            fs::write(path(&(1700000000 + index).to_string()), "managed").unwrap();
+        }
+        prune_backups(&config);
+        assert!(!path("1700000000").exists());
+        assert!(path("1700000001").exists());
+        for suffix in custom {
+            assert_eq!(fs::read_to_string(path(suffix)).unwrap(), "saved");
+        }
+    }
 
     #[test]
     fn non_macos_reports_unsupported_instead_of_missing_runtime() {
@@ -3085,6 +3340,20 @@ mod tests {
         }
     }
 
+    fn install_json_entry(
+        path: &Path, key_path: &[&str], runtime: &RuntimeLocation, target: Target,
+    ) -> anyhow::Result<JsonChanges> {
+        assert_eq!(target.json_key_path(), Some(key_path));
+        update_json_entries(target, &[path.to_owned()], JsonAction::Install(Some(runtime)))
+    }
+
+    fn uninstall_json_entry(
+        path: &Path, key_path: &[&str], target: Target,
+    ) -> anyhow::Result<JsonChanges> {
+        assert_eq!(target.json_key_path(), Some(key_path));
+        update_json_entries(target, &[path.to_owned()], JsonAction::Uninstall)
+    }
+
     #[test]
     fn install_and_uninstall_claude_json() {
         let temp = TempDir::new().unwrap();
@@ -3170,6 +3439,9 @@ mod tests {
         let path = temp.path().join("config.json");
         fs::write(&path, "{\"mcp\": \"disabled\"}").unwrap();
         let runtime = sample_runtime(temp.path());
+        let status = status_at(Target::Zcode, std::slice::from_ref(&path), true, CuPackage::Codex, Some(&runtime), None);
+        assert_eq!(status.state, "foreign");
+        assert!(!status.registered);
         assert!(install_json_entry(&path, &["mcp", "servers"], &runtime, Target::Zcode).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"mcp\": \"disabled\"}");
     }
@@ -3249,6 +3521,126 @@ mod tests {
         assert!(error.to_string().contains("同名"));
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("/other/node"));
+    }
+
+    #[test]
+    fn json_uninstall_preserves_foreign_and_mixed_custom_entries() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("custom.json");
+        let paths = std::slice::from_ref(&path);
+        let target = Target::ClaudeCode;
+        let mut doc = json!({"mcpServers":{
+            SERVER_ID: {"command":"third-party", "args":["--codex-plus-cu-mcp"]},
+            BROWSER_SERVER_ID: {"command":"/old/CodexPlusPlus-other", "args":["--codex-plus-browser-mcp"]},
+            "keep": {"command":"user"},
+        }});
+        let original = serde_json::to_vec(&doc).unwrap();
+        fs::write(&path, &original).unwrap();
+        assert!(update_json_entries(target, paths, JsonAction::Install(None)).is_err());
+        let removed = update_json_entries(target, paths, JsonAction::Uninstall).unwrap();
+        assert!(!removed.changed);
+        assert!(removed.backup_path.is_none());
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        doc["mcpServers"][SERVER_ID] = json!({"command":"/old/CodexPlusPlus", "args":["--codex-plus-cu-mcp"]});
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let state = status_at(target, paths, true, CuPackage::Claude, None, None);
+        assert!(state.registered);
+        assert_eq!(state.state, "foreign");
+        let removed = update_json_entries(target, paths, JsonAction::Uninstall).unwrap();
+        assert!(removed.changed);
+        doc["mcpServers"].as_object_mut().unwrap().remove(SERVER_ID);
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(), doc);
+        assert!(!update_json_entries(target, paths, JsonAction::Uninstall).unwrap().changed);
+    }
+
+    #[test]
+    fn json_ownership_requires_the_matching_binary_and_complete_argument_list() {
+        let proxy = json!({"command":"/old/CodexPlusPlus", "args":["--codex-plus-cu-mcp"]});
+        assert!(looks_like_ours(SERVER_ID, &proxy, None));
+        assert!(!looks_like_ours(BROWSER_SERVER_ID, &proxy, None));
+        let extended = json!({"command":"/old/CodexPlusPlus", "args":["--codex-plus-cu-mcp", "user"]});
+        assert!(!looks_like_ours(SERVER_ID, &extended, None));
+        let mut legacy = json!({
+            "command":"/old/cua_node/bin/node",
+            "args":["/old/cua_node/lib/node_modules/@oai/cua-repl/bin/cua-repl.mjs"],
+        });
+        assert!(looks_like_ours(SERVER_ID, &legacy, None));
+        assert!(!looks_like_ours(BROWSER_SERVER_ID, &legacy, None));
+        legacy["command"] = json!("/other/cua_node/bin/node");
+        assert!(!looks_like_ours(SERVER_ID, &legacy, None));
+    }
+
+    #[test]
+    fn json_batch_preflights_all_desktop_files_before_install_and_uninstall() {
+        let dir = TempDir::new().unwrap();
+        let paths = [dir.path().join("a.json"), dir.path().join("b.json")];
+        let target = Target::ClaudeDesktop;
+        let install = JsonAction::Install(None);
+        let foreign = br#"{"mcpServers":{"codex-plus-browser":{"command":"other"}}}"#;
+        fs::write(&paths[0], b"{}").unwrap();
+        fs::write(&paths[1], foreign).unwrap();
+        assert!(update_json_entries(target, &paths, install).is_err());
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"{}");
+        assert_eq!(fs::read(&paths[1]).unwrap(), foreign);
+        fs::write(&paths[1], b"{}").unwrap();
+        assert!(update_json_entries(target, &paths, install).unwrap().changed);
+        let installed = fs::read(&paths[0]).unwrap();
+        assert_eq!(fs::read(&paths[1]).unwrap(), installed);
+        fs::write(&paths[1], b"{").unwrap();
+        assert!(update_json_entries(target, &paths, JsonAction::Uninstall).is_err());
+        assert_eq!(fs::read(&paths[0]).unwrap(), installed);
+        assert_eq!(fs::read(&paths[1]).unwrap(), b"{");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_batch_locks_each_destination_once_and_preserves_links() {
+        let dir = TempDir::new().unwrap();
+        let first = dir.path().join("mcp.json");
+        let second = dir.path().join("mcp.custom");
+        let link = dir.path().join("alias.json");
+        fs::write(&first, b"{}").unwrap();
+        fs::write(&second, b"{}").unwrap();
+        std::os::unix::fs::symlink("mcp.json", &link).unwrap();
+        let paths = [first.clone(), link.clone(), second.clone()];
+        let target = Target::ClaudeDesktop;
+        let installed = update_json_entries(target, &paths, JsonAction::Install(None)).unwrap();
+        assert!(installed.changed);
+        assert!(link.is_symlink());
+        assert_eq!(fs::read(&first).unwrap(), fs::read(&second).unwrap());
+        let copies = fs::read_dir(dir.path()).unwrap().flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains("codex-plus-backup-"))
+            .count();
+        assert_eq!(copies, 2);
+        assert!(update_json_entries(target, &paths, JsonAction::Uninstall).unwrap().changed);
+        assert!(link.is_symlink());
+        for path in paths {
+            let document: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(document["mcpServers"], json!({}));
+        }
+    }
+
+    #[test]
+    fn json_batch_rolls_back_previous_writes_if_a_later_file_appears() {
+        let dir = TempDir::new().unwrap();
+        let mut edits = ["existing", "created", "conflict"].map(|name| JsonEdit {
+            path: dir.path().join(format!("{name}.json")),
+            before: None,
+            rendered: "{\"updated\":true}".into(),
+            backup: None,
+        });
+        let original = "\u{feff}{ \"custom\": 1 }\n";
+        fs::write(&edits[0].path, original).unwrap();
+        edits[0].before = Some(original.to_owned());
+        fs::write(&edits[2].path, "external").unwrap();
+        assert!(commit_json_edits(&mut edits).is_err());
+        assert_eq!(fs::read_to_string(&edits[0].path).unwrap(), original);
+        assert!(!edits[1].path.exists());
+        assert_eq!(fs::read_to_string(&edits[2].path).unwrap(), "external");
+        fs::write(&edits[0].path, "changed elsewhere").unwrap();
+        assert!(rollback_json_edit(&edits[0]).is_err());
+        assert_eq!(fs::read_to_string(&edits[0].path).unwrap(), "changed elsewhere");
     }
 
     #[test]
@@ -3606,7 +3998,9 @@ mod tests {
         );
         assert_eq!(before.state, "missing");
 
-        let receipt = install_json_entry_with(&file, &["mcpServers"], None, Target::ClaudeCode).unwrap();
+        let receipt = update_json_entries(
+            Target::ClaudeCode, std::slice::from_ref(&file), JsonAction::Install(None),
+        ).unwrap();
         assert!(receipt.changed);
 
         let after = status_at(

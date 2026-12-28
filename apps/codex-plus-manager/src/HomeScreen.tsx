@@ -6,7 +6,7 @@ import {
 } from "lucide-react";
 import { AgentGlyph, useGatewayPayload, useTodayUsage } from "./hub-shared";
 import { ClaudeAutoTakeoverRow } from "./ClaudeAutoTakeover";
-import { costText, formatTokens, providerEnabled } from "./gateway-model";
+import { costText, formatTokens, providerEnabled, type UsageRange } from "./gateway-model";
 import { t, tf } from "@/i18n";
 import { CxSection, CxStatusIcon } from "./cx-layout";
 import type { Actions, AutoTakeoverResult, ToolEntry } from "./app-types";
@@ -33,7 +33,7 @@ export function HomeScreen({
   codexRunning: boolean;
   launchPending: boolean;
   onLaunchCodex: () => void;
-  onNavigate: (route: Route) => void;
+  onNavigate: (route: Route, usageRange?: UsageRange) => void;
   onOpenAgent: (agent: ToolId, destination?: Route) => void;
   autoTakeover: AutoTakeoverResult | null;
   /** 设置还没读到时为 null，开关先禁用。 */
@@ -41,7 +41,7 @@ export function HomeScreen({
   watcherEnabled: boolean | null;
 }) {
   const gateway = useGatewayPayload(10_000);
-  const usage = useTodayUsage();
+  const { summary: usage } = useTodayUsage();
   const connected = new Set((gateway?.agents ?? []).filter((agent) => agent.enabled).map((agent) => agent.agent as string));
   const gatewayInUse = connected.size > 0;
   const pool = gateway?.pool ?? [];
@@ -302,7 +302,7 @@ export function HomeScreen({
       </CxSection>
 
       <div className="home-metrics" role="region" aria-label={t("快捷概览")}>
-        <button className="home-metric" onClick={() => onNavigate("gatewayUsage")} type="button">
+        <button className="home-metric" onClick={() => onNavigate("gatewayUsage", "today")} type="button">
           <span className="home-metric-head">
             <span>{t("今日用量")}</span>
             <ChevronRight aria-hidden="true" />

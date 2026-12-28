@@ -7,9 +7,11 @@ import { sameLocalSessionFilter } from "./management-model.ts";
 import { classifyCodexExitNotice } from "./launch-status.ts";
 import { parse } from "@babel/parser";
 import { transformSync } from "esbuild";
-import { mergeRotatedAuthContents, rebaseSettingsEdits } from "./settings-rebase.ts";
+import { rebaseSettingsReceipt, rebaseSettingsEdits } from "./settings-rebase.ts";
+import { hasUpdateAsset, updateAssetKey } from "./update-notification.ts";
+import { readAppComponentSource } from "./app-source.test-helper.ts";
 
-const source = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+const source = readAppComponentSource();
 const ast = parse(source, { sourceType: "module", plugins: ["typescript", "jsx"] });
 
 function expression(predicate: (node: any) => boolean): string {
@@ -47,9 +49,9 @@ function settingsContext() {
   const changes: unknown[] = [];
   const ref = { current: { dirty: true, form: draft, saved } };
   return { ref, saved, draft, changes, context: {
-    settingsDraftRef: ref,
+    settingsDraftRef: ref, settingsRequestSeqRef: { current: 0 }, settingsForm: draft,
     settingsRef: { current: { settings: saved } },
-    mergeRotatedAuthContents, rebaseSettingsEdits,
+    rebaseSettingsReceipt, rebaseSettingsEdits,
     normalizeSettings: (value: unknown) => value,
     webSearchSettingsValidationMessage: () => "", webSearchSettingsIssue: () => null,
     backendSettingsEqual: (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right),
@@ -80,14 +82,16 @@ for (const status of ["failed", "exception"]) {
 test("a successful settings save preserves edits made while writing", async () => {
   const h = settingsContext();
   let complete!: (result: unknown) => void;
-  const save = action("saveSettingsValue", { ...h.context, call: () => new Promise((resolve) => { complete = resolve; }) });
+  const acceptSavedSettings = action("acceptSavedSettings", h.context);
+  const save = action("saveSettingsValue", { ...h.context, acceptSavedSettings, call: () => new Promise((resolve) => { complete = resolve; }) });
   const operation = save(h.draft);
   const newerDraft = { value: "newer draft" };
   h.ref.current.form = newerDraft;
   complete({ status: "ok", settings: h.draft });
   assert.equal(await operation, h.draft);
   assert.deepEqual({ ...h.ref.current.form }, newerDraft);
-  assert.equal(h.ref.current.saved, h.draft);
+  assert.equal((h.changes[0] as { settings: unknown }).settings, h.draft);
+  assert.deepEqual({ ...(h.changes[1] as Function)(newerDraft) }, newerDraft);
   assert.equal(h.ref.current.dirty, true);
   assert.equal(h.changes.length, 2, "the new draft and saved baseline are published together");
 });
@@ -182,7 +186,8 @@ test("late session-page results cannot replace a newer page or start fallback pa
   const requests: Array<{ offset: number; resolve: (value: unknown) => void }> = [];
   const pages: number[] = [];
   const refresh = action("refreshLocalSessions", {
-    localSessionRequest: { current: 0 }, sameLocalSessionFilter,
+    localSessionRequest: { current: 0 }, sameLocalSessionFilter, pendingSessionSearch: { current: false },
+    sessionsVisibleRef: { current: true }, setSessionReadError() {},
     localSessionFilter: { current: { query: "", archived: false } },
     run: (task: () => unknown) => task(),
     call: (_: string, args: { request: { offset: number } }) => new Promise((resolve) => requests.push({ offset: args.request.offset, resolve })),
@@ -227,7 +232,7 @@ test("updater displays real progress, unknown totals and writing stages, then re
   let cleared = 0;
   const update = action("performUpdate", {
     updateInstallProgress: progress, updateInstallPending: { current: false },
-    releaseOf: action("releaseOf", {}), updateDownloadPromise: { current: null },
+    releaseOf: action("releaseOf", { hasUpdateAsset }), updateDownloads: { current: new Map() }, updateAssetKey,
     update: { latestVersion: "v1.11.0", assetName: "update.exe", assetUrl: "https://example.test/update.exe" },
     setUpdateInstallProgress: (next: any) => { progress = typeof next === "function" ? next(progress) : next; },
     window: { setTimeout: () => 1, clearTimeout: () => cleared++ },
@@ -258,7 +263,7 @@ test("updater listener failure clears pending state and allows a retry", async (
   const pending = { current: false };
   const update = action("performUpdate", {
     updateInstallProgress: progress, updateInstallPending: pending,
-    releaseOf: action("releaseOf", {}), updateDownloadPromise: { current: null },
+    releaseOf: action("releaseOf", { hasUpdateAsset }), updateDownloads: { current: new Map() }, updateAssetKey,
     update: { latestVersion: "v1.11.0", assetName: "update.exe", assetUrl: "https://example.test/update.exe" },
     setUpdateInstallProgress: (next: any) => { progress = next; },
     window: { setTimeout: () => 1, clearTimeout: () => {} },
@@ -361,7 +366,7 @@ test("concurrent overview requests share one health check", async () => {
   });
   const first = refresh(true);
   const second = refresh(true);
-  finish({ latest_launch: { status: "running" } });
+  finish({ status: "ok", latest_launch: { status: "running" } });
   await Promise.all([first, second]);
   assert.equal(calls, 1);
   assert.equal(updates.length, 1);

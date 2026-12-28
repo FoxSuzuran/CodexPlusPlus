@@ -165,14 +165,14 @@
       "group": "input",
       "control": "bool",
       "title": "原生输入预测（实验）",
-      "description": "实验功能，默认关闭。在 Codex 原生输入框显示下一句灰字预测，按 Tab 接受为可编辑草稿，不会自动发送。仅对使用 API Key / 自定义供应商的本机对话生效；每个回合结束都会用当前供应商额外请求一次，消耗该供应商额度。ChatGPT 登录与远程 / SSH / 云端对话保持原样。重新启动 Codex 后生效。",
+      "description": "实验功能，默认关闭。开启客户端的建议显示偏好后，按 Tab 可将灰字填入可编辑草稿。仅适用于使用 API Key / 自定义供应商的本机对话。混合登录需为当前会话使用的自定义 Responses 供应商配置独立认证。每次自动预测会消耗一次该供应商的请求额度。重新启动 Codex 后生效。",
       "surfaces": [
         "codex"
       ],
       "restart": true,
       "titleEn": "Native composer predictions (experimental)",
-      "descriptionEn": "Experimental, off by default. Shows a gray next-message prediction in the native Codex composer; press Tab to accept it as an editable draft. It is never sent automatically. Only applies to local conversations using an API key or custom provider; every finished turn makes one extra request to the current provider and consumes its quota. ChatGPT sign-in and remote, SSH or cloud conversations are unchanged. Restart Codex to apply.",
-      "descriptionTw": "實驗功能，預設關閉。在 Codex 原生輸入框顯示下一句灰字預測，按 Tab 接受為可編輯草稿，不會自動傳送。僅對使用 API Key / 自訂供應商的本機對話生效；每個回合結束都會用當前供應商額外請求一次，消耗該供應商額度。ChatGPT 登入與遠端 / SSH / 雲端對話保持原樣。重新啟動 Codex 後生效。"
+      "descriptionEn": "Experimental, off by default. Enable suggestions in Codex and press Tab to accept a prediction as an editable draft. Supports local conversations with an API key or a custom provider. With ChatGPT sign-in, the conversation must use a custom Responses provider with separate credentials. Each prediction consumes one request from that provider’s quota. Restart Codex to apply.",
+      "descriptionTw": "實驗功能，預設關閉。開啟用戶端的建議顯示偏好後，按 Tab 可將灰字填入可編輯草稿。僅適用於使用 API Key / 自訂供應商的本機對話。混合登入需為目前對話使用的自訂 Responses 供應商設定獨立驗證。每次自動預測會消耗一次該供應商的請求額度。重新啟動 Codex 後生效。"
     },
     {
       "key": "codexAppThirdPartyReasoningCollapse",
@@ -365,7 +365,7 @@
       "group": "appearance",
       "control": "select",
       "title": "Codex 界面语言",
-      "description": "选择 Codex App 的界面语言：不修改保持现状；跟随系统按系统语言显示；简体中文 / 繁体中文强制使用对应语言包，避免 Statsig/VPN 不通时回退英文。需重启 Codex 才能完整生效。",
+      "description": "Codex 更新后变成英文、在 Codex 设置里也切不回中文时，在这里选简体中文或繁体中文。「不修改」由 Codex 自己决定，「跟随系统」按系统语言显示。改完从 Codex++ 重启 Codex 生效。",
       "surfaces": [
         "codex"
       ],
@@ -393,8 +393,8 @@
         }
       ],
       "titleEn": "Codex UI Language",
-      "descriptionEn": "Choose the Codex app UI language: leave it untouched, follow the system language, or force the Simplified / Traditional Chinese locale pack so the UI does not fall back to English when Statsig or the VPN is unreachable. Fully applies after restarting Codex.",
-      "descriptionTw": "選擇 Codex App 的介面語言：不修改保持現狀；跟隨系統按系統語言顯示；簡體中文 / 繁體中文強制使用對應語言包，避免 Statsig/VPN 不通時回退英文。需重啟 Codex 才能完整生效。"
+      "descriptionEn": "If Codex switched to English after an update and its own settings cannot switch it back, choose Simplified or Traditional Chinese here. \"Don't change\" leaves it to Codex; \"Follow system\" uses your system language. Restart Codex from Codex++ to apply.",
+      "descriptionTw": "Codex 更新後變成英文、在 Codex 設定裡也切不回中文時，在這裡選簡體中文或繁體中文。「不修改」由 Codex 自己決定，「跟隨系統」按系統語言顯示。改完從 Codex++ 重新啟動 Codex 生效。"
     },
     {
       "key": "codexAppCapacityAutoRetry",
@@ -425,6 +425,20 @@
       "titleEn": "Auto-retry on capacity errors",
       "descriptionEn": "Automatically clicks Retry when the selected model is at capacity. Codex only auto-retries four times on its own, spaced by a 10/30/120/300 second countdown, and then leaves a manual button; when enabled, Codex++ takes over immediately without waiting for that countdown.",
       "descriptionTw": "模型容量不足（Selected model is at capacity）時自動點「重試」。Codex 原生只會自動重試 4 次且帶 10/30/120/300 秒倒計時，之後只剩手動按鈕；開啟後由 Codex++ 立刻接管，原生倒計時也不等。"
+    },
+    {
+      "key": "codexAppQuotaAutoContinue",
+      "builtin": "quota-auto-continue",
+      "group": "input",
+      "control": "bool",
+      "title": "额度恢复后自动继续",
+      "description": "默认关闭。只对在会话「…」菜单里选中的会话生效；当该会话最后一轮因额度用完而失败，且确认额度已恢复后，会自动发送一条继续消息并消耗额度。需要 Codex 保持打开。",
+      "surfaces": [
+        "codex"
+      ],
+      "titleEn": "Auto-continue after quota recovers",
+      "descriptionEn": "Off by default. Applies only to sessions you select from each session's \"...\" menu. When a selected session's last turn fails due to an exhausted quota and quota is confirmed available again, it automatically sends a continue message and consumes quota. Requires Codex to stay open.",
+      "descriptionTw": "預設關閉。只對在會話「…」選單裡選中的會話生效；當該會話最後一輪因額度用完而失敗，且確認額度已恢復後，會自動傳送一條繼續訊息並消耗額度。需要 Codex 保持開啟。"
     },
     {
       "key": "codexAppThreadIdBadge",
@@ -717,12 +731,12 @@
     },
     {
       "id": "context-tuning",
-      "title": "上下文与压缩",
-      "description": "在 Codex 设置页改压缩提示词、回合结束后压缩、工具输出上限，并能给第三方模型精简系统提示",
+      "title": "上下文与子代理",
+      "description": "在 Codex 设置页改压缩提示词、回合结束后压缩、工具输出上限、子代理并发数，并能给第三方模型精简系统提示",
       "group": "chat",
-      "titleEn": "Context & compaction",
-      "descriptionEn": "Edit the compaction prompt, post-turn compaction, tool output limit and trim the system prompt for third-party models from Codex settings",
-      "descriptionTw": "在 Codex 設定頁改壓縮提示詞、回合結束後壓縮、工具輸出上限，並能給第三方模型精簡系統提示"
+      "titleEn": "Context & subagents",
+      "descriptionEn": "Edit the compaction prompt, post-turn compaction, tool output limit and subagent concurrency, and trim the system prompt for third-party models from Codex settings",
+      "descriptionTw": "在 Codex 設定頁改壓縮提示詞、回合結束後壓縮、工具輸出上限、子代理並行數，並能給第三方模型精簡系統提示"
     },
     {
       "id": "daily-ui",

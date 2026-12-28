@@ -87,10 +87,10 @@ const baseState = (patch: PageState = {}): PageState => ({
   ...patch,
 });
 
-test("恢复默认工作目录保留项目，附件回传开启时禁用", async () => {
+test("恢复默认工作目录保留项目，仅限工作区的附件回传开启时禁用", async () => {
   const source = await read("./WeixinPage.tsx");
   const reset = source.slice(source.indexOf('aria-label={t("恢复默认工作目录")}')).split("</button>")[0];
-  assert.match(reset, /disabled=\{!form\.weixinConnectWorkDir \|\| form\.weixinConnectAllowOutboundAttachments\}/);
+  assert.match(reset, /disabled=\{!form\.weixinConnectWorkDir \|\| \(form\.weixinConnectAllowOutboundAttachments && !allFiles\)\}/);
   assert.match(reset, /onFormChange\(\{ \.\.\.form, weixinConnectWorkDir: "" \}\)/);
   assert.match(reset, /clearImport\(\)/);
   assert.match(source, /const clearImport = \(\) => \{[^}]*setSelectedSessionId\(""\)/);
@@ -135,17 +135,20 @@ test("路由不开放给拓展；routes.rs 有专门的分支，管理器没跑�
 test("宿主路由在管理器登记，每个动作调管理器微信页同一组命令函数，不另写一份", async () => {
   const lib = await read("../src-tauri/src/lib.rs");
   const bridge = await read("../src-tauri/src/weixin_connect_bridge.rs");
+  const worker = await read("../src-tauri/src/remote_control_worker.rs");
   assert.match(lib, /register_host_route\(codex_plus_core::connect::page::BRIDGE_ROUTE, weixin\);/);
+  assert.ok(worker.includes("(codex_plus_core::connect::page::BRIDGE_ROUTE, Route::Weixin)"));
+  assert.match(worker, /Route::Weixin => tauri::async_runtime::block_on\(\s*crate::weixin_connect_bridge::bridge_request/);
   for (const call of [
     "commands::weixin_connect_qr_start(",
-    "commands::weixin_connect_qr_status()",
+    'commands::weixin_connect_qr_status(payload["qrGeneration"].as_u64())',
     "commands::weixin_connect_start()",
     "commands::weixin_connect_stop()",
     "commands::weixin_connect_status()",
     "commands::weixin_connect_catalog()",
     "commands::weixin_connect_projects(None, None)",
     "commands::weixin_connect_reset_session(peer_id, account_id)",
-    "commands::save_settings(settings, None)",
+    "commands::save_settings(settings, None, None)",
   ]) {
     assert.ok(bridge.includes(call), `应复用 ${call}`);
   }
@@ -242,12 +245,80 @@ test("管理器带入项目保留原生项目 ID，带入会话只改目录", as
   assert.doesNotMatch(source, /id: `session:\$\{session\.id\}`,\s+projectId:/);
 });
 
+test("管理器等待二维码请求结束，旧轮询迟到时保留新码，失败卡片可刷新", async () => {
+  const { gatewayUI, action, text } = await import("./gateway-ui.test-helper.ts");
+  let poll!: () => void;
+  const ui = gatewayUI(undefined, {
+    useEffect: (effect, deps) => {
+      if (deps?.[0] === "weixin") poll = effect;
+    },
+  });
+  Object.assign(ui.document, { visibilityState: "visible" });
+  const starts: Array<(value: unknown) => void> = [];
+  const polls: Array<(value: unknown) => void> = [];
+  const hook = ui.mount(ui.useWeixin, {
+    route: "weixin", settingsForm: ui.defaultSettings,
+    showResultNotice() {},
+    call: (command: string, args: any) => new Promise((resolve) => {
+      if (command === "weixin_connect_qr_start") starts.push(resolve);
+      else {
+        assert.equal(command, "weixin_connect_qr_status");
+        assert.equal(args.qrGeneration, polls.length + 1);
+        polls.push(resolve);
+      }
+    }),
+  });
+  const page = () => {
+    const { weixinQr, weixinQrLoading, beginWeixinQrLogin } = hook();
+    return ui.mount(ui.WeixinConnectScreen, {
+      form: ui.defaultSettings, status: null, sessions: [], qr: weixinQr, qrLoading: weixinQrLoading,
+      onQrLogin: beginWeixinQrLogin,
+    })();
+  };
+  const first = hook().beginWeixinQrLogin();
+  await hook().beginWeixinQrLogin();
+  assert.equal(starts.length, 1);
+  assert.equal(action(page(), "正在获取二维码…").disabled, true);
+  starts[0]({ status: "ok", qrStatus: "wait", qrGeneration: 1, qrContent: "first" });
+  await first;
+  hook();
+  poll();
+  const second = hook().beginWeixinQrLogin();
+  starts[1]({ status: "ok", qrStatus: "wait", qrGeneration: 2, qrContent: "second" });
+  await second;
+  polls[0]({ status: "failed", qrStatus: "failed", qrGeneration: 1, message: "stale" });
+  await Promise.resolve();
+  assert.equal(hook().weixinQr.qrContent, "second");
+  poll();
+  polls[1]({ status: "failed", qrStatus: "failed", qrGeneration: 2, qrContent: "second", message: "fixture failure" });
+  await Promise.resolve();
+  const failed = page();
+  assert.match(text(failed), /fixture failure/);
+  assert.doesNotMatch(text(failed), /打开登录链接|使用手机微信扫描/);
+  assert.equal(action(failed, "刷新二维码").disabled, false);
+
+  const third = hook().beginWeixinQrLogin();
+  starts[2]({ status: "ok", qrStatus: "wait", qrGeneration: 3, qrContent: "third" });
+  await third;
+  hook();
+  poll();
+  polls[2](Promise.reject(new Error("fixture poll disconnected")));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.match(text(page()), /fixture poll disconnected/);
+
+  const retry = hook().beginWeixinQrLogin();
+  starts[3](Promise.reject(new Error("fixture start failed")));
+  await retry;
+  assert.match(text(page()), /fixture start failed/);
+  assert.equal(action(page(), "刷新二维码").disabled, false);
+});
+
 test("带入目录的校验不能覆盖新策略、已卸载页面或更新的项目", async () => {
   const source = await read("./WeixinPage.tsx");
   const { transpile, ScriptTarget } = await import("typescript");
   const logic = source.slice(source.indexOf("const importRequest ="), source.indexOf("const gatewayPayload ="));
   const form = { weixinConnectWorkDir: "before", weixinConnectProjectId: "old",
-    weixinConnectAllowFrom: "user", weixinConnectAllowOutboundAttachments: false };
+    weixinConnectAllowFrom: "user", weixinConnectAllowOutboundAttachments: false, weixinConnectOutboundScope: "workspace" };
   let current = { ...form };
   let cleanup!: () => void;
   let finish!: () => void;
@@ -316,6 +387,8 @@ test("已登录、运行中：状态、停止 / 重新登录、对话、加加�
   assert.match(html, /aria-checked="true" data-enabled="true"[^>]*data-codex-weixin-toggle="weixinConnectPushToWeixin"/);
   assert.match(html, /data-codex-weixin-menu="weixinConnectSandbox" data-value="workspace-write"[^>]*aria-label="沙箱权限：允许修改工作目录"/);
   assert.match(html, /data-codex-weixin-toggle="weixinConnectAllowOutboundAttachments" >/, "填了白名单和目录时能打开附件回传");
+  assert.match(html, /电脑端主动添加的附件始终随会话同步。/);
+  assert.match(html, /data-codex-weixin-menu="weixinConnectOutboundScope" data-value="workspace"[^>]*aria-label="回传范围：仅工作目录"/);
   assert.match(html, /data-codex-weixin-action="openManager">打开管理工具</);
   assert.match(html, /登录凭据、连接参数、Codex CLI 路径/);
   // 新会话项目：没读过项目列表时只有「不归属项目」，提示点刷新；重置联系人会话在页内。
@@ -332,6 +405,19 @@ test("已登录、运行中：状态、停止 / 重新登录、对话、加加�
   assert.doesNotMatch(html, /codex-plus-modal-header/);
   assert.doesNotMatch(html, /<select/);
   assert.doesNotMatch(html, /weixinConnectToken/, "页面里没有登录凭据");
+});
+
+test("所有文件不依赖工作目录，仍须明确接收人", async () => {
+  const { codexPlusWeixinPageHtml } = await loadShard();
+  const state = baseState();
+  state.data.settings.weixinConnectWorkDir = "";
+  assert.match(codexPlusWeixinPageHtml(state), /data-codex-weixin-toggle="weixinConnectAllowOutboundAttachments" disabled>/);
+  state.data.settings.weixinConnectOutboundScope = "all";
+  const html = codexPlusWeixinPageHtml(state);
+  assert.match(html, /aria-label="回传范围：所有文件"/);
+  assert.match(html, /data-codex-weixin-toggle="weixinConnectAllowOutboundAttachments" >/);
+  state.data.settings.weixinConnectAllowFrom = "*";
+  assert.match(codexPlusWeixinPageHtml(state), /data-codex-weixin-toggle="weixinConnectAllowOutboundAttachments" disabled>/);
 });
 
 test("没登录：主操作是扫码登录；二维码在页内显示，链接截断；附件回传缺条件时置灰", async () => {

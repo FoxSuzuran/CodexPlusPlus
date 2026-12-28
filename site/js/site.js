@@ -127,23 +127,66 @@
       .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error(r.status)); })
       .then(function (data) {
         var all = data.releases || [];
-        if (all.length) {
-          var latest = "v" + all[0].version;
-          document.querySelectorAll("[data-site-version]").forEach(function (el) { el.textContent = latest; });
+        // 老版 releases.json 只有摘要列表，按版本后缀排除预发布。
+        var latest = data.latest;
+        if (latest === undefined) {
+          var stable = all.find(function (rel) { return !rel.prerelease && !String(rel.version).split("+")[0].includes("-"); });
+          latest = stable && stable.version;
         }
+        document.querySelectorAll("[data-site-version]").forEach(function (el) {
+          el.hidden = !latest;
+          el.textContent = latest ? "v" + latest : "";
+        });
         if (!list) return;
         var rels = all.slice(0, 3);
         if (!rels.length) return;
-        list.innerHTML = rels.map(function (rel, idx) {
-          var items = rel.items.slice(0, 4).map(function (t) { return "<li>" + t + "</li>"; }).join("");
-          return '<article class="rel-card' + (idx === 0 ? " latest" : "") + '">' +
-            '<div class="rel-head"><span class="rel-tag">v' + rel.version + "</span>" +
-            '<span class="rel-date">' + rel.date + "</span>" +
-            (idx === 0 ? '<span class="rel-new">' + (EN ? "Latest" : "最新") + "</span>" : "") + "</div>" +
-            "<ul>" + items + "</ul>" +
-            '<a class="rel-more" href="https://github.com/BigPizzaV3/CodexPlusPlus/releases/tag/v' + rel.version + '" target="_blank" rel="noopener">' + (EN ? "Release notes →" : "查看该版本 →") + "</a>" +
-            "</article>";
-        }).join("");
+        list.textContent = "";
+        rels.forEach(function (rel) {
+          var version = String(rel && rel.version != null ? rel.version : "");
+          var date = String(rel && rel.date != null ? rel.date : "");
+          var isLatest = version === latest && !rel.prerelease;
+          var article = document.createElement("article");
+          article.className = "rel-card" + (isLatest ? " latest" : "");
+
+          var head = document.createElement("div");
+          head.className = "rel-head";
+
+          var tag = document.createElement("span");
+          tag.className = "rel-tag";
+          tag.textContent = "v" + version;
+          head.appendChild(tag);
+
+          var dateEl = document.createElement("span");
+          dateEl.className = "rel-date";
+          dateEl.textContent = date;
+          head.appendChild(dateEl);
+
+          if (isLatest) {
+            var badge = document.createElement("span");
+            badge.className = "rel-new";
+            badge.textContent = EN ? "Latest" : "最新";
+            head.appendChild(badge);
+          }
+          article.appendChild(head);
+
+          var ul = document.createElement("ul");
+          (Array.isArray(rel && rel.items) ? rel.items : []).slice(0, 4).forEach(function (item) {
+            var li = document.createElement("li");
+            li.textContent = String(item != null ? item : "");
+            ul.appendChild(li);
+          });
+          article.appendChild(ul);
+
+          var more = document.createElement("a");
+          more.className = "rel-more";
+          more.href = "https://github.com/BigPizzaV3/CodexPlusPlus/releases/tag/v" + encodeURIComponent(version);
+          more.target = "_blank";
+          more.rel = "noopener noreferrer";
+          more.textContent = EN ? "Release notes →" : "查看该版本 →";
+          article.appendChild(more);
+
+          list.appendChild(article);
+        });
       })
       .catch(function () {
         if (!list) return;

@@ -28,6 +28,7 @@ function harness(code: string) {
   let timer: (() => Promise<void>) | undefined;
   const filterRef = { current: { model: "first" } };
   const context = {
+    pendingLogClear: null, expanded: null, setExpanded() {}, loading: false, clearing: false, loadError: "", refreshRequestCapture: () => {},
     document, filterRef, filterArgs: filterRef.current, range: "all", agentScope: "all", modelFilter: "", autoRefresh: true,
     sinceMs: null, usageRangeBounds: () => ({ sinceMs: null, untilMs: null }),
     USAGE_REFRESH_MS: 30_000, REQUEST_LOG_POLL_MS: 2000, REQUEST_LOG_LIMIT: 100, entries: [],
@@ -36,10 +37,10 @@ function harness(code: string) {
     useCallback: (callback: unknown) => callback,
     reuseRequestLogEntries: (_previous: unknown, next: unknown) => next,
     useRef: (current: unknown) => ({ current }),
-    useState: (initial: unknown) => [initial, (next: (previous: unknown) => unknown) => updates.push(["setSummary", next(initial)])],
+    useState: (initial: unknown) => [initial, (next: (previous: unknown) => unknown) => updates.push(["state", typeof next === "function" ? next(initial) : next])],
     useEffect: (effect: () => (() => void) | void) => effects.push(effect),
     invoke: (_command: string, args: unknown) => new Promise((resolve, reject) => requests.push({ args, resolve, reject })),
-    ...Object.fromEntries(["setEntries", "setMore", "setOldestMs", "setError", "setLoading"].map(name => [name, (value: unknown) => updates.push([name, value])])),
+    ...Object.fromEntries(["setEntries", "setMore", "setOldestMs", "setError", "setLoadError", "setLoading"].map(name => [name, (value: unknown) => updates.push([name, value])])),
     window: { setTimeout: (callback: () => Promise<void>) => { timer = callback; return 1; }, clearTimeout: () => { timer = undefined; } },
   };
   const compiled = ts.transpileModule(`${polling}\n${code}`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;

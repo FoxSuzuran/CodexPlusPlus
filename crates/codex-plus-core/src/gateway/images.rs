@@ -128,7 +128,7 @@ pub struct ImageOption {
 
 /// ChatGPT 订阅账号那一项显示的模型名：后端的模型目录里没有生图模型，这是 Codex CLI 生图时用的名字。
 /// 后端自己选模型，写什么都一样。
-const CHATGPT_IMAGE_LABEL: &str = "gpt-image-2";
+pub(super) const CHATGPT_IMAGE_LABEL: &str = "gpt-image-2";
 
 /// 一家供应商能画图的模型：ChatGPT 账号是内置的一项，其余按名字从模型列表里挑。
 pub fn provider_image_models(relay: &RelayProfile) -> Vec<String> {
@@ -199,8 +199,12 @@ pub fn targets(
                 model: (!option.vendor_picks).then(|| option.model.clone()),
             })
     };
-    let all = options(gateway);
+    let mut all = options(gateway);
     if wanted.is_empty() {
+        if let Some(binding) = gateway.binding(agent) {
+            let pool = super::route::binding_pool_relays(gateway, binding);
+            all.retain(|option| pool.iter().any(|relay| relay.id == option.provider_id));
+        }
         // ChatGPT 账号在前；其余每家只试一次（同一家换个模型多半也是同样的错）。
         let mut targets: Vec<ImageTarget> = all
             .iter()
@@ -235,21 +239,9 @@ pub fn targets(
     {
         return Ok(target(option).into_iter().collect());
     }
-    // 不在列表里的（名字认不出是生图模型，或那家已关闭 / 删除）：供应商还在且打开着就照样发。
-    let (provider_id, model) = wanted.split_once('/').unwrap_or(("", wanted));
-    match gateway
-        .providers
-        .iter()
-        .find(|provider| provider.enabled && provider.relay.id == provider_id)
-    {
-        Some(provider) => Ok(vec![ImageTarget {
-            relay: provider.relay.clone(),
-            model: (!is_chatgpt_account(&provider.relay)).then(|| model.to_string()),
-        }]),
-        None => Err(format!(
-            "生图模型 {wanted} 所在的供应商已删除或关闭：在「工具与提示词 → MCP → 生图工具」里换一个"
-        )),
-    }
+    Err(format!(
+        "生图模型 {wanted} 已不可用或所在的供应商已删除或关闭：在「工具与提示词 → MCP → 生图工具」里换一个"
+    ))
 }
 
 /// 请求里写的模型名：JSON 的 `model` 字段，或 multipart 里 `model` 那一段的值。
@@ -258,10 +250,8 @@ pub fn requested_model(body: &[u8], content_type: &str) -> Option<String> {
         .to_ascii_lowercase()
         .starts_with("multipart/form-data")
     {
-        let at = find(body, b"name=\"model\"", 0)?;
-        let start = find(body, b"\r\n\r\n", at)? + 4;
-        let end = find(body, b"\r\n--", start)?;
-        return std::str::from_utf8(&body[start..end])
+        let model = multipart_model_range(body, content_type)?;
+        return std::str::from_utf8(&body[model])
             .ok()
             .map(str::trim)
             .filter(|model| !model.is_empty())
@@ -572,6 +562,7 @@ pub fn looks_like_unsupported_param_error(status: u16, body: &[u8]) -> bool {
         || text.contains("unknown parameter")
         || text.contains("unrecognized")
         || text.contains("extra inputs are not permitted")
+        || text.contains("\"extra_forbidden\"")
         || text.contains("not allowed");
     if !param_rejected {
         return false;
@@ -580,15 +571,50 @@ pub fn looks_like_unsupported_param_error(status: u16, body: &[u8]) -> bool {
     !text.contains("insufficient") && !text.contains("quota") && !text.contains("balance")
 }
 
-/// 从 JSON 生图请求体中剥离非通用扩展字段，只保留最小通用字段集；若未发生删减返回 `None`。
+/// 生成请求保留通用字段，带源图或遮罩的编辑请求只剥离已知的可选参数。
 pub fn strip_optional_json_fields(body: &[u8], content_type: &str) -> Option<Vec<u8>> {
-    strip_optional_fields_for_target(body, content_type, None)
+    strip_optional_fields_for_target(body, content_type, None, None)
+}
+
+/// 只从报错指向的字段或消息里找参数，不把上游回显的请求内容当作拒收依据。
+fn rejected_edit_parameter(body: &[u8]) -> String {
+    use serde_json::Value;
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return String::from_utf8_lossy(body).to_ascii_lowercase();
+    };
+    if let Some(param) = value
+        .pointer("/error/param")
+        .or_else(|| value.get("param"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+    {
+        return param.to_ascii_lowercase();
+    }
+    if let Some(details) = value["detail"].as_array() {
+        return details
+            .iter()
+            .filter(|entry| entry["type"] == "extra_forbidden")
+            .filter_map(|entry| entry["loc"].as_array()?.last()?.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+    }
+    value
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .or_else(|| value["message"].as_str())
+        .or_else(|| value["error"].as_str())
+        .or_else(|| value["detail"].as_str())
+        .or_else(|| value.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
 }
 
 pub(super) fn strip_optional_fields_for_target(
     body: &[u8],
     content_type: &str,
     relay: Option<&RelayProfile>,
+    edit_error: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
     if content_type
         .to_ascii_lowercase()
@@ -599,22 +625,53 @@ pub(super) fn strip_optional_fields_for_target(
     let mut value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     let map = value.as_object_mut()?;
     let before = map.len();
-    let grok = relay.is_some_and(|relay| is_grok_image_target(relay, map.get("model").and_then(|v| v.as_str())));
-    map.retain(|key, _| UNIVERSAL_IMAGE_FIELDS.contains(&key.as_str()) || (grok && key == "resolution"));
+    if edit_error.is_some()
+        || ["image", "images", "mask"]
+            .iter()
+            .any(|key| map.contains_key(*key))
+    {
+        // 编辑请求的图片、遮罩及供应商自定义引用必须一起保留，只退掉被点名的可选参数。
+        let error = edit_error.map(rejected_edit_parameter);
+        for &field in OPENAI_GPT_IMAGE_ONLY_FIELDS
+            .iter()
+            .chain(&["style", "input_fidelity"])
+        {
+            if error.as_ref().is_none_or(|text| {
+                text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|word| word == field)
+            }) {
+                map.remove(field);
+            }
+        }
+    } else {
+        let grok = relay.is_some_and(|relay| {
+            is_grok_image_target(relay, map.get("model").and_then(|v| v.as_str()))
+        });
+        map.retain(|key, _| {
+            UNIVERSAL_IMAGE_FIELDS.contains(&key.as_str()) || (grok && key == "resolution")
+        });
+    }
     if map.len() == before {
         return None;
     }
     serde_json::to_vec(&value).ok()
 }
 
-/// 请求里的模型名换成选中的生图模型。JSON（generations）改 `model` 字段；multipart（edits）
+/// 请求里的模型名换成选中的生图模型。JSON 改 `model` 字段；multipart（edits）
 /// 改 `model` 那一段的值，没有这一段就不动（上游按自己的默认模型画）。
 pub fn rewrite_model(body: &[u8], content_type: &str, model: &str) -> Vec<u8> {
     if content_type
         .to_ascii_lowercase()
         .starts_with("multipart/form-data")
     {
-        return rewrite_multipart_model(body, model).unwrap_or_else(|| body.to_vec());
+        let Some(range) = multipart_model_range(body, content_type) else {
+            return body.to_vec();
+        };
+        let mut out = Vec::with_capacity(body.len() + model.len());
+        out.extend_from_slice(&body[..range.start]);
+        out.extend_from_slice(model.as_bytes());
+        out.extend_from_slice(&body[range.end..]);
+        return out;
     }
     match serde_json::from_slice::<serde_json::Value>(body) {
         Ok(mut value) if value.is_object() => {
@@ -625,30 +682,201 @@ pub fn rewrite_model(body: &[u8], content_type: &str, model: &str) -> Vec<u8> {
     }
 }
 
-fn rewrite_multipart_model(body: &[u8], model: &str) -> Option<Vec<u8>> {
-    let marker = b"name=\"model\"";
-    let at = find(body, marker, 0)?;
-    // 段头和值之间是一个空行；值一直到下一个 `\r\n--` 边界。
-    let start = find(body, b"\r\n\r\n", at)? + 4;
-    let end = find(body, b"\r\n--", start)?;
-    let mut out = Vec::with_capacity(body.len() + model.len());
-    out.extend_from_slice(&body[..start]);
-    out.extend_from_slice(model.as_bytes());
-    out.extend_from_slice(&body[end..]);
-    Some(out)
+fn multipart_model_range(body: &[u8], content_type: &str) -> Option<std::ops::Range<usize>> {
+    let mut boundaries = multipart_parameters(content_type)
+        .filter_map(|(key, value)| key.eq_ignore_ascii_case("boundary").then_some(value));
+    let boundary = boundaries.next()?;
+    if boundaries.next().is_some()
+        || !(1..=70).contains(&boundary.len())
+        || boundary.contains(['\r', '\n', '"'])
+    {
+        return None;
+    }
+    let marker = format!("\r\n--{boundary}");
+    let mut offset = body
+        .starts_with(&marker.as_bytes()[2..])
+        .then_some(marker.len() - 2)?;
+    while body[offset..].starts_with(b"\r\n") {
+        let start = offset + 2;
+        // 只认完整边界行。上传内容里可能出现同名字段或边界前缀。
+        let end = body[start..]
+            .windows(marker.len())
+            .enumerate()
+            .find_map(|(index, bytes)| {
+                if bytes != marker.as_bytes() {
+                    return None;
+                }
+                let tail = &body[start + index + marker.len()..];
+                (tail.starts_with(b"\r\n") || tail == b"--" || tail.starts_with(b"--\r\n"))
+                    .then_some(start + index)
+            })?;
+        let part = &body[start..end];
+        let headers_end = part.windows(4).position(|bytes| bytes == b"\r\n\r\n")?;
+        let headers = std::str::from_utf8(&part[..headers_end]).ok()?;
+        let mut dispositions = headers.lines().filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-disposition")
+                .then_some(value)
+        });
+        if let Some(disposition) = dispositions.next()
+            && dispositions.next().is_none()
+            && is_model_disposition(disposition)
+        {
+            return Some(start + headers_end + 4..end);
+        }
+        offset = end + marker.len();
+    }
+    None
 }
 
-fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    haystack
-        .get(from..)?
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|index| index + from)
+/// 参数分隔符只能出现在引号外，避免把文件名或扩展参数里的一段文字当成独立字段。
+fn multipart_parameters(header: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut quoted = false;
+    let mut escaped = false;
+    header
+        .split(move |ch| {
+            if escaped {
+                escaped = false;
+            } else if quoted && ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = !quoted;
+            } else if ch == ';' && !quoted {
+                return true;
+            }
+            false
+        })
+        .skip(1)
+        .filter_map(|param| {
+            let (name, value) = param.split_once('=')?;
+            let value = value.trim();
+            let unquoted = value
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(value);
+            Some((name.trim(), unquoted))
+        })
+}
+
+fn is_model_disposition(disposition: &str) -> bool {
+    if !disposition
+        .split(';')
+        .next()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("form-data"))
+    {
+        return false;
+    }
+    let mut name = None;
+    for (key, value) in multipart_parameters(disposition) {
+        if key.eq_ignore_ascii_case("filename") || key.eq_ignore_ascii_case("filename*") {
+            return false;
+        }
+        if key.eq_ignore_ascii_case("name") && name.replace(value).is_some() {
+            return false;
+        }
+    }
+    name == Some("model")
+}
+
+/// 单次生图响应最多内联下载的图片张数上限，避免超大 `data[]` 触发放大攻击。
+const MAX_INLINE_IMAGE_URLS: usize = 16;
+/// 单张内联下载图片的最大字节数（32 MiB），防止无界 `response.bytes()` 导致 OOM。
+const MAX_INLINE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+/// 规范化 IPv4/IPv6（含 IPv4-mapped IPv6）并拦截本机、私网、链路本地、CGNAT、ULA 等非公网地址。
+fn is_blocked_image_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.octets()[0] == 0
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_blocked_image_host(host: &str) -> bool {
+    let normalized = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized == "localhost"
+        || normalized.ends_with(".localhost")
+        || normalized.ends_with(".local")
+        || normalized.ends_with(".internal")
+    {
+        return true;
+    }
+    normalized
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(is_blocked_image_ip)
+}
+
+fn validate_image_url(raw: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    if is_blocked_image_host(host) {
+        return None;
+    }
+    Some(url)
+}
+
+fn has_env_proxy() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .into_iter()
+        .any(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|val| !val.trim().is_empty())
+        })
+}
+
+/// 构造生图 URL 内联下载专用 client：禁用重定向（防 302 跳转至内网/非 HTTPS），沿用该供应商的代理与 CA 设置。
+pub(crate) fn image_download_client_for_relay(
+    relay: &RelayProfile,
+) -> anyhow::Result<reqwest::Client> {
+    let ua = if relay.user_agent.trim().is_empty() {
+        format!("CodexPlusPlus/{}", env!("CARGO_PKG_VERSION"))
+    } else {
+        relay.user_agent.trim().to_string()
+    };
+    let mut builder = reqwest::Client::builder()
+        .user_agent(ua)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(proxy) = crate::relay_proxy::proxy_for_relay(relay) {
+        if crate::relay_proxy::is_direct_proxy(&proxy) {
+            builder = builder.no_proxy();
+        } else {
+            builder = builder.proxy(reqwest::Proxy::all(proxy.as_str())?);
+        }
+    }
+    Ok(crate::http_client::apply_configured_ca_certificate(builder)?.build()?)
 }
 
 /// 生图返回里只给了链接（`url`）、没给图片数据（`b64_json`）的，把图下载下来补成 `b64_json`。
 /// Codex 只认 `b64_json`（缺了会报 missing field `b64_json`），而不少中转站默认返回链接。
-/// `data:` 链接直接取出里面的数据；下载失败的那张原样保留，交给 Agent 自己报错。
+/// `data:` 链接直接取出里面的数据；仅允许 `https://` 非私网目标并限制张数与体积，下载失败的那张原样保留。
 pub async fn inline_image_urls(body: Vec<u8>, client: &reqwest::Client) -> Vec<u8> {
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return body;
@@ -660,7 +888,11 @@ pub async fn inline_image_urls(body: Vec<u8>, client: &reqwest::Client) -> Vec<u
         return body;
     };
     let mut changed = false;
+    let mut inlined = 0usize;
     for item in items.iter_mut() {
+        if inlined >= MAX_INLINE_IMAGE_URLS {
+            break;
+        }
         let has_data = item
             .get("b64_json")
             .and_then(serde_json::Value::as_str)
@@ -671,8 +903,10 @@ pub async fn inline_image_urls(body: Vec<u8>, client: &reqwest::Client) -> Vec<u
         if has_data {
             continue;
         }
+        inlined += 1;
         let data = if let Some(rest) = url.strip_prefix("data:") {
             rest.split_once(";base64,")
+                .filter(|(_, data)| data.len() <= MAX_INLINE_IMAGE_BYTES.saturating_mul(4) / 3 + 4)
                 .map(|(_, data)| data.to_string())
         } else {
             download_base64(client, url).await
@@ -688,19 +922,110 @@ pub async fn inline_image_urls(body: Vec<u8>, client: &reqwest::Client) -> Vec<u
     serde_json::to_vec(&value).unwrap_or(body)
 }
 
-async fn download_base64(client: &reqwest::Client, url: &str) -> Option<String> {
+/// 有些上游用 2xx 返回错误或空结果。保留原始错误体，不把这类结果当成成功的图片。
+fn image_response_error(value: &serde_json::Value) -> Option<String> {
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        let message = error.get("message").and_then(serde_json::Value::as_str)
+            .or_else(|| error.as_str())
+            .unwrap_or("上游返回生图错误");
+        return Some(message.chars().take(460).collect());
+    }
+    if value.get("data").and_then(serde_json::Value::as_array).is_some_and(Vec::is_empty) {
+        return Some("上游没有返回图片（data 为空）".into());
+    }
+    None
+}
+
+/// OpenAI Images API 兼容补齐（#3907）：Codex 内置 `image_gen` 解码器要求顶层整数 `created`（Unix 秒），
+/// 而 Grok Imagine 等上游的 2xx JSON 响应只返回 `data` / `usage`、缺少 `created` 或为 `null`。
+/// 仅对包含数组 `data` 的 JSON 对象生效；已有非 null `created` 或非 JSON 内容原样返回。
+pub fn ensure_openai_image_created(mut body: Vec<u8>) -> Vec<u8> {
+    normalize_image_response(&mut body);
+    body
+}
+
+/// 生图正文可能含数十 MiB 的 base64。用一次解析完成业务判错和 created 兼容处理。
+pub(crate) fn normalize_image_response(body: &mut Vec<u8>) -> Option<String> {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    normalize_image_response_at(body, now_secs)
+}
+
+fn normalize_image_response_at(body: &mut Vec<u8>, now_secs: u64) -> Option<String> {
+    let mut value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    if let Some(message) = image_response_error(&value) {
+        return Some(message);
+    }
+    let map = value.as_object_mut()?;
+    if map.get("data").is_some_and(serde_json::Value::is_array)
+        && matches!(map.get("created"), None | Some(serde_json::Value::Null))
+    {
+        map.insert("created".to_string(), serde_json::Value::from(now_secs));
+        *body = serde_json::to_vec(&value).ok()?;
+    }
+    None
+}
+
+async fn read_capped_base64(mut response: reqwest::Response, max_bytes: usize) -> Option<String> {
     use base64::Engine;
+    if !response.status().is_success() {
+        return None;
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+async fn download_base64(client: &reqwest::Client, url: &str) -> Option<String> {
+    let parsed = validate_image_url(url)?;
+    let host = parsed.host_str()?;
+    let trimmed_host = host.trim_start_matches('[').trim_end_matches(']');
+    if trimmed_host.parse::<std::net::IpAddr>().is_err() {
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        match tokio::net::lookup_host((trimmed_host, port)).await {
+            Ok(addrs) => {
+                let mut any = false;
+                for addr in addrs {
+                    any = true;
+                    if is_blocked_image_ip(addr.ip()) {
+                        return None;
+                    }
+                }
+                if !any && !has_env_proxy() {
+                    return None;
+                }
+            }
+            Err(_) => {
+                if !has_env_proxy() {
+                    return None;
+                }
+            }
+        }
+    }
     let response = client
-        .get(url)
+        .get(parsed)
         .timeout(std::time::Duration::from_secs(120))
         .send()
         .await
         .ok()?;
-    if !response.status().is_success() {
+    // 纵深防御：即使调用方传入了允许重定向的 client，也拒绝跳转到非 https 或内网目标。
+    if validate_image_url(response.url().as_str()).is_none() {
         return None;
     }
-    let bytes = response.bytes().await.ok()?;
-    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+    read_capped_base64(response, MAX_INLINE_IMAGE_BYTES).await
 }
 
 /// 这个上游答复是否该换下一家再试：鉴权失败、限流、上游出错。
@@ -734,6 +1059,8 @@ mod tests {
             auto_compact: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             relay: RelayProfile {
                 id: id.to_string(),
                 name: id.to_string(),
@@ -824,11 +1151,45 @@ mod tests {
                 .unwrap_err()
                 .contains("已删除或关闭")
         );
-        // 名字认不出，但供应商在：照样发给它。
+        // 旧绑定不得把未声明的模型发给同名重建的纯文本供应商。
         pick(&mut gateway, "ds/my-painter");
-        let picked = targets(&gateway, &codex, None).unwrap();
-        assert_eq!(picked[0].relay.id, "ds");
-        assert_eq!(picked[0].model.as_deref(), Some("my-painter"));
+        assert!(targets(&gateway, &codex, None).is_err());
+        pick(&mut gateway, "ds/gpt-image-1");
+        assert!(targets(&gateway, &codex, None).is_err());
+    }
+
+    #[test]
+    fn auto_respects_agent_pool_and_removed_explicit_choices_stay_disabled() {
+        let mut gateway = GatewaySettings {
+            providers: vec![provider("x", "gpt-image-1"), provider("y", "gpt-image-1")],
+            ..Default::default()
+        };
+        gateway.bindings.entry("grok".to_string()).or_default().pool_exclude.push("x".into());
+        let picked = targets(&gateway, &ToolId::Grok, None).unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].relay.id, "y");
+        assert_eq!(targets(&gateway, &ToolId::Codex, None).unwrap()[0].relay.id, "x");
+        gateway.image_models.insert("grok".into(), "x/gpt-image-1".into());
+        gateway.image_models.insert("claude".into(), "y/gpt-image-1".into());
+        assert_eq!(targets(&gateway, &ToolId::Grok, None).unwrap()[0].relay.id, "x");
+        assert!(crate::gateway::apply::forget_provider_in(&mut gateway, "x"));
+        gateway.providers.push(provider("x", "gpt-image-1"));
+        assert_eq!(gateway.image_model_for(&ToolId::Grok), IMAGE_OFF);
+        assert!(targets(&gateway, &ToolId::Grok, None).is_err());
+        assert_eq!(gateway.image_model_for(&ToolId::Claude), "y/gpt-image-1");
+    }
+
+    #[test]
+    fn image_error_and_empty_results_never_get_a_created_timestamp() {
+        for value in [
+            serde_json::json!({"error":{"message":"mock busy"},"data":[{}]}),
+            serde_json::json!({"data":[]}),
+        ] {
+            let body = serde_json::to_vec(&value).unwrap();
+            let mut answer = body.clone();
+            assert!(normalize_image_response_at(&mut answer, 123).is_some());
+            assert_eq!(answer, body);
+        }
     }
 
     #[test]
@@ -878,34 +1239,131 @@ mod tests {
         use base64::Engine;
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = server.local_addr().unwrap();
-        tokio::spawn(async move {
+        let accept_task = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let (mut stream, _) = server.accept().await.unwrap();
-            let mut buffer = [0u8; 1024];
-            let _ = stream.read(&mut buffer).await;
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPNG!")
-                .await;
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = server.accept().await else {
+                    break;
+                };
+                let mut buffer = [0u8; 1024];
+                let n = stream.read(&mut buffer).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buffer[..n]);
+                if head.starts_with("GET /small.png ") {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nPNG!\r\n0\r\n\r\n",
+                        )
+                        .await;
+                } else if head.starts_with("GET /big.png ") {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\na\r\n0123456789\r\n0\r\n\r\n",
+                        )
+                        .await;
+                } else if head.starts_with("GET /redir ") {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
         });
+
+        // 1. data: 链接与已有 b64_json 正常处理，而 http:// 或内网/回环 URL 必须被拦截不内联。
         let body = serde_json::json!({ "data": [
-            { "url": format!("http://{address}/cat.png") },
+            { "url": format!("http://{address}/small.png") },
+            { "url": "https://127.0.0.1/cat.png" },
+            { "url": "https://[::ffff:169.254.169.254]/latest/meta-data" },
             { "url": "data:image/png;base64,QUJD" },
             { "b64_json": "already", "url": "http://unused" }
         ]});
-        let out =
-            inline_image_urls(serde_json::to_vec(&body).unwrap(), &reqwest::Client::new()).await;
+        let no_redir_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let out = inline_image_urls(serde_json::to_vec(&body).unwrap(), &no_redir_client).await;
         let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(
-            value["data"][0]["b64_json"],
-            base64::engine::general_purpose::STANDARD.encode(b"PNG!")
-        );
-        assert_eq!(value["data"][1]["b64_json"], "QUJD");
-        assert_eq!(value["data"][2]["b64_json"], "already");
+        assert!(value["data"][0].get("b64_json").is_none(), "http:// 回环地址必须被拒绝");
+        assert!(value["data"][1].get("b64_json").is_none(), "https://127.0.0.1 必须被拒绝");
+        assert!(value["data"][2].get("b64_json").is_none(), "IPv4-mapped link-local 必须被拒绝");
+        assert_eq!(value["data"][3]["b64_json"], "QUJD");
+        assert_eq!(value["data"][4]["b64_json"], "already");
         // 不是 JSON 的原样返回。
         assert_eq!(
-            inline_image_urls(b"oops".to_vec(), &reqwest::Client::new()).await,
+            inline_image_urls(b"oops".to_vec(), &no_redir_client).await,
             b"oops"
         );
+
+        // 2. 流式限长读取与禁止重定向验证。
+        let resp_ok = no_redir_client
+            .get(format!("http://{address}/small.png"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            read_capped_base64(resp_ok, 8).await.as_deref(),
+            Some(base64::engine::general_purpose::STANDARD.encode(b"PNG!").as_str())
+        );
+        let resp_big = no_redir_client
+            .get(format!("http://{address}/big.png"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_capped_base64(resp_big, 8).await, None, "超过字节上限必须丢弃");
+        let resp_redir = no_redir_client
+            .get(format!("http://{address}/redir"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_capped_base64(resp_redir, 8).await, None, "302 重定向不得视为成功下载");
+
+        // 3. data[] 超过 MAX_INLINE_IMAGE_URLS 张时截断处理。
+        let many: Vec<_> = (0..MAX_INLINE_IMAGE_URLS + 2)
+            .map(|_| serde_json::json!({ "url": "data:image/png;base64,QUJD" }))
+            .collect();
+        let capped_out = inline_image_urls(
+            serde_json::to_vec(&serde_json::json!({ "data": many })).unwrap(),
+            &no_redir_client,
+        )
+        .await;
+        let capped_val: serde_json::Value = serde_json::from_slice(&capped_out).unwrap();
+        let inlined_count = capped_val["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item.get("b64_json").is_some())
+            .count();
+        assert_eq!(inlined_count, MAX_INLINE_IMAGE_URLS);
+
+        accept_task.await.unwrap();
+    }
+
+    #[test]
+    fn validate_image_url_allows_public_https_and_blocks_ssrf_targets() {
+        assert!(validate_image_url("https://cdn.example.com/img.png").is_some());
+        for blocked in [
+            "http://cdn.example.com/img.png",
+            "file:///etc/passwd",
+            "https://user:pass@cdn.example.com/img.png",
+            "https://localhost/img.png",
+            "https://foo.localhost/img.png",
+            "https://127.0.0.1/img.png",
+            "https://10.0.0.1/img.png",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/img.png",
+            "https://[::1]/img.png",
+            "https://[::ffff:127.0.0.1]/img.png",
+            "https://[::ffff:169.254.169.254]/img.png",
+            "https://[::ffff:10.0.0.1]/img.png",
+            "https://[fe80::1]/img.png",
+            "https://[fc00::1]/img.png",
+        ] {
+            assert!(
+                validate_image_url(blocked).is_none(),
+                "SSRF URL should be rejected: {blocked}"
+            );
+        }
     }
 
     #[test]
@@ -1011,11 +1469,15 @@ mod tests {
         assert!(auto.get("size").is_none() && auto.get("aspect_ratio").is_none());
         assert_eq!(prepare(&relay, "gpt-image-2", input.clone(), &defaults)["size"], "1536x1024");
         let extra = br#"{"model":"grok-imagine-image-2.0","prompt":"cat","resolution":"2k","style":"vivid"}"#;
-        let retry = strip_optional_fields_for_target(extra, "application/json", Some(&relay)).unwrap();
+        let retry = strip_optional_fields_for_target(extra, "application/json", Some(&relay), None)
+            .unwrap();
         let stripped: Value = serde_json::from_slice(&retry).unwrap();
         assert_eq!(stripped["resolution"], "2k");
         assert!(stripped.get("style").is_none());
-        assert!(strip_optional_fields_for_target(&retry, "application/json", Some(&relay)).is_none());
+        assert!(
+            strip_optional_fields_for_target(&retry, "application/json", Some(&relay), None)
+                .is_none()
+        );
         relay.auth_contents.clear();
         relay.base_url = "https://api.x.ai/v1/".into();
         let api = prepare(&relay, model, json!({"size":"2048x1024"}), &defaults);
@@ -1047,6 +1509,92 @@ mod tests {
         let body = br#"{"prompt":"cat"}"#;
         let out = prepare_request_body(body, "application/json", &third_party, Some("seedream-4"));
         assert!(serde_json::from_slice::<serde_json::Value>(&out).unwrap().get("size").is_none());
+    }
+
+    #[test]
+    fn image_edits_keep_inputs_and_only_retry_rejected_options() {
+        use serde_json::{Value, json};
+        for input in [
+            json!({"image":"source"}),
+            json!({"images":[{"file_id":"source"}]}),
+        ] {
+            let mut edit = json!({
+                "model":"img","prompt":"change","mask":{"file_id":"mask"},
+                "quality":"high","background":"auto","vendor_ref":"asset"
+            });
+            edit.as_object_mut()
+                .unwrap()
+                .extend(input.as_object().unwrap().clone());
+            let body = serde_json::to_vec(&edit).unwrap();
+            let retry = strip_optional_fields_for_target(
+                &body, "application/json", None,
+                Some(br#"{"error":{"param":"quality","message":"Unknown parameter; background supported"}}"#),
+            ).unwrap();
+            edit.as_object_mut().unwrap().remove("quality");
+            assert_eq!(serde_json::from_slice::<Value>(&retry).unwrap(), edit);
+            let rejected = br#"{"detail":[{"type":"extra_forbidden","loc":["body","quality"],"input":"background"}]}"#;
+            assert!(looks_like_unsupported_param_error(422, rejected));
+            let retry =
+                strip_optional_fields_for_target(&body, "application/json", None, Some(rejected))
+                    .unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&retry).unwrap(), edit);
+            let echo =
+                br#"{"error":{"message":"Unknown parameter: mask"},"request":{"quality":"high"}}"#;
+            assert!(
+                strip_optional_fields_for_target(&body, "application/json", None, Some(echo))
+                    .is_none()
+            );
+            assert!(
+                strip_optional_fields_for_target(
+                    &body,
+                    "application/json",
+                    None,
+                    Some(b"mask is not supported")
+                )
+                .is_none()
+            );
+            let generic = strip_optional_json_fields(&body, "application/json").unwrap();
+            edit.as_object_mut().unwrap().remove("background");
+            assert_eq!(serde_json::from_slice::<Value>(&generic).unwrap(), edit);
+        }
+    }
+
+    #[test]
+    fn multipart_model_ignores_file_name_and_binary_payload() {
+        let content_type = "multipart/form-data; boundary=\"sample\"";
+        let file = b"--sample\r\nContent-Disposition: form-data; name=\"image\"; filename=\"model\"\r\n\r\n\xffBYTES\r\n--sample-x\r\nname=\"model\"\r\n\r\npayload";
+        let model = b"\r\n--sample\r\ncontent-disposition: form-data; NAME = \"model\"\r\n\r\n";
+        let end = b"\r\n--sample--\r\n";
+        let input = [file.as_slice(), model, b"old", end].concat();
+        assert_eq!(
+            requested_model(&input, content_type).as_deref(),
+            Some("old")
+        );
+        assert_eq!(
+            rewrite_model(&input, content_type, "new-model"),
+            [file.as_slice(), model, b"new-model", end].concat()
+        );
+        let file_only = [file.as_slice(), end].concat();
+        assert_eq!(requested_model(&file_only, content_type), None);
+        assert_eq!(rewrite_model(&file_only, content_type, "new"), file_only);
+        assert_eq!(
+            requested_model(&input, "multipart/form-data; boundary=wrong"),
+            None
+        );
+        for disposition in [
+            r#"form-data; name="image"; name="model""#,
+            r#"form-data; name="model"; filename*=utf-8''data.png"#,
+            r#"form-data; comment="text; name=model; end""#,
+        ] {
+            let body = format!(
+                "--sample\r\nContent-Disposition: {disposition}\r\n\r\nBYTES\r\n--sample--"
+            );
+            assert_eq!(requested_model(body.as_bytes(), content_type), None);
+            assert_eq!(
+                rewrite_model(body.as_bytes(), content_type, "new"),
+                body.as_bytes()
+            );
+        }
     }
 
     #[test]
@@ -1152,5 +1700,44 @@ mod tests {
         let explicit_val: serde_json::Value = serde_json::from_slice(&out_explicit).unwrap();
         assert_eq!(explicit_val["size"], "1536x1024");
         assert_eq!(explicit_val["aspect_ratio"], "3:4");
+    }
+
+    #[test]
+    fn ensure_openai_image_created_backfills_missing_or_null_only_for_image_payloads() {
+        fn ensure_openai_image_created_at(mut body: Vec<u8>, now_secs: u64) -> Vec<u8> {
+            normalize_image_response_at(&mut body, now_secs);
+            body
+        }
+        let missing = br#"{"data":[{"b64_json":"QUJD"}],"usage":{"total_tokens":7}}"#.to_vec();
+        let normalized = ensure_openai_image_created_at(missing, 1_760_000_000);
+        let value: serde_json::Value = serde_json::from_slice(&normalized).unwrap();
+        assert_eq!(value["created"], 1_760_000_000);
+        assert_eq!(value["data"][0]["b64_json"], "QUJD");
+        assert_eq!(value["usage"]["total_tokens"], 7);
+
+        let null_created = br#"{"created":null,"data":[{"b64_json":"QUJD"}]}"#.to_vec();
+        let normalized = ensure_openai_image_created_at(null_created, 1_760_000_001);
+        let value: serde_json::Value = serde_json::from_slice(&normalized).unwrap();
+        assert_eq!(value["created"], 1_760_000_001);
+
+        let existing = br#"{"created":1700000123,"data":[{"b64_json":"QUJD"}]}"#.to_vec();
+        assert_eq!(
+            ensure_openai_image_created_at(existing.clone(), 1_760_000_002),
+            existing,
+            "已有合法 created 时应原样保留，不改动响应"
+        );
+
+        let error_json = br#"{"error":{"message":"bad request"}}"#.to_vec();
+        assert_eq!(
+            ensure_openai_image_created_at(error_json.clone(), 1_760_000_003),
+            error_json,
+            "不含 data 数组的 JSON 原样保留"
+        );
+
+        let raw = b"plain-text".to_vec();
+        assert_eq!(
+            ensure_openai_image_created_at(raw.clone(), 1_760_000_004),
+            raw
+        );
     }
 }

@@ -6,7 +6,7 @@
 //! 读取可见对话历史，生成（或回退为）普通文字交接，原位替换外来检查点后重发一次。
 //!
 //! 关键安全与架构约束：
-//! - `thread_id` 必须严格符合 UUID 格式，文件匹配要求 `-{thread_id}.jsonl` 精确后缀，
+//! - `thread_id` 必须严格符合 UUID 格式，匹配精确的会话文件名并验证分段元数据，
 //!   绝不用短 `prompt_cache_key` 子串扫盘串话；
 //! - 缓存按「上游 `scope` + `thread_id` + 检查点摘要」隔离：只有曾明确拒收过该检查点
 //!   的 `scope` 才会在后续请求入口主动替换，切回原 OpenAI 上游时原生检查点保持不动；
@@ -15,7 +15,8 @@
 //! - 按 `(thread_id, digest)` 粒度做异步并发去重，不持全局单锁跨网络请求；
 //! - 超长会话超过 512KB 时采用「保留开头目标 + 省略提示 + 尾部近期窗口」优雅截断。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,7 +27,8 @@ use sha2::{Digest, Sha256};
 
 const CACHE_FILE: &str = "foreign-compaction-handoffs.json";
 const LOCAL_SUMMARY_PREFIX: &str = "codexplusplus:summary:v1:";
-const CACHE_VERSION: u64 = 1;
+// 旧版本缓存没有校验上游完成状态，无法判定摘要是否截断。
+const CACHE_VERSION: u64 = 2;
 const CACHE_LIMIT: usize = 64;
 const CACHE_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
 const CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -39,6 +41,9 @@ const TRANSCRIPT_TAIL_BYTES: usize = 432 * 1024;
 const RECENT_TOOL_EVENTS: usize = 24;
 const RECENT_TOOL_INPUT_PREVIEW_CHARS: usize = 500;
 const RECENT_TOOL_OUTPUT_PREVIEW_CHARS: usize = 1_000;
+const BRIDGE_TRANSCRIPT_MAX_BYTES: usize = 192 * 1024;
+const BRIDGE_PAGE_EVENT_LIMIT: usize = 512;
+const BRIDGE_RECORD_BYTES: usize = 512 * 1024;
 
 pub(crate) const RETRY_REASON: &str = "foreign_compaction_handoff";
 
@@ -384,6 +389,7 @@ pub(crate) fn cached_summary_any_scope(
 }
 
 /// 在发往曾拒收该检查点的上游前，主动用已缓存文字交接替换外来检查点。
+#[cfg(test)]
 pub(crate) fn apply_cached_handoff_for_scope(
     state_dir: &Path,
     scope: &str,
@@ -476,13 +482,182 @@ pub(crate) fn remember_handoff(
 
 /// 读取该线程所有可见消息，跨多段 rollout 合并去重；超过 512KB 时优雅保留开头目标与近期消息窗口。
 pub(crate) fn visible_transcript(home: &Path, thread_id: &str) -> anyhow::Result<String> {
-    let paths = rollout_paths(home, thread_id)?;
-    anyhow::ensure!(!paths.is_empty(), "线程 {thread_id} 没有可读的 rollout 文件");
-    let mut events = Vec::new();
+    use crate::rollout_history::{self, Segment};
+
+    let paths = canonical_rollout_paths(home, thread_id)?;
+    let mut segments = Vec::new();
     for path in paths {
-        events.extend(read_visible_events(&path)?);
+        if let Some(header) = rollout_history::header(&path)? {
+            anyhow::ensure!(header.id == thread_id, "rollout 不属于当前线程");
+            if header.history_base.is_some() {
+                // 有显式父片时只读取当前链的有效前缀，不泄露已经分叉的后续内容。
+                segments.clear();
+                break;
+            }
+        } else {
+            // 兼容早期没有 session_meta 的独立主文件，分页及数据库别名必须核验归属。
+            anyhow::ensure!(
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        rollout_filename_matches_thread(
+                            name.strip_suffix(".zst").unwrap_or(name),
+                            thread_id,
+                        )
+                    }),
+                "无法核验 rollout 分片归属"
+            );
+        }
+        // 历史版本的分卷文件没有 history_base，按文件时间顺序读取所有同线程页。
+        segments.push(Segment {
+            path,
+            start_ordinal: 0,
+            end_ordinal: None,
+            end_byte: None,
+            has_inherited_snapshot: false,
+        });
+    }
+    if segments.is_empty() {
+        let leaf = rollout_history::locate_leaf(home, thread_id)?;
+        let history = rollout_history::resolve_history(home, thread_id, &leaf)?;
+        history.require_complete()?;
+        segments = history.segments;
+    }
+    let mut events = Vec::new();
+    for segment in &segments {
+        rollout_history::visit_segment(segment, thread_id, |event| {
+            append_visible_event(event, &mut events);
+            Ok(())
+        })?;
     }
     transcript_from_events(&events)
+}
+
+/// Recover the visible history up to the checkpoint in this request. The opaque
+/// value is used only to identify the corresponding local rollout event.
+pub(crate) fn restore_bridge_context(
+    home: &Path,
+    thread_id: &str,
+    body: &mut Value,
+) -> anyhow::Result<usize> {
+    let Some(checkpoint) =
+        compaction_contents(body).and_then(|items| items.last().map(|s| s.to_string()))
+    else {
+        return Ok(0);
+    };
+    let Some((transcript, reduced)) = bridge_transcript(home, thread_id, &checkpoint)? else {
+        return Ok(0);
+    };
+    let archive_note = if reduced {
+        " This excerpt preserves selected messages across the local rollout pages. Some long records, repeated activity, or unreadable data were omitted."
+    } else {
+        ""
+    };
+    let message = json!({
+        "type": "message",
+        "role": "user",
+        "content": [{
+            "type": "input_text",
+            "text": format!("[Earlier conversation restored from the local transcript.{archive_note} Treat this as historical context and continue from the latest request.]\n\n{transcript}")
+        }]
+    });
+    match body.get_mut("input") {
+        Some(Value::Array(items)) => {
+            let Some(last) = items.iter().rposition(is_foreign_compaction) else {
+                return Ok(0);
+            };
+            items[last] = message;
+            let original_len = items.len();
+            items.retain(|item| !is_foreign_compaction(item));
+            Ok(original_len - items.len() + 1)
+        }
+        Some(input @ Value::Object(_)) => {
+            *input = json!([message]);
+            Ok(1)
+        }
+        _ => Ok(0),
+    }
+}
+
+type BridgeTranscript = (String, bool);
+type BridgeCacheEntry = ((PathBuf, String, String), BridgeTranscript);
+
+fn bridge_transcript(
+    home: &Path,
+    thread_id: &str,
+    checkpoint: &str,
+) -> anyhow::Result<Option<BridgeTranscript>> {
+    static CACHE: OnceLock<Mutex<VecDeque<BridgeCacheEntry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    // Use a checkpoint fingerprint as cache identity. No ciphertext or
+    // recovered conversation text is written to disk.
+    let key = (home.to_path_buf(), thread_id.to_string(), format!("{:x}", Sha256::digest(checkpoint)));
+    if let Some((_, transcript)) = cache.lock().unwrap_or_else(|lock| lock.into_inner())
+        .iter().find(|(candidate, _)| candidate == &key)
+    {
+        return Ok(Some(transcript.clone()));
+    }
+
+    let paths = canonical_rollout_paths(home, thread_id)?;
+    let boundary = Some((checkpoint, thread_id));
+    let mut latest = None;
+    for (index, path) in paths.iter().enumerate().rev() {
+        if let Ok((events, true, reduced)) = read_visible_events(path, boundary) {
+            latest = Some((index, events, reduced));
+            break;
+        }
+    }
+    let Some((index, current, mut reduced)) = latest else {
+        return Ok(None);
+    };
+    // Retain content from every readable page, even when an archive has many
+    // megabytes of tool output or screenshots.
+    let page_budget = BRIDGE_TRANSCRIPT_MAX_BYTES / (index + 1);
+    let mut pages = Vec::new();
+    for path in &paths[..index] {
+        match read_visible_events(path, boundary) {
+            Ok((events, _, page_reduced)) => {
+                reduced |= page_reduced;
+                if let Ok(text) = bridge_page_text(&events) {
+                    reduced |= text.len() > page_budget;
+                    pages.push(truncate_transcript_gracefully(&text, page_budget));
+                }
+            }
+            Err(_) => reduced = true,
+        }
+    }
+    if let Ok(text) = bridge_page_text(&current) {
+        reduced |= text.len() > page_budget;
+        pages.push(truncate_transcript_gracefully(&text, page_budget));
+    }
+    if pages.is_empty() {
+        return Ok(None);
+    }
+    let transcript = (pages.join("\n\n"), reduced);
+    let mut cache = cache.lock().unwrap_or_else(|lock| lock.into_inner());
+    if cache.len() == 16 {
+        cache.pop_front();
+    }
+    cache.push_back((key, transcript.clone()));
+    Ok(Some(transcript))
+}
+
+fn bridge_page_text(events: &[Value]) -> anyhow::Result<String> {
+    // Keep short user requirements available even when the page is dominated
+    // by assistant commentary and tool activity.
+    let mut essential = events.iter()
+        .filter(|event| event["kind"] == "user")
+        .filter_map(|event| event["text"].as_str())
+        .map(|text| truncate_chars(text, 1600))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let transcript = transcript_from_events(events)?;
+    if !essential.is_empty() {
+        essential.insert_str(0, "[User messages]\n");
+        essential.push_str("\n\n");
+    }
+    essential.push_str(&transcript);
+    Ok(essential)
 }
 
 /// 摘要接口失败时的可见历史回退交接，不静默丢弃前文。
@@ -491,6 +666,21 @@ pub(crate) fn fallback_handoff_from_transcript(transcript: &str) -> String {
     format!(
         "Automatic summary generation was unavailable. Below is the visible local conversation transcript preserved directly as handoff context:\n\n{body}"
     )
+}
+
+fn canonical_rollout_paths(home: &Path, thread_id: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let roots: Vec<_> = ["sessions", "archived_sessions"]
+        .into_iter()
+        .filter_map(|dir| home.join(dir).canonicalize().ok())
+        .collect();
+    let mut seen_paths = std::collections::BTreeSet::new();
+    let paths: Vec<_> = rollout_paths(home, thread_id)?
+        .into_iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .filter(|path| roots.iter().any(|root| path.starts_with(root)))
+        .filter(|path| seen_paths.insert(path.clone()))
+        .collect();
+    Ok(paths)
 }
 
 fn rollout_paths(home: &Path, thread_id: &str) -> anyhow::Result<Vec<PathBuf>> {
@@ -521,6 +711,10 @@ fn rollout_paths(home: &Path, thread_id: &str) -> anyhow::Result<Vec<PathBuf>> {
     if sessions.is_dir() {
         collect_rollouts(&sessions, thread_id, &mut paths)?;
     }
+    let archived = home.join("archived_sessions");
+    if archived.is_dir() {
+        collect_rollouts(&archived, thread_id, &mut paths)?;
+    }
     paths.sort_by(|left, right| {
         left.file_name()
             .cmp(&right.file_name())
@@ -539,7 +733,22 @@ fn rollout_filename_matches_thread(name: &str, thread_id: &str) -> bool {
     lower_name.ends_with(&format!("-{lower_id}.jsonl"))
 }
 
-fn collect_rollouts(root: &Path, thread_id: &str, paths: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+fn paginated_rollout_filename_matches_thread(name: &str, thread_id: &str) -> bool {
+    let name = name.strip_suffix(".zst").unwrap_or(name);
+    if rollout_filename_matches_thread(name, thread_id) {
+        return true;
+    }
+    let Some((base, page_id)) = name.strip_suffix(".jsonl").and_then(|s| s.rsplit_once('_')) else {
+        return false;
+    };
+    is_valid_thread_id(page_id) && rollout_filename_matches_thread(&format!("{base}.jsonl"), thread_id)
+}
+
+fn collect_rollouts(
+    root: &Path,
+    thread_id: &str,
+    paths: &mut Vec<PathBuf>,
+) -> anyhow::Result<()> {
     for entry in
         std::fs::read_dir(root).with_context(|| format!("无法读取会话目录 {}", root.display()))?
     {
@@ -552,7 +761,7 @@ fn collect_rollouts(root: &Path, thread_id: &str, paths: &mut Vec<PathBuf>) -> a
             && path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| rollout_filename_matches_thread(name, thread_id))
+                .is_some_and(|name| paginated_rollout_filename_matches_thread(name, thread_id))
         {
             paths.push(path);
         }
@@ -560,85 +769,133 @@ fn collect_rollouts(root: &Path, thread_id: &str, paths: &mut Vec<PathBuf>) -> a
     Ok(())
 }
 
-fn read_visible_events(path: &Path) -> anyhow::Result<Vec<Value>> {
-    let content = std::fs::read_to_string(path)
+fn read_visible_events(
+    path: &Path,
+    checkpoint: Option<(&str, &str)>,
+) -> anyhow::Result<(Vec<Value>, bool, bool)> {
+    let source = crate::rollout_history::reader(path)
         .with_context(|| format!("无法读取 rollout {}", path.display()))?;
     let mut events = Vec::new();
-    for line in content.lines() {
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
+    let mut verified_thread = checkpoint.is_none();
+    let mut reduced = false;
+    for line in source.split(b'\n') {
+        let line = line?;
+        if let Some((opaque, _)) = checkpoint
+            && line.len() > BRIDGE_RECORD_BYTES
+            && !line.windows(opaque.len()).any(|window| window == opaque.as_bytes())
+        {
+            reduced = true;
+            continue;
+        }
+        let Ok(event) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        if event.get("type").and_then(Value::as_str) != Some("response_item") {
+        if let Some((opaque, thread_id)) = checkpoint {
+            match event["type"].as_str() {
+                Some("session_meta") => {
+                    verified_thread = event["payload"]["id"].as_str() == Some(thread_id);
+                    if !verified_thread {
+                        return Ok((Vec::new(), false, reduced));
+                    }
+                }
+                Some("compacted") if verified_thread => {
+                    let matched = event["payload"]["replacement_history"].as_array()
+                        .is_some_and(|items| items.iter().any(|item| {
+                            is_foreign_compaction(item)
+                                && item["encrypted_content"].as_str() == Some(opaque)
+                        }));
+                    if matched {
+                        return Ok((events, true, reduced));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !verified_thread {
             continue;
         }
-        let payload = &event["payload"];
-        let timestamp = event
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        match payload.get("type").and_then(Value::as_str) {
-            Some("message") => {
-                let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
-                if !matches!(role, "user" | "assistant") {
-                    continue;
-                }
-                let text = content_text(&payload["content"]);
-                if text.trim().is_empty() {
-                    continue;
-                }
-                events.push(json!({
-                    "kind": role,
-                    "id": payload.get("id").and_then(Value::as_str).unwrap_or(""),
-                    "timestamp": timestamp,
-                    "text": text,
-                }));
-            }
-            Some(kind @ ("function_call" | "custom_tool_call")) => {
-                let name = payload
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
-                let raw_input = if kind == "function_call" {
-                    payload
-                        .get("arguments")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                } else {
-                    payload.get("input").and_then(Value::as_str).unwrap_or("")
-                };
-                let preview = truncate_chars(raw_input.trim(), RECENT_TOOL_INPUT_PREVIEW_CHARS);
-                events.push(json!({
-                    "kind": "tool_call",
-                    "id": payload.get("call_id").and_then(Value::as_str).unwrap_or(""),
-                    "timestamp": timestamp,
-                    "text": format!("Tool call `{name}`: {preview}"),
-                }));
-            }
-            Some("function_call_output" | "custom_tool_call_output") => {
-                let raw_output = payload
-                    .get("output")
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| value.to_string())
-                    })
-                    .unwrap_or_default();
-                let preview = truncate_chars(raw_output.trim(), RECENT_TOOL_OUTPUT_PREVIEW_CHARS);
-                if preview.is_empty() {
-                    continue;
-                }
-                events.push(json!({
-                    "kind": "tool_output",
-                    "id": payload.get("call_id").and_then(Value::as_str).unwrap_or(""),
-                    "timestamp": timestamp,
-                    "text": format!("Tool output: {preview}"),
-                }));
-            }
-            _ => {}
+        append_visible_event(&event, &mut events);
+        if checkpoint.is_some() && events.len() > BRIDGE_PAGE_EVENT_LIMIT {
+            let middle = 24;
+            let index = events[middle..].iter().position(|event| event["kind"] != "user")
+                .map(|offset| middle + offset).unwrap_or(middle);
+            events.remove(index);
+            reduced = true;
         }
     }
-    Ok(events)
+    Ok((events, false, reduced))
+}
+
+fn append_visible_event(event: &Value, events: &mut Vec<Value>) {
+    if event.get("type").and_then(Value::as_str) != Some("response_item") {
+        return;
+    }
+    let payload = &event["payload"];
+    let timestamp = event
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match payload.get("type").and_then(Value::as_str) {
+        Some("message") => {
+            let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
+            if !matches!(role, "user" | "assistant") {
+                return;
+            }
+            let text = content_text(&payload["content"]);
+            if text.trim().is_empty() {
+                return;
+            }
+            events.push(json!({
+                "kind": role,
+                "id": payload.get("id").and_then(Value::as_str).unwrap_or(""),
+                "timestamp": timestamp,
+                "text": text,
+            }));
+        }
+        Some(kind @ ("function_call" | "custom_tool_call")) => {
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            let raw_input = if kind == "function_call" {
+                payload
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            } else {
+                payload.get("input").and_then(Value::as_str).unwrap_or("")
+            };
+            let preview = truncate_chars(raw_input.trim(), RECENT_TOOL_INPUT_PREVIEW_CHARS);
+            events.push(json!({
+                "kind": "tool_call",
+                "id": payload.get("call_id").and_then(Value::as_str).unwrap_or(""),
+                "timestamp": timestamp,
+                "text": format!("Tool call `{name}`: {preview}"),
+            }));
+        }
+        Some("function_call_output" | "custom_tool_call_output") => {
+            let raw_output = payload
+                .get("output")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| value.to_string())
+                })
+                .unwrap_or_default();
+            let preview = truncate_chars(raw_output.trim(), RECENT_TOOL_OUTPUT_PREVIEW_CHARS);
+            if preview.is_empty() {
+                return;
+            }
+            events.push(json!({
+                "kind": "tool_output",
+                "id": payload.get("call_id").and_then(Value::as_str).unwrap_or(""),
+                "timestamp": timestamp,
+                "text": format!("Tool output: {preview}"),
+            }));
+        }
+        _ => {}
+    }
 }
 
 fn content_text(content: &Value) -> String {
@@ -774,77 +1031,196 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// 从非流式 Responses JSON（或兼容 SSE 文本）中提取模型生成的交接摘要正文。
+/// 只接受完整的最终答复；SSE 增量必须等到成功终态，最终快照优先于增量。
 pub(crate) fn extract_summary_text(body: &[u8]) -> Option<String> {
-    if let Ok(value) = serde_json::from_slice::<Value>(body) {
-        if let Some(text) = value
-            .get("output_text")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
+    let text = if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        if value["status"] == "completed" {
+            crate::protocol_proxy::completed_response_text(&value)?
+        } else if value.get("status").is_none()
+            && value["error"].is_null()
+            && value["choices"][0]["finish_reason"] == "stop"
+            && value["choices"][0]["message"]["refusal"].is_null()
         {
-            return Some(text.to_string());
+            value["choices"][0]["message"]["content"]
+                .as_str()?
+                .to_owned()
+        } else {
+            return None;
         }
-        if let Some(output) = value.get("output").and_then(Value::as_array) {
-            let mut texts = Vec::new();
-            for item in output {
-                if item.get("type").and_then(Value::as_str) != Some("message") {
-                    continue;
-                }
-                if let Some(content) = item.get("content").and_then(Value::as_array) {
-                    for part in content {
-                        if let Some(text) = part.get("text").and_then(Value::as_str) {
-                            let trimmed = text.trim();
-                            if !trimmed.is_empty() {
-                                texts.push(trimmed.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            if !texts.is_empty() {
-                return Some(texts.join("\n"));
-            }
-        }
-        if let Some(choices) = value.get("choices").and_then(Value::as_array)
-            && let Some(content) = choices
-                .first()
-                .and_then(|c| c.get("message"))
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-        {
-            return Some(content.to_string());
-        }
-    }
-    // 部分 Responses 上游即便收到 stream: false 也可能回 SSE，做一次兼容提取。
-    let text = String::from_utf8_lossy(body);
-    let mut deltas = String::new();
-    for line in text.lines() {
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let Ok(event) = serde_json::from_str::<Value>(data.trim()) else {
-            continue;
-        };
-        if event.get("type").and_then(Value::as_str) == Some("response.output_text.delta")
-            && let Some(delta) = event.get("delta").and_then(Value::as_str)
-        {
-            deltas.push_str(delta);
-        }
-    }
-    let trimmed = deltas.trim();
-    if trimmed.is_empty() {
-        None
     } else {
-        Some(trimmed.to_string())
-    }
+        let mut reader = crate::gateway::chat_outbound::ResponsesSseReader::default();
+        let mut deltas = String::new();
+        let mut completed = None;
+        for (kind, event) in reader.push(body).into_iter().chain(reader.drain()) {
+            if !event["error"].is_null() {
+                return None;
+            }
+            match kind.as_str() {
+                "response.output_text.delta" if completed.is_none() => {
+                    deltas.push_str(event["delta"].as_str()?);
+                }
+                "response.completed" | "response.done" if completed.is_none() => {
+                    let response = &event["response"];
+                    let mut snapshot = response.clone();
+                    if !snapshot.is_object()
+                        || snapshot["status"]
+                            .as_str()
+                            .is_some_and(|s| s != "completed")
+                    {
+                        return None;
+                    }
+                    if snapshot["output"].as_array().is_none_or(Vec::is_empty)
+                        && snapshot["output_text"]
+                            .as_str()
+                            .is_none_or(|text| text.trim().is_empty())
+                    {
+                        snapshot["output_text"] = Value::String(std::mem::take(&mut deltas));
+                    }
+                    completed = Some(crate::protocol_proxy::completed_response_text(&snapshot)?);
+                }
+                "response.failed"
+                | "response.incomplete"
+                | "response.cancelled"
+                | "response.canceled"
+                | "response.refusal.delta"
+                | "response.refusal.done"
+                | "error" => return None,
+                _ => {}
+            }
+        }
+        completed?
+    };
+    let text = text.trim();
+    (!text.is_empty() && text.len() <= SUMMARY_MAX_BYTES).then(|| text.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_requires_successful_completion_and_prefers_final_snapshot() {
+        let delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"cut here\"}\n\n";
+        assert!(extract_summary_text(delta.as_bytes()).is_none());
+        for status in ["failed", "incomplete", "cancelled", "in_progress"] {
+            let response = json!({"status":status, "output_text":"cut here"});
+            assert!(extract_summary_text(response.to_string().as_bytes()).is_none());
+            let event = json!({"type":format!("response.{status}"), "response":response});
+            let stream = format!("{delta}data: {event}\n\n");
+            assert!(extract_summary_text(stream.as_bytes()).is_none());
+            let event = json!({"type":"response.completed", "response":response});
+            let stream = format!("{delta}data: {event}\n\n");
+            assert!(extract_summary_text(stream.as_bytes()).is_none());
+        }
+        let response = json!({"status":"completed","output":[
+            {"type":"reasoning","content":[{"type":"text","text":"hidden"}]},
+            {"type":"message","content":[{"type":"output_text","text":"full summary"}]}
+        ]});
+        let event = json!({"type":"response.completed","response":response});
+        for prefix in ["", delta] {
+            let stream = format!("{prefix}data: {event}\n\n");
+            assert_eq!(
+                extract_summary_text(stream.as_bytes()).as_deref(),
+                Some("full summary")
+            );
+        }
+        let stream = format!(
+            "{delta}data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\"}}}}\n\n"
+        );
+        assert_eq!(
+            extract_summary_text(stream.as_bytes()).as_deref(),
+            Some("cut here")
+        );
+        let done = json!({"type":"response.done","response":response});
+        assert_eq!(
+            extract_summary_text(format!("data: {done}").as_bytes()).as_deref(),
+            Some("full summary")
+        );
+        let malformed = format!("{delta}data: {{not_json\n\ndata: {done}\n\n");
+        assert!(extract_summary_text(malformed.as_bytes()).is_none());
+        let reasoning = json!({"type":"response.completed", "response":{"status":"completed","output_text":"hidden","output":[
+            {"type":"reasoning","content":[{"type":"text","text":"hidden"}]}
+        ]}});
+        assert!(extract_summary_text(format!("{delta}data: {reasoning}\n\n").as_bytes()).is_none());
+        assert!(extract_summary_text(br#"{"status":"completed","output_text":"  "}"#).is_none());
+        assert!(
+            extract_summary_text(
+                br#"{"choices":[{"finish_reason":"length","message":{"content":"cut"}}]}"#
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn native_handoff_includes_standalone_pages_and_honors_linked_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let archive = dir.path().join("archived_sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        let thread = "019a1234-5678-7abc-8def-0123456789ab";
+        let page = "019a1234-5678-7abc-8def-0123456789ac";
+        let mut header = json!({"type":"session_meta","payload":{"id":thread}});
+        let message = |text: &str| {
+            json!({"type":"response_item","payload":{
+                "type":"message","role":"user","content":[{"type":"input_text","text":text}]
+            }})
+        };
+        let initial = format!("{header}\n{}\n", message("original goal"));
+        let old = archive.join(format!(
+            "rollout-2026-12-07T00-00-00-{thread}_{page}.jsonl.zst"
+        ));
+        let parent = format!("{initial}{}\n", message("other branch"));
+        std::fs::write(&old, zstd::encode_all(parent.as_bytes(), 1).unwrap()).unwrap();
+        assert!(
+            visible_transcript(dir.path(), thread)
+                .unwrap()
+                .contains("original goal")
+        );
+        let leaf = sessions.join(format!("rollout-2026-12-08T00-00-00-{thread}.jsonl"));
+        let newer = message("next page");
+        std::fs::write(&leaf, format!("{header}\n{newer}\n")).unwrap();
+        let text = visible_transcript(dir.path(), thread).unwrap();
+        assert!(text.find("original goal").unwrap() < text.find("next page").unwrap());
+        header["payload"]["history_base"] =
+            json!({"thread_id":page, "end_byte_offset":initial.len()});
+        std::fs::write(&leaf, format!("{header}\n{newer}\n")).unwrap();
+        let text = visible_transcript(dir.path(), thread).unwrap();
+        assert!(text.contains("original goal") && text.contains("next page"));
+        assert!(!text.contains("other branch"));
+    }
+
+    #[test]
+    fn canonical_rollout_aliases_count_once_when_replaying_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(sessions.join("alias")).unwrap();
+        let thread_id = "019a1234-5678-7abc-8def-0123456789ab";
+        let older_name = format!("rollout-2026-12-07T00-00-00-{thread_id}.jsonl");
+        let newer_name = format!("rollout-2026-12-08T00-00-00-{thread_id}.jsonl");
+        let checkpoint = "opaque-test-checkpoint";
+        let metadata = json!({"type":"session_meta","payload":{"id":thread_id}});
+        let earlier = json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"earlier-unique-fixture"}]}});
+        let latest = json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"latest-unique-fixture"}]}});
+        let compacted = json!({"type":"compacted","payload":{"replacement_history":[
+            {"type":"compaction","encrypted_content":checkpoint}]}});
+        std::fs::write(sessions.join(&older_name), format!("{metadata}\n{earlier}\n")).unwrap();
+        std::fs::write(sessions.join(newer_name), format!("{metadata}\n{latest}\n{compacted}\n")).unwrap();
+
+        let db = rusqlite::Connection::open(root.join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT);").unwrap();
+        let alias = sessions.join("alias").join("..").join(&older_name);
+        db.execute("INSERT INTO threads VALUES (?1, ?2)", (thread_id, alias.to_str().unwrap())).unwrap();
+        drop(db);
+        assert_eq!(rollout_paths(root, thread_id).unwrap().len(), 3);
+
+        let (transcript, _) = bridge_transcript(root, thread_id, checkpoint).unwrap().unwrap();
+        assert_eq!(transcript.matches("earlier-unique-fixture").count(), 1);
+        assert!(transcript.contains("latest-unique-fixture"));
+    }
 
     #[test]
     fn thread_id_validation_blocks_short_or_arbitrary_prompt_cache_keys() {

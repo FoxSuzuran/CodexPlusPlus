@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' https://ads.codexpp.cc https://raw.githubusercontent.com https://cdn.jsdelivr.net; frame-src 'self'; object-src 'none'; base-uri 'self'">
 <title>使用教程 — Codex++</title>
 <meta name="description" content="Codex++ 使用教程：从安装、添加供应商、选聚合或直连，到路由、内置拓展、Claude Desktop、Computer Use 与子 Agent 协作，一步步上手。">
 <meta property="og:type" content="article">
@@ -47,7 +48,7 @@
       <a href="index.html#community">社区</a>
     </nav>
     <div class="nav-actions">
-      <span class="nav-version mono" data-site-version>v2.2.0</span>
+      <span class="nav-version mono" data-site-version hidden></span>
       <button class="icon-btn" type="button" data-theme-toggle aria-label="切换明暗主题">
         <svg class="i-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
         <svg class="i-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
@@ -239,7 +240,7 @@
         <li><b>直连</b>：点一家供应商的「使用」，Codex 直接连它。离不开本地服务的供应商收在列表下方；在聚合时点「使用」，会先断开本地服务再切过去。详见 <a href="#direct">Codex 直连与多开</a>。</li>
       </ul>
       <h3>Codex 登录身份</h3>
-      <p>同一页下面的「Codex 登录身份」决定 Codex 自己用哪个身份登录：<span class="ui">ChatGPT 账号</span> <span class="ui">虚拟账号</span> <span class="ui">不登录</span>。选虚拟账号时，用 API Key 也能打开代码审查、图像、插件等 ChatGPT 专属入口，模型仍走你选的供应商；官方登录的供应商下虚拟账号不可选。改完关掉所有 Codex 实例，从 Codex++ 重新启动。</p>
+      <p>同一页下面的「Codex 登录身份」决定 Codex 自己用哪个身份登录：<span class="ui">ChatGPT 账号</span> <span class="ui">纯 API</span>。纯 API 下打开<span class="ui">解锁更多入口</span>，用 API Key 也能打开代码审查、图像、插件等 ChatGPT 专属入口，模型仍走你选的供应商；官方登录的供应商下打不开这个开关。改完关掉所有 Codex 实例，从 Codex++ 重新启动；直接打开 Codex 时仍是普通的纯 API，不受影响。</p>
       <h3>其他 Agent</h3>
       <div class="g-table">
         <table>
@@ -366,7 +367,7 @@
       <h3>Codex 下面的其他页面</h3>
       <ul>
         <li><b>启动急救</b>：Codex 打不开时用。可以关掉内置拓展总开关、切独立模式、逐个关本地拓展、恢复默认皮肤；</li>
-        <li><b>Codex 插件</b>：官方插件目录的快照，选了虚拟账号时不登录 ChatGPT 也能装；Codex++ 自己的拓展在「万物皆拓展」里；</li>
+        <li><b>Codex 插件</b>：官方插件目录的快照，打开「解锁更多入口」后不登录 ChatGPT 也能装；Codex++ 自己的拓展在「万物皆拓展」里；</li>
         <li><b>万物皆拓展</b>：精选、社区、本地、我发布的、导入 dsh 插件几个页签，右上方有「对话造拓展」和「热重载拓展」；</li>
         <li><b>微信连接</b>：扫码连接本机 Codex，出门也能派活；</li>
         <li><b>远程控制</b>：在浏览器或手机上操控 Codex 的会话；还能配置钉钉、飞书群机器人，任务完成、出错或等审批时推送到群里；</li>
@@ -386,7 +387,7 @@
           <tbody>
             <tr><td>官方登录</td><td>使用 ChatGPT / Codex 官方账号，官方额度与插件市场。</td></tr>
             <tr><td>官方登录 + API</td><td>保留官方登录与插件入口，模型请求走兼容 API，不消耗官方额度。</td></tr>
-            <tr><td>纯 API</td><td>自定义 Base URL / Key，无需官方账号；想要插件等专属入口，「Codex 登录身份」选虚拟账号。</td></tr>
+            <tr><td>纯 API</td><td>自定义 Base URL / Key，无需官方账号；想要插件等专属入口，在「Codex 登录身份」下打开「解锁更多入口」。</td></tr>
             <tr><td>故障转移 / 模型聚合</td><td><b>故障转移</b>：多家之间失败切换与轮转；<b>模型聚合</b>：带 <code>cpx-供应商ID/模型名</code> 前缀的模型固定发往对应成员。</td></tr>
           </tbody>
         </table>
@@ -574,7 +575,7 @@ another-model<span class="h">[128000]</span></code></pre>
       <h2>获取帮助</h2>
       <p>遇到问题，请到 <a href="https://github.com/BigPizzaV3/CodexPlusPlus/issues" target="_blank" rel="noopener">GitHub Issues</a> 反馈，附上系统、Codex++ 版本、复现步骤与<b>已脱敏</b>的日志。也欢迎来 <a href="https://qm.qq.com/q/FFDPFRneA" target="_blank" rel="noopener">QQ 交流 5 群 · 1140387985</a>（前四群已满）或 <a href="https://t.me/CodexPlusPlus" target="_blank" rel="noopener">Telegram 频道</a> 交流使用经验。</p>
       <div class="g-next" style="margin-top:22px">
-        <a class="btn btn-primary btn-lg" href="https://github.com/BigPizzaV3/CodexPlusPlus/releases" target="_blank" rel="noopener">下载最新版 <span data-site-version>v2.2.0</span></a>
+        <a class="btn btn-primary btn-lg" href="https://github.com/BigPizzaV3/CodexPlusPlus/releases/latest" target="_blank" rel="noopener">下载最新版 <span data-site-version></span></a>
         <a class="btn btn-ghost btn-lg" href="https://github.com/BigPizzaV3/CodexPlusPlus/blob/main/CHANGELOG.md" target="_blank" rel="noopener">查看更新日志</a>
       </div>
     </section>
@@ -640,6 +641,6 @@ another-model<span class="h">[128000]</span></code></pre>
     update();
   })();
 </script>
-<script src="js/site.js?v=20261031-1"></script>
+<script src="js/site.js?v=20261226-1"></script>
 </body>
 </html>

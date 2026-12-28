@@ -61,6 +61,7 @@ function runtime(sharedWindow: any = {}, initialSettings?: any) {
       patch: patchModelContainer, install: installModelJsonResponsePatch,
       installMessages: patchAppServerModelMessages, record: recordModelListRequest,
       patchMcp: patchMcpModelResponseData, patchAppResult: patchAppServerModelResult,
+      sync: syncCodexPlusGroupModelQueries,
       allowed: codexPureApiAllowedModelSet,
       patchStatsig: patchStatsigModelDynamicConfig,
       installStatsig: patchStatsigModelWhitelist,
@@ -139,6 +140,7 @@ it("refreshes the local provider label and config only on a source switch, befor
     ["config", "effective", "ssh:other"], ["config", "read-response", "ssh:other"],
     ["user-saved-config", "ssh:other"], ["gateway-oauth", "read", "ssh:other"],
     ["config", "requirements", "local"], ["accounts", "check"], ["threads", "local"],
+    ["models", "list", "local", "team", { accountId: "team" }],
   ];
   const models = nativeQueryKey();
   const { client, pending } = queryClient([...views, ...other, ...dependencies, models]
@@ -441,6 +443,31 @@ it("a failed forced refresh never reuses a snapshot from another fingerprint or 
   }
 });
 
+it("turn/start runtimeContext reuses fresh matching catalog or joins in-flight refresh without duplicate IPC", async () => {
+  const r = runtime();
+  const first = r.api.load(true);
+  r.pending.shift()!.resolve(runtimeContextCatalog(["a/sol", "b/terra"]));
+  await first;
+
+  // 10 秒内且指纹与模型一致：允许复用热缓存，不发额外 /codex-model-catalog 请求。
+  const cached = await r.api.runtimeContext({ model: "b/terra" }, true, true);
+  assert.equal(cached.model, "b/terra");
+  assert.equal(cached.config.model_context_window, 1000000);
+  assert.equal(r.pending.length, 0);
+
+  // 选模型触发了同指纹在途刷新时：turn/start 直接合并等待该请求，不再并发发第二份。
+  r.tick(15000);
+  const pickerRefresh = r.api.load(true);
+  assert.equal(r.pending.length, 1);
+  const joined = r.api.runtimeContext({ model: "a/sol" }, true, true);
+  assert.equal(r.pending.length, 1, "must join in-flight same-identity catalog refresh");
+  r.pending.shift()!.resolve(runtimeContextCatalog(["a/sol", "b/terra"]));
+  await pickerRefresh;
+  const result = await joined;
+  assert.equal(result.model, "a/sol");
+  assert.equal(result.config.model_context_window, 1000000);
+});
+
 it("changes source when the active supplier keeps its ID but changes mode or protocol", async () => {
   for (const change of [{ relayMode: "official" }, { protocol: "chat" }]) {
     const r = runtime({}, {
@@ -533,6 +560,51 @@ it("restores native image input after removing a text-only override with unchang
   assert.deepEqual(value.models[0].inputModalities, ["text", "image", "audio"]);
   assert.equal(r.api.patch(value), false);
 });
+
+for (const relayMode of ["pureApi", "official"]) {
+  it(`restores native page capabilities and prefers later native rows after concatenation (${relayMode})`, async () => {
+    const r = runtime({}, { relayProfilesEnabled: true, activeRelayId: "gateway",
+      relayProfiles: [{ id: "gateway", relayMode }] });
+    const names = ["team/vision", "team/other"];
+    await load(r, names, { [names[0]]: { input_modalities: ["text"], supportsImageDetailOriginal: false } });
+    const native = Object.freeze({ model: names[0], hidden: false, inputModalities: ["text", "image"],
+      supportsImageDetailOriginal: true });
+    const next = { model: names[1], hidden: false, displayName: "Native second page" };
+    const first = r.api.patchAppResult("model/list", { data: [native], nextCursor: "1" },
+      "local", { cursor: null, limit: 1 });
+    const tail = r.api.patchAppResult("model/list", { data: [next], nextCursor: null },
+      "local", { cursor: first.nextCursor, limit: 1 });
+    assert.deepEqual(Array.from(first.data[0].inputModalities), ["text"]);
+    assert.equal(first.data[1].model, next.model);
+    assert.equal(tail.data[0], next);
+    const query = { queryKey: nativeQueryKey(), state: { data: {
+      data: [...first.data, ...tail.data], nextCursor: tail.nextCursor,
+    } } };
+    let writes = 0;
+    r.window.testQueryClient = {
+      getQueryCache: () => ({ getAll: () => [query], findAll: () => [query] }),
+      invalidateQueries: async () => {},
+      setQueryData(_key: unknown[], data: typeof query.state.data) {
+        writes++;
+        query.state.data = structuredClone(data);
+        return query.state.data;
+      },
+    };
+    r.api.sync();
+    r.api.sync();
+    assert.equal(writes, 1);
+    assert.deepEqual(query.state.data.data.map(row => row.model), names);
+    assert.equal(query.state.data.data[1].displayName, next.displayName);
+    assert.equal(query.state.data.data[0].supportsImageDetailOriginal, false);
+    assert.deepEqual(query.state.data.data[0].inputModalities, ["text"]);
+    query.state.data.data = [...query.state.data.data];
+    await load(r, names);
+    assert.deepEqual(query.state.data.data, [native, next]);
+    assert.equal(query.state.data.nextCursor, null);
+    r.api.sync();
+    assert.equal(writes, 2);
+  });
+}
 
 it("catalog image capability reaches native descriptors only when declared (#3042)", async () => {
   const r = runtime();

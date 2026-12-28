@@ -206,12 +206,14 @@ fn view_flattens_turn_history_in_display_order() {
 #[test]
 fn offline_view_reads_sidecar_thread() {
     let thread = json!({
-        "id": "thread-2", "name": null, "preview": "第一句话", "cwd": "/w", "model": "m",
+        "id": "thread-2", "name": null, "preview": "第一句话", "cwd": "/w", "model": "m", "reasoningEffort": "medium",
         "turns": [{ "id": "t1", "status": "completed", "items": [{ "type": "userMessage", "content": [{ "type": "text", "text": "第一句话" }] }] }]
     });
     let view = build_offline_view(&thread);
     assert_eq!(view["live"], false);
     assert_eq!(view["title"], "第一句话", "没有名字时用 preview");
+    assert_eq!(view["controls"]["model"], "m");
+    assert_eq!(view["controls"]["effort"], "medium");
     assert_eq!(view["turns"][0]["items"][0]["text"], "第一句话");
     assert_eq!(view["requests"], json!([]));
 }
@@ -380,6 +382,65 @@ fn pairing_issues_device_tokens_that_can_be_revoked() {
 }
 
 #[test]
+fn failed_device_changes_keep_authorization_and_pairing_retryable() {
+    use codex_plus_core::remote_control::devices::{self, Role};
+    let _guard = crate::common::global_state_lock();
+    let temp = TempState::new();
+    let path = temp.dir.path().join("remote-control.json");
+    let backup = temp.dir.path().join("saved.json");
+    let first = devices::start_pairing(Role::View);
+    let (device, token) = devices::redeem(&first.code, "一").unwrap();
+    let next = devices::start_pairing(Role::Message);
+
+    // 用目录临时占住文件路径，在各平台都能稳定制造持久化失败。
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(devices::set_role(&device.id, Role::Full).is_err());
+    assert_eq!(devices::authorize_device(&token, None).unwrap().role(), Role::View);
+    assert!(devices::revoke(&device.id).is_err());
+    assert!(devices::device_exists(&device.id));
+    assert!(devices::redeem(&next.code, "二").is_err());
+    assert_eq!(devices::list().len(), 1);
+    assert!(devices::current_pairing().is_some());
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&backup, &path).unwrap();
+    devices::revoke(&device.id).unwrap();
+    let (paired, _) = devices::redeem(&next.code, "二").unwrap();
+    devices::reload();
+    assert!(devices::current_pairing().is_none());
+    assert_eq!(devices::list(), vec![paired]);
+}
+
+#[cfg(unix)]
+#[test]
+fn device_changes_wait_for_a_successful_atomic_write() {
+    use codex_plus_core::remote_control::{self as remote, devices::{self, Role}};
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = crate::common::global_state_lock();
+    let temp = TempState::new();
+    let (device, token) = devices::redeem(&devices::start_pairing(Role::View).code, "test").unwrap();
+    let original = temp.state_text();
+    let next = devices::start_pairing(Role::Message);
+    let folder = temp.dir.path();
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // 有些 CI 进程即使对只读目录也有写入权，这种环境由上面的路径故障回归覆盖。
+    let can_write = std::fs::File::create(folder.join("probe")).is_ok();
+    let role = devices::set_role(&device.id, Role::Full);
+    let revoke = devices::revoke(&device.id);
+    let redeem = devices::redeem(&next.code, "next");
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if can_write { return; }
+    assert!(role.is_err() && revoke.is_err() && redeem.is_err());
+    assert_eq!(temp.state_text(), original);
+    assert_eq!(devices::authorize_device(&token, None).unwrap().role(), Role::View);
+    assert_eq!(devices::list().len(), 1);
+    devices::revoke(&device.id).unwrap();
+    let (new_device, _) = devices::redeem(&next.code, "next").unwrap();
+    assert_eq!(remote::load_state_from(&remote::state_path()).devices, vec![new_device]);
+}
+
+#[test]
 fn pairing_code_is_voided_after_too_many_wrong_attempts() {
     use codex_plus_core::remote_control::devices::{self, Role};
     let _guard = crate::common::global_state_lock();
@@ -543,6 +604,36 @@ fn state_round_trips_and_defaults_to_disabled() {
 
     std::fs::write(&path, b"not json").unwrap();
     assert_eq!(load_state_from(&path), RemoteControlState::default(), "坏文件按默认处理");
+}
+
+#[test]
+fn startup_preserves_incompatible_and_unchanged_remote_state() {
+    use codex_plus_core::remote_control::{self as remote, devices};
+    let _guard = crate::common::global_state_lock();
+    let temp = TempState::new();
+    let path = temp.dir.path().join("remote-control.json");
+    let incompatible = r#"{"devices":[{"id":"one","name":"test","role":"future","tokenSha256":"test","createdAt":0}]}"#;
+    std::fs::write(&path, incompatible).unwrap();
+    remote::start_from_saved_state();
+    assert!(remote::status()["error"].is_string());
+    assert!(remote::update_state(|state| state.lan_enabled = true).is_err());
+    assert_eq!(temp.state_text(), incompatible);
+
+    let restored = incompatible.replace("future", "view");
+    std::fs::write(&path, &restored).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+        let unreadable = std::fs::read(&path).is_err();
+        remote::start_from_saved_state();
+        if unreadable { assert!(remote::status()["error"].is_string()); }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(temp.state_text(), restored);
+    }
+    remote::start_from_saved_state();
+    assert_eq!(temp.state_text(), restored, "启动没有改动时保留原始文件");
+    assert!(devices::device_exists("one"), "载入失败后应重试读取设备");
 }
 
 /// 服务启停：起在空闲端口上，网页可访问、`/api` 没令牌被拒、Host 不对被拒，停掉后端口释放。
@@ -749,7 +840,7 @@ fn current_controls_prefer_thread_settings() {
         },
         "latestCollaborationMode": { "mode": "plan", "settings": {} }
     });
-    assert_eq!(current_controls(&state), json!({ "model": "gpt-6-luna", "effort": "high", "serviceTier": null, "permissionMode": "full-access", "collaborationMode": "plan" }));
+    assert_eq!(current_controls(&state), json!({ "model": "gpt-6-luna", "effort": "high", "serviceTier": null, "permissionMode": "full-access", "sandbox": "danger-full-access", "collaborationMode": "plan" }));
     // 会话设置还没下发时退回 latest*
     let fresh = json!({ "latestModel": "mock-model", "latestReasoningEffort": null });
     assert_eq!(current_controls(&fresh)["model"], "mock-model");
@@ -760,8 +851,14 @@ fn current_controls_prefer_thread_settings() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_page_bridge_route_shares_the_manager_dispatch() {
     use codex_plus_core::remote_control::{bridge_route, dispatch, mark_hosted_by_this_process};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let _guard = crate::common::global_state_lock();
     let _temp = TempState::new();
+    let changes = std::sync::Arc::new(AtomicUsize::new(0));
+    let notified = changes.clone();
+    codex_plus_core::remote_control::on_bridge_change(move || {
+        notified.fetch_add(1, Ordering::SeqCst);
+    });
 
     // 管理器还没标记托管时（例如 bridge 跑在别的进程）不能在这里起服务。
     // 托管标记是进程级的：同进程里别的用例先标记过就跳过这一步。
@@ -782,8 +879,10 @@ async fn codex_page_bridge_route_shares_the_manager_dispatch() {
     assert!(dispatch("startPairing", &json!({ "role": "full" })).unwrap_err().to_string().contains("局域网"), "没开局域网不能配对");
     assert!(dispatch("startPairing", &json!({ "role": "root" })).is_err(), "未知权限");
     assert!(dispatch("revokeDevice", &json!({ "id": "missing" })).is_err());
+    assert_eq!(changes.load(Ordering::SeqCst), 0, "状态轮询不会再触发管理器刷新");
     let cancelled = bridge_route(&json!({ "action": "cancelPairing" })).unwrap();
     assert_eq!(cancelled["pairing"], Value::Null);
+    assert_eq!(changes.load(Ordering::SeqCst), 1);
 }
 
 /// Codex 远程控制页的「钉钉与飞书通知」（bridge `/remote-control/robots`）：与管理器共用一份分发，
@@ -871,18 +970,25 @@ fn web_page_offers_both_conversation_styles() {
     // 加号：照片 / 拍照 / 文件；上传后在输入框上方显示，发消息时带上
     assert!(page.contains("function openAttachSheet()") && page.contains(r#"pickFiles("image/*", "environment")"#));
     assert!(page.contains(r#"$("mPlus").onclick = openAttachSheet;"#));
-    assert!(page.contains(r#"await api("POST", `/threads/${state.current}/messages`, { text, attachments });"#));
+    assert!(page.contains(r#"await api("POST", `/threads/${target}/messages`, { text, attachments });"#));
     // 新建会话：列表上可浏览文件夹；项目里的 ⊕ 直接用该项目目录
     assert!(page.contains("function openFolderSheet(start, onPick)") && page.contains(r#"api("GET", `/fs/dirs"#));
-    assert!(page.contains(r#"$("mProjectNew").onclick = () => openNewSheet(ui.project);"#));
+    assert!(page.contains(r#"$("mProjectNew").onclick = () => openNewSheet(ui.project?.cwd);"#));
 }
 
-/// Codex 样式照 Codex 桌面版：图标栏 + 侧栏（新聊天 / 项目 / 最近）+ 居中对话 + 输入卡片；会话按工作目录归到项目。
+/// Codex 样式照 Codex 桌面版：图标栏 + 侧栏（新聊天 / 项目 / 最近）+ 居中对话 + 输入卡片；会话按所属项目归组。
 #[test]
 fn web_page_groups_sessions_by_project() {
     let page = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/remote-control/index.html")).unwrap();
-    assert!(page.contains("function projectsOf(threads)"), "按工作目录归组");
-    assert!(page.contains(r#"const key = thread.cwd || "";"#), "没记目录的会话单独一组");
+    assert!(page.contains("function projectsOf(threads)"), "按所属项目归组");
+    assert!(
+        page.contains(r#"const projectKey = (thread) => (thread.project?.id ? `project:${thread.project.id}` : `cwd:${thread.cwd || ""}`);"#)
+            && page.contains("const key = projectKey(thread);"),
+        "归在 Codex 项目里的会话用项目分组，其余用工作目录；没记目录的会话单独一组"
+    );
+    assert!(page.contains("name: owned?.name || baseName(thread.cwd)"), "项目显示 Codex 里的名字，没有项目就显示目录名");
+    assert!(page.contains(r#"const baseName = (path) => pathParts(path).pop() || path || "未记录项目";"#) && page.contains(r#"split(/[\\/]/)"#), "Windows 目录用反斜杠，两种分隔符都要认");
+    assert!(page.contains("state.expanded.has(project.key)"), "展开状态跟着分组走");
     assert!(page.contains("project.updatedAt = Math.max(project.updatedAt"), "项目按最近活动排序");
     assert!(page.contains("if (isRunning(thread)) project.running += 1;"), "项目上带运行中数量");
     // 侧栏三段，项目可展开看会话，悬停「新建」直接在该项目里开新聊天（不用选目录）
@@ -891,7 +997,8 @@ fn web_page_groups_sessions_by_project() {
     }
     assert!(page.contains("add.onclick = (event) => { event.stopPropagation(); newChat(project.cwd); };"));
     // 新聊天：先停在空白页，第一句话发出去才建会话；项目从输入卡片下方选，也能浏览文件夹
-    assert!(page.contains("async function createAndSend(text, attachments)"));
+    assert!(page.contains("async function createAndSend(draft, text, attachments)"));
+    assert!(page.contains("if (!draft.createdThreadId)"), "首发失败后应沿用已创建的会话");
     assert!(page.contains(r#"const data = await api("POST", "/threads", { cwd, text: attachments.length ? undefined : text || undefined });"#));
     assert!(page.contains("m.openFolderSheet(state.draftCwd || null"), "新聊天可浏览这台电脑的文件夹");
     // 对话：助手回复按 Markdown 显示（只建 DOM），命令可展开，改文件卡片带 +N -M
@@ -905,7 +1012,7 @@ fn web_page_groups_sessions_by_project() {
     // 窄屏：会话页「‹」回侧栏
     let back_start = page.find(r#"$("back").onclick"#).expect("有返回按钮的处理函数");
     let back_body = &page[back_start..(back_start + 300).min(page.len())];
-    for line in [r#"$("app").classList.remove("viewing")"#, "state.current = null", "renderThreads();"] {
+    for line in [r#"$("app").classList.remove("viewing")"#, "switchConversation(null)", "renderThreads();"] {
         assert!(back_body.contains(line), "「‹」缺少 {line}");
     }
 }
@@ -966,8 +1073,11 @@ fn background_permission_presets_map_to_sandbox_policies() {
 #[test]
 fn sending_prefers_native_then_legacy_then_background_without_navigation() {
     let service = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/remote_control/service.rs")).unwrap();
-    // send() 转给 send_with()（带附件的那个），检查真正干活的那个。
-    let send = &service[service.find("pub async fn send_with(").unwrap()..];
+    // send() 转给 send_with() 再转给 send_with_id()，检查真正干活的那个。
+    let send_with = &service[service.find("pub async fn send_with(").unwrap()..];
+    let send_with = &send_with[..send_with.find("\n    }\n").unwrap()];
+    assert!(send_with.contains("self.send_with_id("));
+    let send = &service[service.find("pub(crate) async fn send_with_id(").unwrap()..];
     let send = &send[..send.find("\n    }\n").unwrap()];
     assert!(!send.contains("open_thread"), "发消息不能让桌面打开会话");
     assert!(send.find("desktop_for").unwrap() < send.find("self.follower").unwrap());
@@ -1298,11 +1408,13 @@ fn thread_markdown_image_extraction_and_validation() {
     let canonical_jpg = jpg.canonicalize().unwrap();
     let canonical_png = png.canonicalize().unwrap();
 
-    assert_eq!(resolve_local_image_path(&format!("<{}>", jpg.display()), None), Some(canonical_jpg.clone()));
+    assert_eq!(resolve_local_image_path(&format!("<{}>", jpg.display()), None), None, "缺少会话 cwd 时不得放行工作区外任意本地图片");
+    assert_eq!(resolve_local_image_path(&format!("<{}>", jpg.display()), Some(dir.path())), Some(canonical_jpg.clone()));
     assert_eq!(resolve_local_image_path("鹈鹕/计算器-123×999.jpg", Some(dir.path())), Some(canonical_jpg.clone()));
-    assert_eq!(resolve_local_image_path(&format!("file://{}", jpg.display()), None), Some(canonical_jpg.clone()));
+    assert_eq!(resolve_local_image_path(&format!("file://{}", jpg.display()), Some(dir.path())), Some(canonical_jpg.clone()));
+    assert_eq!(resolve_local_image_path(&format!("file://{}", jpg.display()), None), None, "无 cwd 边界时拒绝 file:// 本地图片");
     assert_eq!(resolve_local_image_path("https://example.com/a.jpg", None), None);
-    assert_eq!(resolve_local_image_path(&secret.to_string_lossy(), None), None, "非图片文件必须拒绝");
+    assert_eq!(resolve_local_image_path(&secret.to_string_lossy(), Some(dir.path())), None, "非图片文件必须拒绝");
 
     #[cfg(unix)]
     {
@@ -1591,4 +1703,894 @@ fn service_tier_settings_parse_normalize_and_reflect() {
     assert!(page.contains("function createPowerSlider("));
     assert!(page.contains("PS_FRAGMENT_SHADER"));
     assert!(page.contains("changeSettings({ serviceTier })"));
+}
+
+/// 与真实侧车走相同的 stdio 接口，用临时目录里的信号控制回执、迁移、退订和退出。
+#[cfg(unix)]
+fn mock_background() -> (tempfile::TempDir, std::sync::Arc<codex_plus_core::remote_control::service::RemoteService>) {
+    use codex_plus_core::remote_control::service::{RemoteService, ServiceConfig};
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("Mock.app");
+    let cli = app.join("Contents/Resources/codex");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    for folder in ["A", "B"] {
+        std::fs::create_dir(root.path().join(folder)).unwrap();
+    }
+    std::fs::write(&cli, r#"#!/bin/sh
+exec "${NODE_BIN:-node}" "$CODEX_HOME/background.cjs"
+"#).unwrap();
+    std::fs::write(root.path().join("background.cjs"), r#"
+const fs = require("node:fs");
+const path = require("node:path");
+const file = name => path.join(process.env.CODEX_HOME, name);
+const mark = (name, data = "ready") => fs.writeFileSync(file(name), data);
+const loaded = new Set();
+const send = message => process.stdout.write(JSON.stringify(message) + "\n");
+function waitFor(name, callback) {
+  const timer = setInterval(() => { if (fs.existsSync(file(name))) { clearInterval(timer); callback(); } }, 5);
+}
+require("node:readline").createInterface({input: process.stdin}).on("line", line => {
+  const {id, method, params = {}} = JSON.parse(line);
+  if (id === undefined) return;
+  const ok = result => send({id, result});
+  const reject = () => send({id, error: {code: -32600, message: "rejected"}});
+  const threadId = params.threadId;
+  const moved = fs.existsSync(file("moved"));
+  switch (method) {
+    case "initialize": return ok({});
+    case "project/list": return ok({data: []});
+    case "thread/list": {
+      if (params.searchTerm === "body") return reject();
+      if (params.cursor && params.cursor !== "title+/50") return reject();
+      const start = params.cursor ? 50 : 0;
+      const data = Array.from({length: start ? 1 : 50}, (_, i) => ({
+        id: "title-" + (start + i), name: params.searchTerm, archived: params.archived,
+      }));
+      return ok({data, nextCursor: start ? null : "title+/50"});
+    }
+    case "thread/search": {
+      if (params.searchTerm === "match") return ok({data: []});
+      if (params.cursor && params.cursor !== "body-2") return reject();
+      const row = id => ({thread: {id, archived: params.archived}, snippet: "matching"});
+      if (params.cursor) return ok({data: [row("title-50"), row("body-2")]});
+      return ok({data: [row("title-0"), row("body-1")], nextCursor: "body-2"});
+    }
+    case "thread/read":
+      if (fs.existsSync(file("recovered"))) {
+        const type = fs.readFileSync(file("recovered"), "utf8");
+        const turns = type === "active" ? [{id: "recovered-turn", status: "inProgress", items: []}] : [];
+        return ok({thread: {id: threadId, status: {type}, turns}});
+      }
+      return ok({thread: {id: threadId, cwd: file(moved ? "B" : "A"), model: "original", reasoningEffort: "high",
+        turns: moved ? [{id: "external", status: "completed", items: []}] : []}});
+    case "thread/start": loaded.add("new"); return ok({thread: {id: "new"}});
+    case "thread/name/set": return reject();
+    case "thread/resume":
+      loaded.add(threadId);
+      mark("cwd", path.basename(params.cwd));
+      return ok({model: "original", reasoningEffort: "high"});
+    case "thread/loaded/list":
+      if (fs.existsSync(file("busy")) && !params.cursor) return ok({data: ["other"], nextCursor: "loaded-2"});
+      return ok({data: [...loaded]});
+    case "thread/unsubscribe":
+      if (fs.existsSync(file("busy"))) { mark("unload-failed"); return reject(); }
+      loaded.delete(threadId);
+      mark("released-" + threadId);
+      return ok({});
+    case "model/list":
+      if (!params.cursor) return ok({data: [{model: "original", defaultReasoningEffort: "low"}], nextCursor: "models-2"});
+      return ok({data: [{model: "next", defaultEffort: "medium"}]});
+    case "turn/steer": return ok({turnId: params.expectedTurnId});
+    case "turn/start": {
+      const text = params.input[0].text;
+      mark("params", JSON.stringify(params));
+      const turn = {id: "active", status: "inProgress", items: []};
+      if (text === "lost") return;
+      if (text === "reject") return waitFor("proceed", reject);
+      if (text === "wait") return waitFor("proceed", () => ok({turn}));
+      if (text === "exit") { waitFor("exit", () => process.exit()); return ok({turn}); }
+      turn.status = "completed";
+      send({method: "turn/completed", params: {threadId, turn}});
+      return ok({turn});
+    }
+    default: return reject();
+  }
+});
+"#).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let service = RemoteService::new(ServiceConfig {
+        codex_home: root.path().to_owned(), app_dir: Some(app), debug_port: Some(0),
+    });
+    (root, service)
+}
+
+#[cfg(unix)]
+async fn wait_for_background(condition: impl Fn() -> bool) {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() { tokio::time::sleep(Duration::from_millis(5)).await; }
+    }).await.expect("等待模拟后台状态超时");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn search_pages_titles_and_content_independently_over_http() {
+    use codex_plus_core::remote_control::server::{Scope, ServerContext, serve};
+
+    let (_root, service) = mock_background();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "search-test";
+    let server = tokio::spawn(serve(listener, std::sync::Arc::new(ServerContext {
+        service: service.clone(), token: token.to_owned(), port, scope: Scope::Loopback, tunnel: None,
+    })));
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let page = |query: &str| {
+        let request = client.get(format!("http://127.0.0.1:{port}/api/threads?query={query}")).bearer_auth(token);
+        async move {
+            let response: Value = request.send().await.unwrap().json().await.unwrap();
+            assert_eq!(response["ok"], true, "{response}");
+            response["data"].clone()
+        }
+    };
+    let first = page("match").await;
+    assert_eq!(first["threads"].as_array().unwrap().len(), 50);
+    let second = page(&format!("match&cursor={}", first["nextCursor"].as_str().unwrap())).await;
+    assert_eq!(second["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(second["threads"][0]["id"], "title-50");
+    assert!(second["nextCursor"].is_null());
+
+    let first = page("mixed&archived=true").await;
+    assert_eq!(first["threads"].as_array().unwrap().len(), 51);
+    assert_eq!(first["threads"][0]["id"], "title-0");
+    assert_eq!(first["threads"][50]["snippet"], "matching");
+    let second = page(&format!("mixed&archived=true&cursor={}", first["nextCursor"].as_str().unwrap())).await;
+    assert_eq!(second["threads"].as_array().unwrap().len(), 2);
+    assert_eq!(second["threads"][0]["id"], "title-50");
+    assert_eq!(second["threads"][1]["id"], "body-2");
+    assert_eq!(second["threads"][1]["archived"], true);
+    assert!(second["nextCursor"].is_null());
+
+    let first = page("body").await;
+    assert_eq!(first["nextCursor"], "body-2", "标题搜索不可用时保留正文游标");
+    let second = page("body&cursor=body-2").await;
+    assert_eq!(second["threads"][1]["id"], "body-2");
+    assert!(second["nextCursor"].is_null());
+    service.shutdown().await;
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_reconnect_refreshes_shared_history_cwd_and_next_model_defaults() {
+    use codex_plus_core::remote_control::service::StreamSource;
+    let (root, service) = mock_background();
+    let (first, second) = tokio::join!(service.ensure_headless("one"), service.ensure_headless("one"));
+    let session = first.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&session, &second.unwrap()));
+    service.send("one", "before move").await.unwrap();
+    wait_for_background(|| !session.is_holding() && root.path().join("released-one").exists()).await;
+    assert_eq!(std::fs::read_to_string(root.path().join("cwd")).unwrap(), "A");
+    let updates = session.subscribe();
+    service.update_settings("one", &json!({"model":"next", "effort":null})).await.unwrap();
+    assert!(updates.has_changed().unwrap());
+    std::fs::write(root.path().join("moved"), "").unwrap();
+    let StreamSource::Background(stream) = service.stream_source("one").await.unwrap() else { panic!() };
+    assert!(std::sync::Arc::ptr_eq(&session, &stream));
+    let view = stream.view().await;
+    assert_eq!(view["turns"][0]["turnId"], "external");
+    assert_eq!(view["controls"]["model"], "next");
+    assert_eq!(view["cwd"], root.path().join("B").to_string_lossy().as_ref());
+    service.send("one", "task").await.unwrap();
+    assert_eq!(std::fs::read_to_string(root.path().join("cwd")).unwrap(), "B");
+    let params: Value = serde_json::from_slice(&std::fs::read(root.path().join("params")).unwrap()).unwrap();
+    assert_eq!(params["model"], "next");
+    assert_eq!(params["effort"], "medium");
+    assert_eq!(session.view().await["controls"]["effort"], "medium");
+    wait_for_background(|| !session.is_holding()).await;
+    let settings = service.update_settings("one", &json!({"model":"missing", "effort":null})).await.unwrap();
+    assert_eq!(settings["turns"][0]["turnId"], "external");
+    assert!(service.send("one", "no model default").await.is_err());
+    assert!(!session.is_holding());
+    assert_eq!(session.view().await["controls"]["model"], "missing");
+    let last: Value = serde_json::from_slice(&std::fs::read(root.path().join("params")).unwrap()).unwrap();
+    assert_eq!(params, last, "没有模型默认值时不能静默沿用上一轮的档位");
+    service.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_rejection_releases_locks_and_keeps_newer_settings() {
+    let (root, service) = mock_background();
+    let session = service.ensure_headless("one").await.unwrap();
+    service.update_settings("one", &json!({"model":"bad","serviceTier":"fast"})).await.unwrap();
+    let edit = async {
+        wait_for_background(|| root.path().join("params").exists()).await;
+        service.update_settings("one", &json!({"model":"next","effort":"low"})).await.unwrap();
+        std::fs::write(root.path().join("proceed"), "").unwrap();
+    };
+    let (sent, ()) = tokio::join!(service.send("one", "reject"), edit);
+    assert!(sent.is_err());
+    assert!(!session.is_holding() && root.path().join("released-one").exists());
+    let controls = session.view().await["controls"].clone();
+    assert_eq!(controls["model"], "next");
+    assert_eq!(controls["effort"], "low");
+    assert_eq!(controls["serviceTier"], "fast");
+    service.send("one", "retry").await.unwrap();
+    let params: Value = serde_json::from_slice(&std::fs::read(root.path().join("params")).unwrap()).unwrap();
+    assert_eq!(params["model"], "next");
+    assert_eq!(params["effort"], "low");
+    assert_eq!(params["serviceTier"], "fast");
+    assert!(service.create_thread(root.path().to_str().unwrap(), "demo").await.is_err());
+    assert!(root.path().join("released-new").exists());
+    service.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_missing_ack_requires_confirmation_before_handoff_or_followup() {
+    for recovered in ["active", "idle"] {
+        let (root, service) = mock_background();
+        let session = service.ensure_headless("one").await.unwrap();
+        // 等到请求发出再取消调用，模拟请求方断开且侧车没发轮次通知。
+        tokio::select! {
+            _ = wait_for_background(|| root.path().join("params").exists()) => {},
+            result = service.send("one", "lost") => panic!("不应提前收到回执：{result:?}"),
+        }
+        assert!(session.stop().await.is_err());
+        assert!(service.send("one", "too early").await.is_err());
+        assert!(session.is_holding());
+        assert!(!root.path().join("released-one").exists());
+        std::fs::write(root.path().join("recovered"), recovered).unwrap();
+        if recovered == "active" {
+            let sent = service.send("one", "followup").await.unwrap();
+            assert_eq!(sent["kind"], "steer");
+            assert_eq!(sent["result"]["turnId"], "recovered-turn");
+            assert!(session.stop().await.is_err());
+        } else {
+            session.stop().await.unwrap();
+            assert!(root.path().join("released-one").exists());
+        }
+        service.shutdown().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_queued_send_steers_after_the_first_ack_and_exit_wakes_subscribers() {
+    let (root, service) = mock_background();
+    let session = service.ensure_headless("one").await.unwrap();
+    let followup = async {
+        wait_for_background(|| root.path().join("params").exists()).await;
+        assert!(!session.is_running().await);
+        service.send("one", "followup").await.unwrap()
+    };
+    let acknowledge = async {
+        wait_for_background(|| root.path().join("params").exists()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        std::fs::write(root.path().join("proceed"), "").unwrap();
+    };
+    let (first, second, ()) = tokio::join!(service.send("one", "wait"), followup, acknowledge);
+    assert_eq!(first.unwrap()["kind"], "start");
+    assert_eq!(second["kind"], "steer");
+    assert_eq!(second["result"]["turnId"], "active");
+    assert!(session.stop().await.is_err(), "活动轮次不能移交");
+    service.send("two", "exit").await.unwrap();
+    let mut updates = session.subscribe();
+    std::fs::write(root.path().join("exit"), "").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), updates.changed()).await.unwrap().unwrap();
+    assert!(!session.is_alive());
+    assert!(!session.is_holding());
+    let replacement = service.ensure_headless("one").await.unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&session, &replacement));
+    service.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_socket_reconnects_on_process_exit_even_with_an_outstanding_ack() {
+    use codex_plus_core::remote_control::server::{Scope, ServerContext, serve};
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    let (root, service) = mock_background();
+    let thread_id = uuid::Uuid::new_v4().to_string();
+    service.send(&thread_id, "exit").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(serve(listener, std::sync::Arc::new(ServerContext {
+        service: service.clone(), token: "stream-test".into(), port, scope: Scope::Loopback, tunnel: None,
+    })));
+    let url = format!("ws://127.0.0.1:{port}/api/threads/{thread_id}/stream?token=stream-test&sync=1");
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+    let first: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(first["type"], "view");
+    assert_eq!(first["seq"], 1);
+    assert_eq!(first["view"]["runtime"], "active");
+    // 不确认首帧，模拟仍有心跳但普通变更推送受背压限制的连接。
+    std::fs::write(root.path().join("exit"), "").unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(6), socket.next()).await.unwrap().unwrap().unwrap();
+    let closed: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(closed["type"], "closed");
+    assert_eq!(closed["reconnect"], true);
+    service.shutdown().await;
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_unload_failure_stays_owned_until_a_confirmed_retry() {
+    let (root, service) = mock_background();
+    let session = service.ensure_headless("one").await.unwrap();
+    std::fs::write(root.path().join("busy"), "").unwrap();
+    service.send("one", "task").await.unwrap();
+    wait_for_background(|| root.path().join("unload-failed").exists()).await;
+    assert!(session.is_holding());
+    assert!(session.stop().await.is_err());
+    assert!(session.is_alive() && session.is_holding());
+    assert!(service.send("one", "too early").await.is_err(), "退订结果未确认时不可复用旧写锁");
+    std::fs::remove_file(root.path().join("busy")).unwrap();
+    session.stop().await.unwrap();
+    assert!(!session.is_alive() && !session.is_holding());
+    assert!(root.path().join("released-one").exists());
+    service.shutdown().await;
+}
+
+/// 真实 HTTP 入口 + 假侧车 app-server 端到端回归（#3898）：
+/// - 未传 name 的空会话创建后立即落盘并出现在列表里；发首条消息后标题自动更新为首条消息摘要，
+///   `/api/threads`、`/api/threads/:id` 与 `/api/changes` 三处同步反映，第二条消息不再覆盖；
+/// - 未传 name 但随创建发首条消息时，标题直接为首条消息摘要，不卡在「远程会话」；
+/// - 客户端显式传 name（含字面量「远程会话」）或用户在发首条消息前手动改名，绝不被覆盖；
+/// - 已有的旧「远程会话」不批量改名，也不因后续发消息被覆盖；
+/// - 重命名、归档、取消归档后 `/api/threads` 与 `/api/changes` 及时更新。
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_thread_auto_title_and_changes_sync_over_http() {
+    use codex_plus_core::remote_control::server::{Scope, ServerContext, serve};
+    use codex_plus_core::remote_control::service::{RemoteService, ServiceConfig};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("MockCodex.app");
+    let cli_path = app_dir.join("Contents/Resources/codex-cli/bin/codex");
+    std::fs::create_dir_all(cli_path.parent().unwrap()).unwrap();
+    let cwd = temp.path().join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let codex_home = temp.path().join("codex-home");
+    std::fs::create_dir_all(&codex_home).unwrap();
+
+    let node_bin = std::env::var("NODE_BIN").unwrap_or_else(|_| {
+        let local = dirs_or_home_node();
+        if local.is_file() { local.to_string_lossy().to_string() } else { "node".to_string() }
+    });
+    let legacy_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let mock_js = r#"
+const readline = require("readline");
+const threads = new Map();
+const loaded = new Set();
+let seq = 0;
+const legacyId = process.env.MOCK_LEGACY_ID;
+threads.set(legacyId, {
+  id: legacyId,
+  cwd: process.env.MOCK_CWD,
+  name: "远程会话",
+  preview: "历史老会话",
+  model: "gpt-test",
+  archived: false,
+  materialized: true,
+  updatedAt: 1700000000,
+  turns: [{ id: "turn-legacy", status: "completed", items: [{ type: "userMessage", id: "u0", content: [{ type: "text", text: "历史老会话" }] }] }],
+});
+
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\n"); }
+function notify(method, params) { send({ jsonrpc: "2.0", method, params }); }
+function threadObj(t, includeTurns) {
+  return {
+    id: t.id, cwd: t.cwd, name: t.name, preview: t.preview, model: t.model,
+    updatedAt: t.updatedAt, ephemeral: false,
+    status: { type: loaded.has(t.id) ? "idle" : "notLoaded" },
+    turns: includeTurns ? t.turns : [],
+  };
+}
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", line => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const { id, method, params = {} } = req;
+  if (id === undefined) return;
+  if (method === "initialize") return send({ jsonrpc: "2.0", id, result: { userAgent: "mock" } });
+  if (method === "thread/loaded/list") return send({ jsonrpc: "2.0", id, result: { data: [...loaded] } });
+  if (method === "thread/start") {
+    const tid = `00000000-0000-4000-8000-${String(++seq).padStart(12, "0")}`;
+    const t = { id: tid, cwd: params.cwd, name: null, preview: "", model: "gpt-test", archived: false, materialized: false, updatedAt: 1700000000 + seq, turns: [] };
+    threads.set(tid, t);
+    loaded.add(tid);
+    notify("thread/started", { thread: threadObj(t, false) });
+    return send({ jsonrpc: "2.0", id, result: { thread: threadObj(t, false) } });
+  }
+  if (method === "thread/name/set") {
+    const name = String(params.name ?? "").trim();
+    if (!name) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "thread name must not be empty" } });
+    const t = threads.get(params.threadId);
+    if (!t) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "not found" } });
+    t.name = name;
+    t.materialized = true;
+    t.updatedAt += 1;
+    notify("thread/name/updated", { threadId: t.id, threadName: name });
+    return send({ jsonrpc: "2.0", id, result: {} });
+  }
+  if (method === "thread/unsubscribe") {
+    loaded.delete(params.threadId);
+    return send({ jsonrpc: "2.0", id, result: { status: "unsubscribed" } });
+  }
+  if (method === "thread/resume") {
+    const t = threads.get(params.threadId);
+    if (!t || (!t.materialized && !loaded.has(t.id))) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "thread not loaded" } });
+    loaded.add(t.id);
+    return send({ jsonrpc: "2.0", id, result: { thread: threadObj(t, false), model: t.model } });
+  }
+  if (method === "thread/read") {
+    const t = threads.get(params.threadId);
+    if (!t || (!t.materialized && !loaded.has(t.id))) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "thread not loaded" } });
+    return send({ jsonrpc: "2.0", id, result: { thread: threadObj(t, params.includeTurns !== false), readState: null } });
+  }
+  if (method === "thread/list") {
+    const wantArchived = params.archived === true;
+    const data = [...threads.values()]
+      .filter(t => t.materialized && t.archived === wantArchived)
+      .map(t => threadObj(t, false));
+    return send({ jsonrpc: "2.0", id, result: { data, nextCursor: null, readStates: {} } });
+  }
+  if (method === "turn/start") {
+    const t = threads.get(params.threadId);
+    if (!t) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "not found" } });
+    const text = (params.input || []).filter(p => p.type === "text").map(p => p.text).join("\n");
+    if (text === "首次拒绝" && !t.rejected) {
+      t.rejected = true;
+      return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "first turn rejected" } });
+    }
+    const turnId = `turn-${t.turns.length + 1}`;
+    const turn = { id: turnId, status: "completed", items: [{ type: "userMessage", id: `u-${turnId}`, content: params.input || [] }] };
+    t.turns.push(turn);
+    t.materialized = true;
+    if (!t.preview && text) t.preview = text;
+    t.updatedAt += 1;
+    notify("turn/started", { threadId: t.id, turn: { id: turnId, status: "inProgress", items: [] } });
+    notify("item/completed", { threadId: t.id, turnId, item: turn.items[0] });
+    notify("turn/completed", { threadId: t.id, turn });
+    return send({ jsonrpc: "2.0", id, result: { turn } });
+  }
+  if (method === "thread/archive") {
+    const t = threads.get(params.threadId);
+    if (!t) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "not found" } });
+    t.archived = true;
+    loaded.delete(t.id);
+    notify("thread/archived", { threadId: t.id });
+    return send({ jsonrpc: "2.0", id, result: {} });
+  }
+  if (method === "thread/unarchive") {
+    const t = threads.get(params.threadId);
+    if (!t) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "not found" } });
+    t.archived = false;
+    notify("thread/unarchive" && "thread/unarchived", { threadId: t.id });
+    return send({ jsonrpc: "2.0", id, result: {} });
+  }
+  send({ jsonrpc: "2.0", id, error: { code: -32601, message: `unsupported ${method}` } });
+});
+"#;
+    let mock_js_path = temp.path().join("mock-app-server.js");
+    std::fs::write(&mock_js_path, mock_js).unwrap();
+    let wrapper = format!(
+        "#!/bin/sh\nexport MOCK_LEGACY_ID=\"{legacy_id}\"\nexport MOCK_CWD=\"{}\"\nexec \"{}\" \"{}\"\n",
+        cwd.display(),
+        node_bin,
+        mock_js_path.display()
+    );
+    std::fs::write(&cli_path, wrapper).unwrap();
+    let mut perms = std::fs::metadata(&cli_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&cli_path, perms).unwrap();
+
+    let service = RemoteService::new(ServiceConfig {
+        codex_home,
+        app_dir: Some(app_dir),
+        debug_port: Some(0),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "master-test-token-0123456789abcdef";
+    let ctx = Arc::new(ServerContext {
+        service: service.clone(),
+        token: token.to_string(),
+        port,
+        scope: Scope::Loopback,
+        tunnel: None,
+    });
+    let server_task = tokio::spawn(serve(listener, ctx));
+
+    async fn http_json(port: u16, token: &str, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let body_bytes = body.map(|b| serde_json::to_vec(&b).unwrap()).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body_bytes.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        if !body_bytes.is_empty() {
+            stream.write_all(&body_bytes).await.unwrap();
+        }
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let (head, payload) = text.split_once("\r\n\r\n").unwrap();
+        let status = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+        (status, serde_json::from_str(payload).unwrap())
+    }
+
+    // 0. 初始 /api/changes 游标
+    let (st, ch0) = http_json(port, token, "GET", "/api/changes", None).await;
+    assert_eq!(st, 200);
+    let cursor0 = ch0["data"]["cursor"].as_str().unwrap().to_string();
+
+    // 1. 空会话（不传 name，不传 text）→ 立刻出现在列表里
+    let (st, created_empty) = http_json(port, token, "POST", "/api/threads", Some(json!({ "cwd": cwd }))).await;
+    assert_eq!(st, 200, "create empty failed: {created_empty}");
+    let empty_id = created_empty["data"]["threadId"].as_str().unwrap().to_string();
+
+    let (_, list1) = http_json(port, token, "GET", "/api/threads", None).await;
+    let empty_row = list1["data"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == empty_id).expect("空会话必须立刻出现在列表里");
+    assert_eq!(empty_row["title"], "远程会话");
+
+    // 记下发首条消息前的 /api/changes 游标
+    let (_, ch_before_msg) = http_json(port, token, "GET", "/api/changes", None).await;
+    let cursor_before_msg = ch_before_msg["data"]["cursor"].as_str().unwrap().to_string();
+
+    // 发送第一条消息 → 标题自动变成首条用户消息摘要，列表 / 视图 / changes 三处同步更新
+    let (st, sent1) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{empty_id}/messages"),
+        Some(json!({ "text": "帮我排查登录超时的问题\n附详细日志" })),
+    )
+    .await;
+    assert_eq!(st, 200, "send first msg failed: {sent1}");
+
+    let (_, list2) = http_json(port, token, "GET", "/api/threads", None).await;
+    let updated_row = list2["data"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == empty_id).unwrap();
+    assert_eq!(updated_row["title"], "帮我排查登录超时的问题 附详细日志", "列表标题应由首条消息更新");
+
+    let (_, view2) = http_json(port, token, "GET", &format!("/api/threads/{empty_id}"), None).await;
+    assert_eq!(view2["data"]["title"], "帮我排查登录超时的问题 附详细日志", "单会话视图标题应同步更新");
+
+    let (_, ch_after_msg) = http_json(port, token, "GET", &format!("/api/changes?since={cursor_before_msg}"), None).await;
+    assert_eq!(ch_after_msg["data"]["changed"], true, "/api/changes 应反映标题与会话变化");
+
+    // 发送第二条消息不应再次覆盖标题
+    let (st, sent2) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{empty_id}/messages"),
+        Some(json!({ "text": "第二条消息不要覆盖标题" })),
+    )
+    .await;
+    assert_eq!(st, 200, "send second msg failed: {sent2}");
+    let (_, view3) = http_json(port, token, "GET", &format!("/api/threads/{empty_id}"), None).await;
+    assert_eq!(view3["data"]["title"], "帮我排查登录超时的问题 附详细日志");
+
+    // 2. 新建会话不传 name 但直接带 text → 标题直接为首条消息摘要
+    let (st, created_with_text) = http_json(
+        port,
+        token,
+        "POST",
+        "/api/threads",
+        Some(json!({ "cwd": cwd, "text": "整理本周发布说明" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let with_text_id = created_with_text["data"]["threadId"].as_str().unwrap().to_string();
+    let (_, list3) = http_json(port, token, "GET", "/api/threads", None).await;
+    let row = list3["data"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == with_text_id).unwrap();
+    assert_eq!(row["title"], "整理本周发布说明");
+    let (_, view_wt) = http_json(port, token, "GET", &format!("/api/threads/{with_text_id}"), None).await;
+    assert_eq!(view_wt["data"]["title"], "整理本周发布说明");
+
+    // 首发被拒后保留已创建的 ID，用户可直接在原会话重试。
+    let (st, failed) = http_json(port, token, "POST", "/api/threads", Some(json!({ "cwd": cwd, "text": "首次拒绝" }))).await;
+    assert_eq!(st, 400);
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["data"]["firstMessage"], "rejected", "{failed}");
+    let retry_id = failed["data"]["threadId"].as_str().unwrap();
+    let (st, retry) = http_json(port, token, "POST", &format!("/api/threads/{retry_id}/messages"), Some(json!({ "text": "首次拒绝" }))).await;
+    assert_eq!(st, 200, "{retry}");
+    let (_, retried) = http_json(port, token, "GET", &format!("/api/threads/{retry_id}"), None).await;
+    assert_eq!(retried["data"]["turns"].as_array().unwrap().len(), 1);
+    let (_, after_retry) = http_json(port, token, "GET", "/api/threads", None).await;
+    assert_eq!(after_retry["data"]["threads"].as_array().unwrap().len(), list3["data"]["threads"].as_array().unwrap().len() + 1);
+
+    // 3. 客户端显式传 name（自定义名以及字面量「远程会话」）→ 发消息绝不覆盖
+    for explicit in ["我的固定标题", "远程会话"] {
+        let (st, created) = http_json(port, token, "POST", "/api/threads", Some(json!({ "cwd": cwd, "name": explicit }))).await;
+        assert_eq!(st, 200);
+        let tid = created["data"]["threadId"].as_str().unwrap().to_string();
+        let (st, _) = http_json(port, token, "POST", &format!("/api/threads/{tid}/messages"), Some(json!({ "text": "新消息" }))).await;
+        assert_eq!(st, 200);
+        let (_, view) = http_json(port, token, "GET", &format!("/api/threads/{tid}"), None).await;
+        assert_eq!(view["data"]["title"], explicit, "显式传入的标题绝不能被覆盖");
+    }
+
+    // 4. 空会话在发第一条消息前被用户手动重命名 → 发消息绝不覆盖
+    let (st, created_manual) = http_json(port, token, "POST", "/api/threads", Some(json!({ "cwd": cwd }))).await;
+    assert_eq!(st, 200);
+    let manual_id = created_manual["data"]["threadId"].as_str().unwrap().to_string();
+    let (st, _) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{manual_id}/actions"),
+        Some(json!({ "action": "rename", "name": "用户手动起的名字" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{manual_id}/messages"),
+        Some(json!({ "text": "第一条消息" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (_, view_manual) = http_json(port, token, "GET", &format!("/api/threads/{manual_id}"), None).await;
+    assert_eq!(view_manual["data"]["title"], "用户手动起的名字", "手动改过的名字绝不能被覆盖");
+
+    // 5. 已有的旧「远程会话」不批量改名，也不因后续发消息被覆盖
+    let (st, _) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{legacy_id}/messages"),
+        Some(json!({ "text": "继续聊旧会话" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (_, view_legacy) = http_json(port, token, "GET", &format!("/api/threads/{legacy_id}"), None).await;
+    assert_eq!(view_legacy["data"]["title"], "远程会话", "已有旧会话不能被批量或被动改名");
+
+    // 6. 重命名、归档、取消归档及时反映到 /api/threads 与 /api/changes
+    // 等待侧车后台会话空闲放锁或直接操作非活跃会话
+    let (_, ch_before_ops) = http_json(port, token, "GET", "/api/changes", None).await;
+    let cur_ops = ch_before_ops["data"]["cursor"].as_str().unwrap().to_string();
+    let (st, _) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{with_text_id}/actions"),
+        Some(json!({ "action": "rename", "name": "最终发布说明" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (_, ch_after_rename) = http_json(port, token, "GET", &format!("/api/changes?since={cur_ops}"), None).await;
+    assert_eq!(ch_after_rename["data"]["changed"], true);
+    let cur_arch = ch_after_rename["data"]["cursor"].as_str().unwrap().to_string();
+
+    let (st, _) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{with_text_id}/actions"),
+        Some(json!({ "action": "archive" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (_, ch_after_arch) = http_json(port, token, "GET", &format!("/api/changes?since={cur_arch}"), None).await;
+    assert_eq!(ch_after_arch["data"]["changed"], true);
+    let (_, list_arch) = http_json(port, token, "GET", "/api/threads?archived=true", None).await;
+    assert!(list_arch["data"]["threads"].as_array().unwrap().iter().any(|t| t["id"] == with_text_id && t["title"] == "最终发布说明"));
+
+    let cur_unarch = ch_after_arch["data"]["cursor"].as_str().unwrap().to_string();
+    let (st, _) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{with_text_id}/actions"),
+        Some(json!({ "action": "unarchive" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (_, ch_after_unarch) = http_json(port, token, "GET", &format!("/api/changes?since={cur_unarch}"), None).await;
+    assert_eq!(ch_after_unarch["data"]["changed"], true);
+    let (_, list_active) = http_json(port, token, "GET", "/api/threads", None).await;
+    assert!(list_active["data"]["threads"].as_array().unwrap().iter().any(|t| t["id"] == with_text_id));
+    let _ = cursor0;
+
+    service.shutdown().await;
+    server_task.abort();
+}
+
+/// 桌面端用户附加的非工作区本地图片（如桌面/下载截图）在登记进会话白名单后可经
+/// `GET /api/threads/:id/image` 正常读取；同时助手 Markdown 越界图片、`fromText: true`
+/// 文本伪造路径、未登记同目录图片以及敏感目录（如 `.ssh`）仍被严格拒绝（#3898）。
+#[test]
+fn thread_user_attachment_image_outside_cwd_and_security_boundaries() {
+    use codex_plus_core::remote_control::server::MAX_UPLOAD_BYTES;
+    use codex_plus_core::remote_control::uploads::{
+        MAX_IMAGE_BYTES, collect_view_image_paths, resolve_local_image_path,
+        resolve_user_attachment_image_path, save,
+    };
+
+    assert_eq!(MAX_IMAGE_BYTES, MAX_UPLOAD_BYTES as u64, "图片读取上限应与上传上限一致（30 MiB）");
+
+    let project_dir = tempfile::tempdir().unwrap();
+    let desktop_dir = tempfile::tempdir().unwrap();
+    let ssh_dir = desktop_dir.path().join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+
+    let cwd_img = project_dir.path().join("in-cwd.png");
+    let desktop_img = desktop_dir.path().join("big-screenshot.png");
+    let text_forged_img = desktop_dir.path().join("forged.png");
+    let md_outside_img = desktop_dir.path().join("md-outside.jpg");
+    let ssh_img = ssh_dir.join("leak.png");
+    let non_image = desktop_dir.path().join("notes.txt");
+    for file in [&cwd_img, &desktop_img, &text_forged_img, &md_outside_img, &ssh_img] {
+        std::fs::write(file, b"\x89PNG\r\n\x1a\n").unwrap();
+    }
+    std::fs::write(&non_image, b"plain text").unwrap();
+
+    // Markdown 图片仍严格限制在 cwd 内；用户结构化附件允许项目外非敏感图片，但拒绝敏感目录与非图片。
+    assert_eq!(resolve_local_image_path(&desktop_img.to_string_lossy(), Some(project_dir.path())), None);
+    assert_eq!(
+        resolve_user_attachment_image_path(&desktop_img.to_string_lossy(), Some(project_dir.path())),
+        Some(desktop_img.canonicalize().unwrap())
+    );
+    assert_eq!(resolve_user_attachment_image_path(&ssh_img.to_string_lossy(), Some(project_dir.path())), None);
+    assert_eq!(resolve_user_attachment_image_path(&non_image.to_string_lossy(), Some(project_dir.path())), None);
+
+    let view = json!({
+        "cwd": project_dir.path().to_string_lossy(),
+        "turns": [{
+            "items": [
+                {
+                    "type": "userMessage",
+                    "attachments": [
+                        { "kind": "image", "path": desktop_img.to_string_lossy() },
+                        { "kind": "image", "path": text_forged_img.to_string_lossy(), "fromText": true },
+                        { "kind": "image", "path": ssh_img.to_string_lossy() }
+                    ]
+                },
+                {
+                    "type": "agentMessage",
+                    "text": format!("![ok]({})\n![outside]({})", cwd_img.display(), md_outside_img.display())
+                }
+            ]
+        }]
+    });
+    let (_, paths) = collect_view_image_paths(&view, None);
+    assert_eq!(
+        paths,
+        vec![desktop_img.canonicalize().unwrap(), cwd_img.canonicalize().unwrap()],
+        "仅放行结构化用户图片附件与 cwd 内 Markdown 图片"
+    );
+
+    // 上传无扩展名图片时按归一化后的 MIME 自动补齐扩展名。
+    let _guard = crate::common::global_state_lock();
+    let _temp = TempState::new();
+    let saved_webp = save("photo", "IMAGE/WEBP; charset=binary", b"RIFF1234WEBP").unwrap();
+    assert_eq!(saved_webp["kind"], "image");
+    assert!(saved_webp["name"].as_str().unwrap().ends_with(".webp"));
+    let saved_avif = save("shot", "image/avif", b"avifbytes").unwrap();
+    assert_eq!(saved_avif["kind"], "image");
+    assert!(saved_avif["name"].as_str().unwrap().ends_with(".avif"));
+}
+
+/// 离线视图与历史分页在 Rust 侧统一裁剪超大 diff、工具字段与内联图片，避免侧车/旧路径长会话打开失败（#3898）。
+#[test]
+fn offline_view_trims_large_diffs_tool_fields_and_inline_images() {
+    use codex_plus_core::remote_control::follower::build_offline_view;
+
+    let huge_diff = "d".repeat(120_000);
+    let huge_tool = "t".repeat(120_000);
+    let huge_img = format!("data:image/jpeg;base64,{}", "B".repeat(30_000));
+    let thread = json!({
+        "id": "11111111-1111-4111-8111-111111111111",
+        "cwd": "/tmp/demo",
+        "name": "长会话测试",
+        "turns": [{
+            "id": "turn-1",
+            "status": "completed",
+            "items": [
+                { "type": "fileChange", "changes": [{ "path": "big.patch", "diff": huge_diff }] },
+                { "type": "mcpToolCall", "arguments": huge_tool, "result": { "data": huge_tool } },
+                { "type": "userMessage", "content": [{ "type": "image", "url": huge_img }] }
+            ]
+        }]
+    });
+    let view = build_offline_view(&thread);
+    let items = view["turns"][0]["items"].as_array().unwrap();
+    assert!(items[0]["changes"][0]["diff"].as_str().unwrap().ends_with("...[truncated]"));
+    assert!(items[1]["arguments"].as_str().unwrap().ends_with("...[truncated]"));
+    assert!(items[1]["result"].as_str().unwrap().ends_with("...[truncated]"));
+    assert_eq!(items[2]["attachments"][0]["url"], "[inline image omitted]");
+}
+
+/// 在桌面端修改设备权限角色后，正在等待的 `GET /api/changes` 长轮询应立即唤醒，
+/// 客户端随即调用 `GET /api/me` 可拿到最新角色（#3898）。
+#[test]
+fn device_role_change_wakes_changes_long_poll() {
+    use codex_plus_core::remote_control as remote;
+    use codex_plus_core::remote_control::devices::{self, Role};
+    use std::time::{Duration, Instant};
+
+    let _guard = crate::common::global_state_lock();
+    let _temp = TempState::new();
+    remote::start(0, "master-token-role-wake").unwrap();
+    let port = remote::running_port().unwrap();
+
+    let pairing = devices::start_pairing(Role::Message);
+    let (device, device_token) = devices::redeem(&pairing.code, "Phone").unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn get_json(port: u16, token: &str, path: &str) -> (u16, Value) {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8_lossy(&raw);
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let status = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+            (status, serde_json::from_str(body).unwrap())
+        }
+
+        let (st, initial) = get_json(port, &device_token, "/api/changes").await;
+        assert_eq!(st, 200);
+        assert_eq!(initial["data"]["viewerRole"], "message");
+        let cursor = initial["data"]["cursor"].as_str().unwrap().to_string();
+
+        let started = Instant::now();
+        let poll_task = tokio::spawn({
+            let token = device_token.clone();
+            let path = format!("/api/changes?since={cursor}");
+            async move { get_json(port, &token, &path).await }
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        remote::set_device_role(&device.id, "full").unwrap();
+
+        let (st, woke) = tokio::time::timeout(Duration::from_secs(3), poll_task)
+            .await
+            .expect("set_device_role 应立即唤醒 /api/changes 长轮询")
+            .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(woke["data"]["changed"], true);
+        assert_eq!(woke["data"]["viewerRole"], "full", "不能回传进入长轮询时的旧角色");
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let (st, me) = get_json(port, &device_token, "/api/me").await;
+        assert_eq!(st, 200);
+        assert_eq!(me["data"]["role"], "full");
+        remote::set_device_role(&device.id, "view").unwrap();
+        let (_, downgraded) = get_json(port, &device_token, "/api/changes").await;
+        assert_eq!(downgraded["data"]["viewerRole"], "view");
+    });
+
+    remote::stop();
+}
+
+#[cfg(unix)]
+fn dirs_or_home_node() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default()
+        .join(".local/node/bin/node")
 }

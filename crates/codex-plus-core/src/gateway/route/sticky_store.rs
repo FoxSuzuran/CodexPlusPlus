@@ -8,8 +8,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 use super::{
-    FALLBACK_STICKY_TTL, GatewayCandidate, GatewaySettings, GroupMode, GroupSticky, RoutePlan,
-    SESSION_STICKY_TTL, STICKY_LIMIT, ToolId,
+    FALLBACK_STICKY_TTL, FallbackKind, GatewayCandidate, GatewaySettings, GroupMode,
+    RecalledAnswer, RoutePlan, SESSION_STICKY_TTL, STICKY_LIMIT, ToolId,
 };
 use crate::gateway::store::GatewayStore;
 use crate::launcher::current_time_ms;
@@ -51,8 +51,9 @@ fn digest(session: &str) -> [u8; 32] {
 struct Entry {
     relay: String,
     model: String,
-    fallback: bool,
+    fallback: FallbackKind,
     expires: u64,
+    updated: u64,
 }
 
 fn get(
@@ -63,15 +64,16 @@ fn get(
     now: u64,
 ) -> rusqlite::Result<Option<Entry>> {
     db.query_row(
-        "SELECT relay,model,fallback,expires FROM bindings
+        "SELECT relay,model,fallback,expires,updated FROM bindings
          WHERE agent=? AND group_id=? AND session=? AND updated<=? AND expires>?",
         params![agent.as_str(), group, digest(conversation), now, now],
         |row| {
             Ok(Entry {
                 relay: row.get(0)?,
                 model: row.get(1)?,
-                fallback: row.get(2)?,
+                fallback: FallbackKind::from_db_int(row.get::<_, i64>(2)?),
                 expires: row.get(3)?,
+                updated: row.get(4)?,
             })
         },
     )
@@ -82,10 +84,19 @@ pub(in crate::gateway) fn recall(
     agent: &ToolId,
     group: &str,
     conversation: &str,
-) -> Option<(String, String)> {
+    max_idle: Duration,
+) -> Option<RecalledAnswer> {
     let db = open(&path(), false).ok()?;
-    let entry = get(&db, agent, group, conversation, current_time_ms()).ok()??;
-    Some((entry.relay, entry.model))
+    let now = current_time_ms();
+    let entry = get(&db, agent, group, conversation, now).ok()??;
+    if !entry.fallback.is_fallback() && now.saturating_sub(entry.updated) >= max_idle.as_millis() as u64 {
+        return None;
+    }
+    Some(RecalledAnswer {
+        relay: entry.relay,
+        model: entry.model,
+        fallback: entry.fallback,
+    })
 }
 
 pub(in crate::gateway) fn remember(
@@ -106,24 +117,24 @@ fn save(
 ) -> anyhow::Result<()> {
     let mut db = open(&path(), true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let held_until = get(&tx, &plan.agent, group, conversation, now)?
+    let held = get(&tx, &plan.agent, group, conversation, now)?
         .filter(|entry| {
-            entry.fallback
+            entry.fallback.is_fallback()
                 && entry.relay == candidate.relay.id
                 && entry.model == candidate.upstream_model
-        })
-        .map(|entry| entry.expires);
-    let fallback = super::is_temporary_fallback(plan, candidate, held_until.is_some());
-    let expires = if fallback {
-        held_until.unwrap_or_else(|| now.saturating_add(FALLBACK_STICKY_TTL.as_millis() as u64))
+        });
+    let fallback = super::fallback_kind(plan, candidate, held.as_ref().map(|entry| entry.fallback));
+    let expires = if fallback.is_fallback() {
+        held.map(|entry| entry.expires)
+            .unwrap_or_else(|| now.saturating_add(FALLBACK_STICKY_TTL.as_millis() as u64))
     } else {
-        now.saturating_add(SESSION_STICKY_TTL.as_millis() as u64)
+        now.saturating_add(plan.sticky_ttl.unwrap_or(SESSION_STICKY_TTL).as_millis() as u64)
     };
     tx.execute("DELETE FROM bindings WHERE expires<=?", [now])?;
     tx.execute("INSERT OR REPLACE INTO bindings(agent,group_id,session,relay,model,fallback,updated,expires)
                 VALUES(?,?,?,?,?,?,?,?)",
         params![plan.agent.as_str(),group,digest(conversation),candidate.relay.id,
-                candidate.upstream_model,fallback,now,expires])?;
+                candidate.upstream_model,fallback.as_db_int(),now,expires])?;
     tx.execute(
         "DELETE FROM bindings WHERE rowid IN
                (SELECT rowid FROM bindings ORDER BY updated DESC,rowid DESC LIMIT -1 OFFSET ?)",
@@ -202,11 +213,11 @@ fn live_members(gateway: &GatewaySettings, agent: &ToolId, id: &str) -> HashSet<
         scoped.groups.iter().find(|group| group.id == id).cloned()
     };
     let Some(group) = group.filter(|g| {
-        !g.disabled && g.sticky == GroupSticky::SessionPersistent && g.mode != GroupMode::Manual
+        !g.disabled && super::is_persistent_sticky(g.sticky) && g.mode != GroupMode::Manual
     }) else {
         return HashSet::new();
     };
-    super::expand_group(&scoped, binding, &group, 0, &mut Vec::new(), false)
+    super::expand_group(&scoped, binding, &group, 0, &mut Vec::new(), super::GroupExpansion::default())
         .into_iter()
         .map(|(relay, model)| (relay.id, model))
         .collect()

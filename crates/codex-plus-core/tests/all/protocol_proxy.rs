@@ -1986,6 +1986,100 @@ async fn native_compaction_history_on_chat_upstream_degrades_to_placeholder() {
     }
 }
 
+#[tokio::test]
+async fn switch_with_native_checkpoint_and_replay_deepseek_tool_result() {
+    let _lock = crate::common::global_state_lock();
+    let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+    let thread_id = "019c9999-aaaa-7bbb-8ccc-adef11112222";
+    let sessions = home.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let archive = sessions.join(format!("rollout-01-{thread_id}.jsonl.zst"));
+    let page_id = "019c9999-aaaa-7bbb-8ccc-adef33334444";
+    let rollout = sessions.join(format!("rollout-02-{thread_id}_{page_id}.jsonl"));
+    let checkpoint = native_fernet_compaction();
+    let archived_lines = [
+        json!({"type":"session_meta","payload":{"id":thread_id}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output",
+            "output":"x".repeat(17 * 1024 * 1024)}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":"ARCHIVED_CONTEXT_CANARY"}}),
+    ].map(|line| line.to_string()).join("\n");
+    let compressed = zstd::stream::encode_all(archived_lines.as_bytes(), 1).unwrap();
+    std::fs::write(&archive, &compressed).unwrap();
+    let lines = [
+        json!({"type":"session_meta","payload":{"id":thread_id}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":"PRE_COMPACTION_CANARY"}}),
+        json!({"type":"compacted","payload":{"replacement_history":[checkpoint.clone()]}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":"POST_CHECKPOINT_LOCAL_ONLY"}}),
+    ].map(|line| line.to_string()).join("\n");
+    std::fs::write(&rollout, &lines).unwrap();
+    let current = json!({"type":"message","role":"user","content":"Use the lookup tool."});
+    let tools = json!([{"type":"function","name":"lookup","parameters":{"type":"object"}}]);
+    let request = |items: Vec<Value>| json!({"model":"model","prompt_cache_key":thread_id,
+        "stream":false,"input":items,"tools":tools});
+    let mut input = vec![checkpoint.clone(), current];
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(capture_request_with_response(listener, "application/json", json!({
+        "id":"chatcmpl_tool","choices":[{"message":{"role":"assistant",
+            "reasoning_content":"Need the fixture", "tool_calls":[{"type":"function",
+            "id":"call_lookup","function":{"name":"lookup","arguments":"{}"}}]},
+            "finish_reason":"tool_calls"}]
+    }).to_string()));
+    let mut response = open_responses_proxy_request_with_settings(
+        &request(input.clone()).to_string(),
+        remote_compaction_settings(&format!("http://{address}/v1"), RelayProtocol::ChatCompletions),
+    ).await.unwrap();
+    let (_, sent) = server.await.unwrap();
+    let sent = sent.to_string();
+    assert!(sent.contains("PRE_COMPACTION_CANARY"));
+    assert!(sent.contains("ARCHIVED_CONTEXT_CANARY"));
+    assert!(!sent.contains("POST_CHECKPOINT_LOCAL_ONLY"));
+    assert!(!sent.contains("OPAQUE_NATIVE"));
+    let response: Value = serde_json::from_slice(&response.read_body().await.unwrap()).unwrap();
+    let response = chat_completion_to_response(response).unwrap();
+    input.extend(response["output"].as_array().unwrap().iter().cloned());
+    input.push(json!({"type":"function_call_output","call_id":"call_lookup","output":"TOOL_REPLY_CANARY"}));
+
+    for protocol in [RelayProtocol::ChatCompletions, RelayProtocol::Responses] {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(capture_request_with_response(
+            listener, "application/json", json!({
+                "id":"chatcmpl_reply","object":"response","status":"completed",
+                "choices":[{"message":{"role":"assistant","content":"TOOL_REPLY_CANARY"},"finish_reason":"stop"}],
+                "output":[]
+            }).to_string(),
+        ));
+        let back_to_native = protocol == RelayProtocol::Responses;
+        let mut response = open_responses_proxy_request_with_settings(
+            &request(input.clone()).to_string(),
+            remote_compaction_settings(&format!("http://{address}/v1"), protocol),
+        ).await.unwrap();
+        let (_, sent) = server.await.unwrap();
+        assert_eq!(response.status_code, 200);
+        if back_to_native {
+            assert_eq!(sent["input"][0]["encrypted_content"], checkpoint["encrypted_content"]);
+            assert!(!sent.to_string().contains("PRE_COMPACTION_CANARY"));
+        } else {
+            let messages = sent["messages"].as_array().unwrap();
+            let tool = &messages[messages.len() - 1];
+            let assistant = &messages[messages.len() - 2];
+            assert_eq!(assistant["tool_calls"][0]["id"], "call_lookup");
+            assert_eq!(assistant["reasoning_content"], "Need the fixture");
+            assert_eq!(tool["tool_call_id"], "call_lookup");
+            assert_eq!(tool["content"], "TOOL_REPLY_CANARY");
+            assert!(sent.to_string().contains("PRE_COMPACTION_CANARY"));
+            assert!(String::from_utf8(response.read_body().await.unwrap()).unwrap().contains("TOOL_REPLY_CANARY"));
+        }
+    }
+    assert_eq!(std::fs::read_to_string(rollout).unwrap(), lines);
+    assert_eq!(std::fs::read(archive).unwrap(), compressed);
+}
+
 /// #3106：转换函数本身（Chat 与 Anthropic 桥接共用的第一跳）遇到原生加密压缩项不再报错，
 /// 换成占位说明；本地摘要（codexplusplus:summary:v1:）仍展开成原文，工具调用配对不受影响。
 #[test]
@@ -2074,7 +2168,7 @@ fn responses_request_converts_to_chat_completions() {
                 { "role": "system", "content": "You are helpful." },
                 { "role": "user", "content": "hello" }
             ],
-            "max_tokens": 512,
+            "max_completion_tokens": 512,
             "temperature": 0.2,
             "stream": true,
             "stream_options": { "include_usage": true },
@@ -2150,10 +2244,23 @@ fn terminal_tool_choice_keeps_flat_and_nested_function_names() {
 
 #[test]
 fn responses_request_matches_ccs_reasoning_and_tool_choice_edges() {
+    for choice in [
+        json!({"type":"required"}),
+        json!({"type":"function","name":"lookup"}),
+    ] {
+        assert!(
+            responses_to_chat_completions(json!({
+                "model": "gpt-5.4",
+                "tool_choice": choice,
+                "input": "hi"
+            }))
+            .is_err()
+        );
+    }
     let non_reasoning = responses_to_chat_completions(json!({
         "model": "gpt-4o",
         "reasoning": { "effort": "high" },
-        "tool_choice": { "type": "required" },
+        "tool_choice": "auto",
         "input": "hi"
     }))
     .unwrap();
@@ -2163,7 +2270,7 @@ fn responses_request_matches_ccs_reasoning_and_tool_choice_edges() {
     let reasoning = responses_to_chat_completions(json!({
         "model": "gpt-5.4",
         "reasoning": { "effort": "high" },
-        "tool_choice": { "type": "function", "name": "lookup" },
+        "tool_choice": "auto",
         "input": "hi"
     }))
     .unwrap();
@@ -2649,6 +2756,11 @@ fn responses_request_collapses_system_messages_to_head_for_strict_chat_upstreams
         "input": [
             {
                 "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "leading developer" }]
+            },
+            {
+                "type": "message",
                 "role": "user",
                 "content": [{ "type": "input_text", "text": "hello" }]
             },
@@ -2666,10 +2778,13 @@ fn responses_request_collapses_system_messages_to_head_for_strict_chat_upstreams
     }))
     .unwrap();
 
+    // 仅合并开头连续的 system/developer 到 messages[0]；
+    // 对话中段的 developer 原地降级为 user，避免改动首条 system 导致历史前缀缓存失效（#3933），
+    // 同时仍保证全对话只有 messages[0] 是 system（兼容 MiniMax 等严格上游）。
     assert_eq!(converted["messages"][0]["role"], "system");
     assert_eq!(
         converted["messages"][0]["content"],
-        "root system\n\nlate developer"
+        "root system\n\nleading developer"
     );
     let system_count = converted["messages"]
         .as_array()
@@ -2679,7 +2794,219 @@ fn responses_request_collapses_system_messages_to_head_for_strict_chat_upstreams
         .count();
     assert_eq!(system_count, 1);
     assert_eq!(converted["messages"][1]["role"], "user");
-    assert_eq!(converted["messages"][2]["role"], "assistant");
+    assert_eq!(converted["messages"][1]["content"], "hello");
+    assert_eq!(converted["messages"][2]["role"], "user");
+    assert_eq!(converted["messages"][2]["content"], "late developer");
+    assert_eq!(converted["messages"][3]["role"], "assistant");
+    assert_eq!(converted["messages"][3]["content"], "ok");
+}
+
+#[test]
+fn mid_conversation_developer_messages_do_not_mutate_system_prefix_across_turns() {
+    let turn1 = responses_to_chat_completions(json!({
+        "model": "deepseek-v4.1-flash",
+        "instructions": "stable root prompt",
+        "input": [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "initial policy" }]
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "turn 1" }]
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "reply 1" }]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let turn2 = responses_to_chat_completions(json!({
+        "model": "deepseek-v4.1-flash",
+        "instructions": "stable root prompt",
+        "input": [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "initial policy" }]
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "turn 1" }]
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "reply 1" }]
+            },
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "<permissions>new turn directive</permissions>" }]
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "turn 2" }]
+            }
+        ]
+    }))
+    .unwrap();
+
+    assert_eq!(
+        turn1["messages"][0], turn2["messages"][0],
+        "新增中段 developer 消息不得污染 messages[0] 导致历史前缀缓存失效"
+    );
+    let m2 = turn2["messages"].as_array().unwrap();
+    assert!(
+        m2[1..].iter().all(|message| message["role"] != "system"),
+        "首条之后不允许出现 system 角色：{m2:?}"
+    );
+    assert_eq!(m2[3]["role"], "user");
+    assert_eq!(m2[3]["content"], "<permissions>new turn directive</permissions>");
+    assert_eq!(m2[4]["role"], "user");
+    assert_eq!(m2[4]["content"], "turn 2");
+}
+
+#[tokio::test]
+async fn chat_completions_pre_output_http_200_cutoff_fails_over_to_next_candidate() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 主候选返回 HTTP 200 text/event-stream 后，仅发 role 空增量便直接断开（无任何正文/推理/工具输出）。
+    let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    let primary_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let primary_hits_clone = primary_hits.clone();
+    let primary_task = tokio::spawn(async move {
+        let (mut socket, _) = primary_listener.accept().await.unwrap();
+        primary_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut req_buf = [0u8; 4096];
+        let _ = socket.read(&mut req_buf).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+data: {\"id\":\"chatcmpl-drop\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            )
+            .await
+            .unwrap();
+        drop(socket);
+    });
+
+    // 备用候选正常返回 Chat SSE。
+    let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_addr = backup_listener.local_addr().unwrap();
+    let backup_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backup_hits_clone = backup_hits.clone();
+    let backup_task = tokio::spawn(async move {
+        let (mut socket, _) = backup_listener.accept().await.unwrap();
+        backup_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut req_buf = [0u8; 4096];
+        let _ = socket.read(&mut req_buf).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+data: {\"id\":\"chatcmpl-ok\",\"choices\":[{\"delta\":{\"content\":\"from backup\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n",
+            )
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+    });
+
+    let primary = RelayProfile {
+        id: "chat-drop-primary".to_string(),
+        name: "Primary".to_string(),
+        base_url: format!("http://{primary_addr}/v1"),
+        api_key: "sk-primary".to_string(),
+        model: "deepseek-v4.1-flash".to_string(),
+        protocol: RelayProtocol::ChatCompletions,
+        relay_mode: RelayMode::PureApi,
+        model_list: "deepseek-v4.1-flash".to_string(),
+        ..RelayProfile::default()
+    };
+    let backup = RelayProfile {
+        id: "chat-drop-backup".to_string(),
+        name: "Backup".to_string(),
+        base_url: format!("http://{backup_addr}/v1"),
+        api_key: "sk-backup".to_string(),
+        model: "deepseek-v4.1-flash".to_string(),
+        protocol: RelayProtocol::ChatCompletions,
+        relay_mode: RelayMode::PureApi,
+        model_list: "deepseek-v4.1-flash".to_string(),
+        ..RelayProfile::default()
+    };
+    let aggregate_id = "chat-drop-agg".to_string();
+    let aggregate_relay = RelayProfile {
+        id: aggregate_id.clone(),
+        name: "Aggregate".to_string(),
+        relay_mode: RelayMode::Aggregate,
+        ..RelayProfile::default()
+    };
+    let mut settings = BackendSettings::default();
+    settings.relay_profiles = vec![primary, backup, aggregate_relay];
+    settings.active_relay_id = aggregate_id.clone();
+    settings.active_aggregate_relay_id = aggregate_id.clone();
+    settings.aggregate_relay_profiles = vec![AggregateRelayProfile {
+        id: aggregate_id,
+        name: "Aggregate".to_string(),
+        session_provider: RelaySessionProvider::Custom,
+        model_aggregation_enabled: false,
+        strategy: AggregateRelayStrategy::Failover,
+        members: vec![
+            AggregateRelayMember {
+                relay_id: "chat-drop-primary".to_string(),
+                weight: 1,
+            },
+            AggregateRelayMember {
+                relay_id: "chat-drop-backup".to_string(),
+                weight: 1,
+            },
+        ],
+        routes: Vec::new(),
+        default_relay_id: String::new(),
+        sync_default_member_login: false,
+        auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
+        title_relay_id: String::new(),
+        title_model: String::new(),
+    }];
+
+    let body = serde_json::to_string(&json!({
+        "model": "deepseek-v4.1-flash",
+        "stream": true,
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{ "type": "input_text", "text": "ping" }]
+        }]
+    }))
+    .unwrap();
+
+    let mut upstream = open_responses_proxy_request_with_settings(&body, settings)
+        .await
+        .expect("主候选首字前断流后应自动切到备用候选");
+
+    primary_task.await.unwrap();
+    backup_task.await.unwrap();
+
+    assert_eq!(primary_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(backup_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(upstream.status_code, 200);
+    let mut combined = std::mem::take(&mut upstream.stream_prefix);
+    combined.extend_from_slice(&upstream.read_body().await.unwrap());
+    let body_text = String::from_utf8_lossy(&combined);
+    assert!(
+        body_text.contains("from backup"),
+        "备用候选应正常交付响应内容：{body_text}"
+    );
 }
 
 #[test]
@@ -3149,8 +3476,8 @@ fn responses_request_normalizes_empty_assistant_messages_for_chat_upstream() {
 }
 
 #[test]
-fn responses_request_drops_tool_controls_when_no_chat_tools_survive() {
-    let converted = responses_to_chat_completions(json!({
+fn responses_request_preserves_constraints_when_no_chat_tools_survive() {
+    let mut request = json!({
         "model": "gpt-5-mini",
         "input": "hi",
         "tools": [
@@ -3158,9 +3485,10 @@ fn responses_request_drops_tool_controls_when_no_chat_tools_survive() {
         ],
         "tool_choice": { "type": "required" },
         "parallel_tool_calls": true
-    }))
-    .unwrap();
-
+    });
+    assert!(responses_to_chat_completions(request.clone()).is_err());
+    request["tool_choice"] = json!("auto");
+    let converted = responses_to_chat_completions(request).unwrap();
     assert!(converted.get("tools").is_none());
     assert!(converted.get("tool_choice").is_none());
     assert!(converted.get("parallel_tool_calls").is_none());
@@ -4437,24 +4765,28 @@ fn chat_completion_response_maps_reasoning_tool_calls_and_usage_details() {
 #[test]
 fn gemini_thought_signature_is_carried_back_across_turns() {
     // 第一轮：上游在 tool_call 上带了 extra_content
-    let converted = chat_completion_to_response(json!({
-        "id": "chatcmpl_sig",
-        "created": 123,
-        "model": "gemini-3.5-flash",
-        "choices": [{
-            "finish_reason": "tool_calls",
-            "message": {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{
-                    "id": "call_sig",
-                    "type": "function",
-                    "function": { "name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}" },
-                    "extra_content": { "google": { "thought_signature": "SIG-ABC" } }
-                }]
-            }
-        }]
-    }))
+    let request = json!({"model":"gemini-3.5-flash", "prompt_cache_key":"signature-session"});
+    let converted = chat_completion_to_response_with_request(
+        json!({
+            "id": "chatcmpl_sig",
+            "created": 123,
+            "model": "gemini-3.5-flash",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_sig",
+                        "type": "function",
+                        "function": { "name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}" },
+                        "extra_content": { "google": { "thought_signature": "SIG-ABC" } }
+                    }]
+                }
+            }]
+        }),
+        &request,
+    )
     .unwrap();
 
     let call_id = converted["output"][0]["call_id"]
@@ -4465,6 +4797,7 @@ fn gemini_thought_signature_is_carried_back_across_turns() {
     // 第二轮：客户端把这个 function_call 作为历史带回来
     let replayed = responses_to_chat_completions(json!({
         "model": "gemini-3.5-flash",
+        "prompt_cache_key": request["prompt_cache_key"],
         "input": [
             { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "天气" }] },
             {
@@ -5397,6 +5730,82 @@ async fn upstream_connect_failures_are_retried_before_reporting_502() {
     // 两次退避合计 550ms，证明不是一次失败就立刻返回。
     assert!(started.elapsed() >= Duration::from_millis(500));
     server.abort();
+}
+
+#[tokio::test]
+async fn concurrent_primary_failures_only_advance_failover_once() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let _lock = settings_path_test_lock();
+    let primary = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let backup = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"resp_b","object":"response"})))
+        .expect(3)
+        .mount(&backup)
+        .await;
+    let mut settings = aggregate_proxy_settings(
+        "concurrent-primary",
+        format!("http://{}/v1", primary.local_addr().unwrap()),
+        format!("{}/v1", backup.uri()),
+    );
+    settings.aggregate_relay_profiles[0].strategy = AggregateRelayStrategy::Failover;
+    let request = || async {
+        let mut response = open_responses_proxy_request_with_settings(
+            r#"{"model":"test","input":"hello","stream":false}"#,
+            settings.clone(),
+        ).await.unwrap();
+        response.read_body().await.unwrap();
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.request_trace.unwrap().relay_id, "proxy-concurrent-primary-b");
+    };
+    let reject_both = async {
+        let (mut first, _) = primary.accept().await.unwrap();
+        read_http_request(&mut first).await;
+        let (mut second, _) = primary.accept().await.unwrap();
+        read_http_request(&mut second).await;
+        let rejected = b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+        first.write_all(rejected).await.unwrap();
+        second.write_all(rejected).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(request(), request(), reject_both);
+        request().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn conversation_rotation_prefers_the_client_session_to_changing_response_ids() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let _lock = settings_path_test_lock();
+    let first = MockServer::start().await;
+    let second = MockServer::start().await;
+    for (server, count) in [(&first, 3u64), (&second, 1)] {
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"resp","object":"response"})))
+            .expect(count)
+            .mount(server)
+            .await;
+    }
+    let mut settings = aggregate_proxy_settings(
+        "sticky-session",
+        format!("{}/v1", first.uri()),
+        format!("{}/v1", second.uri()),
+    );
+    settings.aggregate_relay_profiles[0].strategy = AggregateRelayStrategy::ConversationRoundRobin;
+    for (turn, session) in ["stable", "stable", "another", "stable"].into_iter().enumerate() {
+        let body = json!({"model":"test", "input":"hello", "stream":false,
+            "previous_response_id": format!("resp_{turn}")});
+        let mut response = open_responses_proxy_request_with_settings_for_path_and_session_headers(
+            &body.to_string(),
+            settings.clone(),
+            "/responses",
+            None,
+            ProxySessionHeaders { session_id: Some(session), ..Default::default() },
+        ).await.unwrap();
+        response.read_body().await.unwrap();
+        let expected = if session == "stable" { "proxy-sticky-session-a" } else { "proxy-sticky-session-b" };
+        assert_eq!(response.request_trace.unwrap().relay_id, expected);
+    }
 }
 
 #[tokio::test]
@@ -7287,6 +7696,94 @@ async fn image_edits_for_official_login_member_uses_oauth_backend() {
             "prompt":"make it blue"
         })
     );
+}
+
+#[tokio::test]
+async fn chat_completions_proxy_applies_image_policy_after_model_mapping() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let _lock = settings_path_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("settings.json");
+    let _guard = SettingsPathGuard::set(path.clone());
+    let primary = MockServer::start().await;
+    let vision = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"choices": []})))
+        .mount(&primary)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "direct chat caption"}}]
+        })))
+        .up_to_n_times(1)
+        .mount(&vision)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&vision)
+        .await;
+    let settings = json!({
+        "activeRelayId": "chat",
+        "relayProfiles": [{
+            "id": "chat", "name": "Chat", "protocol": "chatCompletions",
+            "baseUrl": primary.uri(), "upstreamBaseUrl": primary.uri(), "apiKey": "fixture",
+            "modelList": "plain\ntext-only\nreview", "autoReviewModel": "review",
+            "modelVlm": {"text-only": "strip", "review": "vlm"},
+            "vlmBaseUrl": vision.uri(), "vlmModel": "vision", "vlmApiKey": "fixture"
+        }]
+    });
+    std::fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
+
+    let url = "data:image/png;base64,ZGlyZWN0LWNoYXQ=";
+    let messages = json!([{"role": "user", "content": [
+        {"type": "text", "text": "describe"},
+        {"type": "image_url", "image_url": {"url": url, "detail": "high"}}
+    ]}]);
+    for model in ["plain", "text-only", "codex-auto-review"] {
+        let body = json!({"model": model, "messages": messages, "temperature": 0.5});
+        let upstream = open_chat_completions_proxy_request(&body.to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(upstream.status_code, 200);
+    }
+    let requests = primary.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let plain: Value = requests[0].body_json().unwrap();
+    assert_eq!(plain["messages"], messages);
+    let stripped: Value = requests[1].body_json().unwrap();
+    assert_eq!(
+        stripped["messages"][0]["content"][1],
+        json!({"type": "text", "text": "[图片已省略]"})
+    );
+    let review: Value = requests[2].body_json().unwrap();
+    assert_eq!(review["model"], "review");
+    assert!(
+        review["messages"]
+            .to_string()
+            .contains("direct chat caption")
+    );
+    for request in [stripped, review] {
+        assert_eq!(request["temperature"], 0.5);
+        assert_eq!(request["messages"][0]["content"][0]["text"], "describe");
+        assert!(!request.to_string().contains("ZGlyZWN0LWNoYXQ="));
+    }
+    let vision_calls = vision.received_requests().await.unwrap();
+    assert_eq!(vision_calls.len(), 1);
+    let sent: Value = vision_calls[0].body_json().unwrap();
+    assert_eq!(sent["messages"][0]["content"][0]["image_url"]["url"], url);
+
+    // 换图避开缓存。识图失败时直连也应中止，不能带着原图回退到主模型。
+    let failed = json!({"model": "review", "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,Y2hhdC1mYWls"}}
+    ]}]});
+    let error = open_chat_completions_proxy_request(&failed.to_string(), None)
+        .await
+        .err()
+        .expect("VLM 403 应中止直连");
+    assert!(error.is::<codex_plus_core::vision::VlmPreprocessError>());
+    assert_eq!(vision.received_requests().await.unwrap().len(), 2);
+    assert_eq!(primary.received_requests().await.unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -9439,6 +9936,150 @@ async fn proxy_auto_retry_recovers_from_capacity_error_inside_200_stream() {
     );
 }
 
+const AUDIO_UNAVAILABLE: &str = concat!(
+    "event: response.failed\n",
+    "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":",
+    "{\"code\":\"audio_processing_unavailable\",\"message\":\"Audio processing is temporarily unavailable. Please try again.\"}}}\n\n",
+);
+
+#[tokio::test]
+async fn proxy_auto_retry_recovers_from_audio_unavailable_once_on_the_same_request() {
+    let _lock = settings_path_test_lock();
+    for mode in ["streaming", "streaming-legacy", "buffered"] {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let backup = wiremock::MockServer::start().await;
+        let failure = format!(": ping\r\n\r\ndata: {{\"type\":\"response.created\"}}\n\n{AUDIO_UNAVAILABLE}");
+        let server = tokio::spawn(serve_scripted_responses(
+            listener,
+            vec![
+                proxy_sse_response(&failure),
+                proxy_sse_response(&success_stream()),
+            ],
+        ));
+        let mut settings = aggregate_proxy_settings(
+            &format!("audio-retry-{mode}"),
+            format!("http://{address}/v1"),
+            format!("{}/v1", backup.uri()),
+        );
+        settings.aggregate_relay_profiles[0].strategy = AggregateRelayStrategy::Failover;
+        settings.protocol_proxy_auto_retry = true;
+        settings.protocol_proxy_auto_retry_mode = mode.into();
+        settings.protocol_proxy_auto_retry_interval_seconds = 0;
+        settings.protocol_proxy_auto_retry_max_attempts = 1;
+        let request = json!({
+            "model": "gpt-6.3-astra", "stream": true,
+            "input": [{"role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AAAA"}]}],
+        });
+        let mut result = open_responses_proxy_request_with_settings(&request.to_string(), settings)
+            .await
+            .unwrap();
+        let trace = result.request_trace.as_ref().unwrap();
+        assert_eq!(trace.attempts, 2, "{mode}");
+        assert_eq!(trace.auto_retries, 1);
+        assert_eq!(
+            trace.retry_reasons,
+            ["upstream_stream_failed:audio_processing_unavailable"]
+        );
+        assert_eq!(
+            trace.attempt_details[0].code.as_deref(),
+            Some("audio_processing_unavailable")
+        );
+        assert!(trace.attempt_details[0].delay_ms.is_some_and(|ms| ms >= 250));
+        assert_eq!(result.read_body().await.unwrap(), success_stream().as_bytes());
+        assert!(
+            backup.received_requests().await.unwrap().is_empty(),
+            "音频不能因临时错误转给备用供应商"
+        );
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for raw in requests {
+            let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["input"], request["input"], "重试不能丢弃或改写音频");
+        }
+    }
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_preserves_audio_failure_when_disabled_or_after_output() {
+    for mode in ["streaming", "buffered"] {
+        for (enabled, prefix) in [
+            (false, ""),
+            (
+                true,
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+            ),
+            (
+                true,
+                "data: {\"type\":\"response.audio.delta\",\"delta\":\"AAAA\"}\n\n",
+            ),
+            (
+                true,
+                "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\"}}\n\n",
+            ),
+            (
+                true,
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\"}\n\n",
+            ),
+            (
+                true,
+                "data: {\"type\":\"response.web_search_call.in_progress\"}\n\n",
+            ),
+            (true, "data: unknown\n\n"),
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let failure = format!("{prefix}{AUDIO_UNAVAILABLE}");
+            let mut settings =
+                single_relay_proxy_settings(&format!("http://{}/v1", listener.local_addr().unwrap()));
+            settings.protocol_proxy_auto_retry = enabled;
+            settings.protocol_proxy_auto_retry_mode = mode.into();
+            settings.protocol_proxy_auto_retry_interval_seconds = 0;
+            settings.protocol_proxy_auto_retry_commit_delay_ms = 1000;
+            settings.protocol_proxy_auto_retry_max_attempts = 1;
+            let server = tokio::spawn(serve_scripted_responses(
+                listener,
+                vec![proxy_sse_response(&failure)],
+            ));
+            let mut result = open_responses_proxy_request_with_settings(
+                r#"{"model":"gpt-6.3-astra","input":"hi","stream":true}"#,
+                settings,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result.request_trace.as_ref().unwrap().attempts,
+                1,
+                "{mode}: {prefix}"
+            );
+            assert_eq!(result.read_body().await.unwrap(), failure.as_bytes());
+            assert_eq!(server.await.unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn proxy_auto_retry_stops_after_one_audio_retry_even_when_unlimited() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mut settings = single_relay_proxy_settings(&format!("http://{}/v1", listener.local_addr().unwrap()));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 0;
+    settings.protocol_proxy_auto_retry_interval_seconds = 0;
+    let error = "data: {\"type\":\"error\",\"code\":\"audio_processing_unavailable\"}\n\n";
+    let server = tokio::spawn(serve_scripted_responses(
+        listener,
+        vec![proxy_sse_response(error), proxy_sse_response(AUDIO_UNAVAILABLE)],
+    ));
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.3-astra","input":"hi","stream":true}"#,
+        settings,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.request_trace.as_ref().unwrap().attempts, 2);
+    assert_eq!(result.read_body().await.unwrap(), AUDIO_UNAVAILABLE.as_bytes());
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn proxy_auto_retry_recovers_from_eof_before_first_output() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -10487,6 +11128,8 @@ async fn copilot_claude_desktop_anthropic_request_e2e_over_real_http() {
         model_prices: Default::default(),
         model_windows: Default::default(),
         context_window: None,
+        max_output_tokens: None,
+        model_max_output_tokens: Default::default(),
         proxy: String::new(),
         key_rpm: None,
         key_concurrency: None,
@@ -10533,29 +11176,32 @@ async fn copilot_claude_desktop_anthropic_request_e2e_over_real_http() {
     );
     let plan = route::resolve_plan(&gw, &ToolId::Claude, "claude-sonnet-4.5", None).unwrap();
 
-    let outcome = pipeline::open(
-        &BackendSettings::default(),
-        &plan,
-        GatewayRequest {
-            responses_body,
-            anthropic: None,
-            user_agent: None,
-            session_headers: ProxySessionHeaders {
-                session_id: None,
-                thread_id: None,
-                opencode_session: None,
-                client_identity: &[],
-            },
-            live_request_id: None,
-            auto_retry: false,
-            is_stream: false,
-            upstream_path: "/responses",
-            client: None,
-            queue_timeout: Duration::from_secs(5),
-        },
-    )
-    .await
-    .unwrap();
+    let request = |responses_body| GatewayRequest {
+        responses_body,
+        anthropic: None,
+        user_agent: None,
+        session_headers: ProxySessionHeaders::default(),
+        live_request_id: None,
+        auto_retry: false,
+        is_stream: false,
+        upstream_path: "/responses",
+        client: None,
+        queue_timeout: Duration::from_secs(5),
+    };
+    let settings = BackendSettings::default();
+    assert_eq!(responses_body["tool_choice"]["type"], "web_search");
+    let error = pipeline::open(&settings, &plan, request(responses_body))
+        .await
+        .err()
+        .expect("强制托管搜索不能被改为普通文件工具调用");
+    assert!(format!("{error:#}").contains("unsupported_native_web_search"));
+    assert!(captured.lock().await.is_none());
+
+    // 自动选择允许移除不支持的托管声明，继续验证 Copilot 的线上请求形状。
+    let mut automatic = anthropic_req;
+    automatic["tool_choice"] = json!({"type":"auto"});
+    let responses_body = anthropic_to_responses(&automatic).unwrap();
+    let outcome = pipeline::open(&settings, &plan, request(responses_body)).await.unwrap();
 
     // 3) 断言真实 HTTP 返回 200
     let response = match outcome.upstream {
@@ -10592,7 +11238,7 @@ async fn copilot_claude_desktop_anthropic_request_e2e_over_real_http() {
     assert!(wire_body.get("thinking").is_none(), "{wire_body}");
     assert!(wire_body.get("enable_thinking").is_none(), "{wire_body}");
     assert!(wire_body.get("reasoning_split").is_none(), "{wire_body}");
-    assert!(wire_body.get("tool_choice").is_none(), "悬空的 web_search tool_choice 应被移除：{wire_body}");
+    assert!(wire_body.get("tool_choice").is_none(), "自动选择应省略隐式 auto");
     let func = &wire_body["tools"][0]["function"];
     assert!(func.get("description").is_none(), "null description 不应下发：{func}");
     assert!(func.get("strict").is_none(), "不应下发 strict: false：{func}");
@@ -10687,13 +11333,14 @@ async fn foreign_compaction_checkpoint_generates_handoff_and_caches_per_scope() 
         std::env::set_var("CODEX_PLUS_STATE_DIR", &state_dir);
     }
 
-    // 1) 启动本地 mock Responses 上游（支持多请求：拒收 400 -> 摘要 200 -> 交接重试 200 -> 缓存命中 200）
+    // 1) 启动本地 mock Responses 上游（第一次摘要截断，第二次成功，第三轮命中缓存）
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_server = Arc::clone(&seen_bodies);
     let server = tokio::spawn(async move {
-        for _ in 0..5 {
+        let mut summaries = 0;
+        for _ in 0..7 {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
@@ -10748,13 +11395,14 @@ async fn foreign_compaction_checkpoint_generates_handoff_and_caches_per_scope() 
                     .to_string(),
                 )
             } else if is_summary_req {
+                summaries += 1;
                 (
                     "HTTP/1.1 200 OK",
                     json!({
                         "id": "resp_summary",
                         "object": "response",
-                        "status": "completed",
-                        "output_text": "HANDOFF_FROM_MOCK_UPSTREAM"
+                        "status": if summaries == 1 { "incomplete" } else { "completed" },
+                        "output_text": if summaries == 1 { "cut here" } else { "HANDOFF_FROM_MOCK_UPSTREAM" }
                     })
                     .to_string(),
                 )
@@ -10788,6 +11436,8 @@ async fn foreign_compaction_checkpoint_generates_handoff_and_caches_per_scope() 
         model_prices: Default::default(),
         model_windows: Default::default(),
         context_window: None,
+        max_output_tokens: None,
+        model_max_output_tokens: Default::default(),
         proxy: String::new(),
         key_rpm: None,
         key_concurrency: None,
@@ -10838,88 +11488,59 @@ async fn foreign_compaction_checkpoint_generates_handoff_and_caches_per_scope() 
         ]
     });
 
-    // 2) 第一次请求：上游 400 -> 读 rollout 发摘要 -> 自动替换为文字交接重试成功（共 3 次上游交互）
-    let outcome = pipeline::open(
-        &BackendSettings::default(),
-        &plan,
-        GatewayRequest {
-            responses_body: request_body.clone(),
-            anthropic: None,
-            user_agent: None,
-            session_headers: ProxySessionHeaders {
-                session_id: Some(thread_id),
-                thread_id: Some(thread_id),
-                opencode_session: None,
-                client_identity: &[],
+    let settings = BackendSettings::default();
+    for turn in 1..=3 {
+        let outcome = pipeline::open(
+            &settings,
+            &plan,
+            GatewayRequest {
+                responses_body: request_body.clone(),
+                anthropic: None,
+                user_agent: None,
+                session_headers: ProxySessionHeaders {
+                    session_id: Some(thread_id),
+                    thread_id: Some(thread_id),
+                    opencode_session: None,
+                    client_identity: &[],
+                },
+                live_request_id: None,
+                auto_retry: false,
+                is_stream: false,
+                upstream_path: "/responses",
+                client: None,
+                queue_timeout: Duration::from_secs(5),
             },
-            live_request_id: None,
-            auto_retry: false,
-            is_stream: false,
-            upstream_path: "/responses",
-            client: None,
-            queue_timeout: Duration::from_secs(5),
-        },
-    )
-    .await
-    .unwrap();
-    let resp = match outcome.upstream {
-        GatewayUpstream::Pipeline(resp) => resp,
-        _ => panic!("期望走 Pipeline"),
-    };
-    assert_eq!(resp.status_code, 200);
-    let bytes = resp.response.unwrap().bytes().await.unwrap();
-    let payload: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(payload["output_text"], "FINAL_ANSWER_OK");
-
-    {
+        )
+        .await
+        .unwrap();
+        let resp = match outcome.upstream {
+            GatewayUpstream::Pipeline(resp) => resp,
+            _ => panic!("期望走 Pipeline"),
+        };
+        assert_eq!(resp.status_code, 200);
+        let bytes = resp.response.unwrap().bytes().await.unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["output_text"], "FINAL_ANSWER_OK");
         let bodies = seen_bodies.lock().await;
-        assert_eq!(bodies.len(), 3, "应经历 400 拒收 -> 摘要请求 -> 交接重试");
-        assert!(
-            bodies[1]["input"].to_string().contains("GOAL_MARKER"),
-            "摘要请求应携带 rollout 可见历史"
-        );
-        assert!(
-            bodies[2]["input"]
-                .to_string()
-                .contains("HANDOFF_FROM_MOCK_UPSTREAM"),
-            "重试请求应使用生成的文字交接替换压缩检查点"
-        );
+        let retry = bodies.last().unwrap()["input"].to_string();
+        assert!(!retry.contains("cut here"));
+        match turn {
+            1 => {
+                assert_eq!(bodies.len(), 3, "拒收后使用本地可见历史重试");
+                assert!(bodies[1]["input"].to_string().contains("GOAL_MARKER"));
+                assert!(retry.contains("GOAL_MARKER"));
+            }
+            2 => {
+                assert_eq!(bodies.len(), 6, "截断摘要及临时回退不能跨轮复用");
+                assert!(bodies[4]["input"].to_string().contains("GOAL_MARKER"));
+                assert!(retry.contains("HANDOFF_FROM_MOCK_UPSTREAM"));
+            }
+            _ => {
+                assert_eq!(bodies.len(), 7, "完整摘要应命中同一拒收 scope 的缓存");
+                assert!(retry.contains("HANDOFF_FROM_MOCK_UPSTREAM"));
+            }
+        }
     }
-
-    // 3) 第二次发给同一拒收 scope：直接命中缓存，不先挨 400（只增加 1 次请求）
-    let outcome2 = pipeline::open(
-        &BackendSettings::default(),
-        &plan,
-        GatewayRequest {
-            responses_body: request_body.clone(),
-            anthropic: None,
-            user_agent: None,
-            session_headers: ProxySessionHeaders {
-                session_id: Some(thread_id),
-                thread_id: Some(thread_id),
-                opencode_session: None,
-                client_identity: &[],
-            },
-            live_request_id: None,
-            auto_retry: false,
-            is_stream: false,
-            upstream_path: "/responses",
-            client: None,
-            queue_timeout: Duration::from_secs(5),
-        },
-    )
-    .await
-    .unwrap();
-    let resp2 = match outcome2.upstream {
-        GatewayUpstream::Pipeline(resp) => resp,
-        _ => panic!("期望走 Pipeline"),
-    };
-    assert_eq!(resp2.status_code, 200);
-    assert_eq!(
-        seen_bodies.lock().await.len(),
-        4,
-        "同一拒收 scope 后续请求应直接命中缓存，只发 1 次请求"
-    );
 
     server.abort();
 }
@@ -11040,4 +11661,247 @@ fn upstream_413_html_error_is_summarized_but_502_html_is_untouched() {
     let bad_gateway = responses_error_from_upstream(502, "text/html", b"<html>bad gateway</html>");
     assert_eq!(bad_gateway["error"]["message"], "<html>bad gateway</html>");
     assert_eq!(bad_gateway["error"]["code"], "502");
+}
+
+async fn spawn_gateway_hop_mock(
+    replies: Vec<(u16, &'static str, String)>,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let server = tokio::spawn(async move {
+        for (status, content_type, reply_body) in replies {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            let head_str = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            let len = head_str
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse::<usize>().unwrap())
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            socket.read_exact(&mut body).await.unwrap();
+            let parsed = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            record.lock().unwrap().push(parsed);
+            let status_line = match status {
+                200 => "200 OK",
+                400 => "400 Bad Request",
+                429 => "429 Too Many Requests",
+                502 => "502 Bad Gateway",
+                _ => "500 Internal Server Error",
+            };
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
+                reply_body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+    (addr, seen, server)
+}
+
+fn gateway_hop_settings(addr: std::net::SocketAddr) -> BackendSettings {
+    let relay = RelayProfile {
+        id: codex_plus_core::gateway::apply::CODEX_GATEWAY_RELAY_ID.to_string(),
+        name: "Codex++ 本地服务".to_string(),
+        relay_mode: RelayMode::PureApi,
+        protocol: RelayProtocol::Responses,
+        base_url: format!("http://{addr}/gw/codex/v1"),
+        upstream_base_url: format!("http://{addr}/gw/codex/v1"),
+        api_key: "cpx-gw-fixture".to_string(),
+        model: "gpt-5.4".to_string(),
+        model_list: "gpt-5.4".to_string(),
+        ..Default::default()
+    };
+    BackendSettings {
+        relay_profiles_enabled: true,
+        active_relay_id: relay.id.clone(),
+        relay_profiles: vec![relay],
+        ..Default::default()
+    }
+}
+
+/// #3916：/v1 入口转给本地网关的第一跳不得在开启目录外模型映射时提前改写模型名，
+/// 否则自动审批（codex-auto-review）、停用模型拦截、起名与动态路由会与 /gw/codex/v1 不一致。
+#[tokio::test]
+async fn gateway_hop_preserves_unlisted_model_names_for_gateway_routing() {
+    let ok = json!({
+        "id": "resp_ok", "object": "response", "status": "completed", "output": []
+    })
+    .to_string();
+    let (addr, seen, server) = spawn_gateway_hop_mock(vec![
+        (200, "application/json", ok.clone()),
+        (200, "application/json", ok),
+    ])
+    .await;
+    let mut settings = gateway_hop_settings(addr);
+    settings.protocol_proxy_map_unlisted_models = true;
+
+    for model in ["codex-auto-review", "retired-custom-model"] {
+        let body = json!({
+            "model": model,
+            "input": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let response = open_responses_proxy_request_with_settings(&body, settings.clone())
+            .await
+            .unwrap();
+        assert_eq!(response.status_code, 200);
+    }
+
+    let recorded = seen.lock().unwrap().clone();
+    server.abort();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[0]["model"], "codex-auto-review",
+        "第一跳不能把自动审批模型改成默认模型"
+    );
+    assert_eq!(
+        recorded[1]["model"], "retired-custom-model",
+        "第一跳不能把未发布/已停用模型静默改成默认模型"
+    );
+}
+
+/// #3916：/v1 入口转给本地网关的第一跳不得再跑一遍请求避震，
+/// 否则 429 gateway_keys_cooling 与已耗尽重试的 502 会在第一跳被重复重发。
+#[tokio::test]
+async fn gateway_hop_skips_duplicate_auto_retry_for_cooling_and_upstream_errors() {
+    let cooling = json!({
+        "error": {
+            "type": "rate_limit_error",
+            "code": "gateway_keys_cooling",
+            "message": "当前模型的可用凭据正在冷却，约 30 秒后恢复"
+        }
+    })
+    .to_string();
+    let bad_gateway = json!({
+        "error": { "type": "upstream_error", "message": "upstream 502" }
+    })
+    .to_string();
+
+    for (expected_status, reply) in [(429, cooling), (502, bad_gateway)] {
+        let (addr, seen, server) = spawn_gateway_hop_mock(vec![
+            (expected_status, "application/json", reply.clone()),
+            (expected_status, "application/json", reply.clone()),
+            (expected_status, "application/json", reply),
+        ])
+        .await;
+        let mut settings = gateway_hop_settings(addr);
+        settings.protocol_proxy_auto_retry = true;
+        settings.protocol_proxy_auto_retry_max_attempts = 2;
+        settings.protocol_proxy_auto_retry_interval_seconds = 0;
+        settings.protocol_proxy_auto_retry_status_codes = vec![429, 502, 503];
+
+        let body = json!({
+            "model": "gpt-5.4",
+            "input": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let response = open_responses_proxy_request_with_settings(&body, settings)
+            .await
+            .unwrap();
+        assert_eq!(response.status_code, expected_status);
+        let count = seen.lock().unwrap().len();
+        server.abort();
+        assert_eq!(
+            count, 1,
+            "状态码 {expected_status} 在网关第一跳只应发一次，不能重复触发请求避震"
+        );
+    }
+}
+
+/// #3916：/v1 入口转给本地网关的第一跳不得执行 exec 兼容改写或写入全局缓存，
+/// exec 协商必须只在网关第二跳按真实上游供应商各自隔离执行。
+#[tokio::test]
+async fn gateway_hop_skips_exec_adaptation_and_cache_pollution() {
+    let exec_rejection = json!({
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Unsupported custom tool: 'exec'. Only 'apply_patch' is supported.",
+            "param": "tools[0]"
+        }
+    })
+    .to_string();
+    let (addr, seen, server) = spawn_gateway_hop_mock(vec![
+        (400, "application/json", exec_rejection.clone()),
+        (400, "application/json", exec_rejection),
+    ])
+    .await;
+    let settings = gateway_hop_settings(addr);
+    let body = json!({
+        "model": "gpt-5.4",
+        "tools": [{ "type": "custom", "name": "exec", "description": "run command" }],
+        "input": [{"role": "user", "content": "hi"}]
+    })
+    .to_string();
+    let response = open_responses_proxy_request_with_settings(&body, settings)
+        .await
+        .unwrap();
+    assert_eq!(response.status_code, 400);
+    assert!(!response.exec_adapted);
+    let recorded = seen.lock().unwrap().clone();
+    server.abort();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "网关第一跳收到 exec 400 不得自行改写重发并污染缓存"
+    );
+}
+
+/// #3916：/v1 入口转给本地网关的第一跳不得重复执行 v2 压缩探测与降级重发，
+/// 否则网关第二跳已返回压缩错误时，第一跳会剥掉 compaction_trigger 再发一次普通请求。
+#[tokio::test]
+async fn gateway_hop_skips_duplicate_v2_compaction_probe_and_fallback() {
+    let rejected = json!({
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Unsupported input item type: compaction_trigger"
+        }
+    })
+    .to_string();
+    let (addr, seen, server) = spawn_gateway_hop_mock(vec![
+        (400, "application/json", rejected.clone()),
+        (200, "application/json", json!({"id": "resp_unexpected", "output": []}).to_string()),
+    ])
+    .await;
+    let settings = gateway_hop_settings(addr);
+    let body = json!({
+        "model": "gpt-5.4",
+        "stream": true,
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+            {"type": "compaction_trigger"}
+        ]
+    })
+    .to_string();
+    let response = open_responses_proxy_request_with_settings(&body, settings)
+        .await
+        .unwrap();
+    assert_eq!(response.status_code, 400);
+    let recorded = seen.lock().unwrap().clone();
+    server.abort();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "网关第一跳不得在第二跳返回 400 后剥掉 compaction_trigger 重发一次"
+    );
+    assert!(
+        recorded[0]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "compaction_trigger"),
+        "第一跳必须原样带 compaction_trigger 转给第二跳网关"
+    );
 }

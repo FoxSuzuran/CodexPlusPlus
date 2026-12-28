@@ -11,9 +11,60 @@
  *
  * 样式在 cursor-ui.css 的「页面骨架」一节。
  */
-import type { CSSProperties, ReactNode } from "react";
+import { useRef, type CSSProperties, type ReactNode } from "react";
 import { Plus, Search, X } from "lucide-react";
 import { t } from "./i18n";
+import { onTabListKeyDown } from "./tablist-keys";
+
+/** 清除后可以直接接着输入；输入法组字期间由输入法处理回车和 Esc。 */
+export function CxSearch({ query, onQuery, placeholder, ariaLabel, className = "cx-search", onEnter }: {
+  query: string;
+  onQuery: (value: string) => void;
+  placeholder?: string;
+  ariaLabel?: string;
+  className?: string;
+  onEnter?: () => void;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  return (
+    <div className={className}>
+      <label className="cx-search-field">
+        <Search aria-hidden="true" />
+        <input
+          aria-label={ariaLabel ?? placeholder}
+          onChange={(event) => onQuery(event.currentTarget.value)}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.key === "Escape" && query) {
+              event.preventDefault();
+              onQuery("");
+            }
+            if (event.key === "Enter" && onEnter) {
+              event.preventDefault();
+              onEnter();
+            }
+          }}
+          placeholder={placeholder}
+          ref={input}
+          value={query}
+        />
+      </label>
+      {query ? (
+        <button
+          aria-label={t("清除搜索")}
+          className="cx-search-clear"
+          onClick={() => {
+            onQuery("");
+            input.current?.focus({ preventScroll: true });
+          }}
+          type="button"
+        >
+          <X aria-hidden="true" />
+        </button>
+      ) : null}
+    </div>
+  );
+}
 
 export function CxToolbar({ query, onQuery, placeholder, searchActions, children }: {
   query?: string;
@@ -23,17 +74,9 @@ export function CxToolbar({ query, onQuery, placeholder, searchActions, children
   /** 右侧操作（主按钮放最后）。 */
   children?: ReactNode;
 }) {
-  const search = onQuery ? (
-        <label className="cx-search">
-          <Search aria-hidden="true" />
-          <input aria-label={placeholder} onChange={(event) => onQuery(event.currentTarget.value)} placeholder={placeholder} value={query ?? ""} />
-          {query ? (
-            <button aria-label={t("清除搜索")} className="cx-search-clear" onClick={() => onQuery("")} type="button">
-              <X aria-hidden="true" />
-            </button>
-          ) : null}
-        </label>
-  ) : <span className="cx-toolbar-spacer" />;
+  const search = onQuery
+    ? <CxSearch query={query ?? ""} onQuery={onQuery} placeholder={placeholder} />
+    : <span className="cx-toolbar-spacer" />;
   return (
     <div className="cx-toolbar">
       {searchActions ? <div className="cx-toolbar-search">{search}{searchActions}</div> : search}
@@ -42,25 +85,27 @@ export function CxToolbar({ query, onQuery, placeholder, searchActions, children
   );
 }
 
-/** 一排筛选胶囊；`value` 为当前选中项。 */
-export function CxFilters<T extends string>({ items, value, onChange, label, trailing }: {
+/** 列表页的一行筛选：左边分段、中间搜索（可选）、右边小工具；`value` 为当前选中项。 */
+export function CxFilters<T extends string>({ items, value, onChange, label, search, trailing }: {
   items: Array<{ id: T; label: ReactNode; count?: number; icon?: ReactNode }>;
   value: T;
   onChange: (value: T) => void;
   label: string;
+  search?: ReactNode;
   trailing?: ReactNode;
 }) {
   return (
     <div className="cx-filters">
-      <nav aria-label={label} className="tp-tabs cx-pills" role="tablist">
+      <nav aria-label={label} className="tp-tabs cx-pills" onKeyDown={onTabListKeyDown} role="tablist">
         {items.map((item) => (
-          <button aria-selected={item.id === value} data-active={item.id === value} key={item.id} onClick={() => onChange(item.id)} role="tab" type="button">
+          <button aria-selected={item.id === value} data-active={item.id === value} key={item.id} onClick={() => onChange(item.id)} role="tab" tabIndex={item.id === value ? 0 : -1} type="button">
             {item.icon}
             {item.label}
             {item.count !== undefined ? <span className="cx-pill-count">{item.count}</span> : null}
           </button>
         ))}
       </nav>
+      {search ? <div className="cx-filters-search">{search}</div> : null}
       {trailing ? <div className="cx-filters-trailing">{trailing}</div> : null}
     </div>
   );
@@ -184,16 +229,19 @@ export function CxBanner({ icon, title, detail, children, tone = "info" }: {
   );
 }
 
-export function CxStats({ items }: { items: Array<{ label: ReactNode; value: ReactNode; hint?: ReactNode; tone?: "ok" | "warn" | "danger" }> }) {
+export function CxStats({ items }: { items: Array<{ label: ReactNode; value: ReactNode; hint?: ReactNode; hintTitle?: string; tone?: "ok" | "warn" | "danger" }> }) {
   return (
-    <div className="cx-stats" style={{ gridTemplateColumns: `repeat(${Math.max(items.length, 1)}, minmax(0, 1fr))` }}>
-      {items.map((item, index) => (
-        <div className="cx-stat" key={index}>
-          <span className="cx-stat-label">{item.label}</span>
-          <strong className="cx-stat-value" data-tone={item.tone}>{item.value}</strong>
-          {item.hint ? <span className="cx-stat-hint">{item.hint}</span> : null}
-        </div>
-      ))}
+    <div className="cx-stats">
+      {items.map((item, index) => {
+        const hintTitle = item.hintTitle ?? (typeof item.hint === "string" ? item.hint : undefined);
+        return (
+          <div className="cx-stat" key={index}>
+            <span className="cx-stat-label">{item.label}</span>
+            <strong className="cx-stat-value" data-tone={item.tone}>{item.value}</strong>
+            {item.hint ? <span className="cx-stat-hint" title={hintTitle}>{item.hint}</span> : null}
+          </div>
+        );
+      })}
     </div>
   );
 }

@@ -3,6 +3,7 @@
 //! 只暴露给管理器前端；不注册到用户脚本路由，也不经过 HTTP 层。
 //! 具体行为都在 `codex_plus_core::computer_use` 里，这里只做参数解析与提示文案。
 
+use codex_plus_core::computer_use::TurnHookTarget;
 use serde_json::{Value, json};
 
 use crate::commands::{CommandResult, failed, ok};
@@ -60,101 +61,135 @@ impl TargetRef {
         }
     }
 
-    /// 回合钩子要写的配置文件与事件列表；没有回合钩子的目标为 `None`。
-    /// Claude Code / BaoCode 装 `CLAUDE_EVENTS` 全集，Devin 只装 `Stop`（它没有 SubagentStop）。
-    fn hooks_target(&self) -> Option<(std::path::PathBuf, &'static [&'static str])> {
+    fn hooks_target(&self) -> Option<TurnHookTarget> {
         match self {
-            Self::Builtin(codex_plus_core::computer_use::Target::ClaudeCode) => Some((
-                codex_plus_core::claude_hooks::claude_settings_path(),
-                &codex_plus_core::claude_hooks::CLAUDE_EVENTS,
-            )),
-            Self::Builtin(codex_plus_core::computer_use::Target::BaoCode) => Some((
-                codex_plus_core::claude_hooks::baocode_settings_path(),
-                &codex_plus_core::claude_hooks::CLAUDE_EVENTS,
-            )),
-            Self::Builtin(codex_plus_core::computer_use::Target::Devin) => Some((
-                codex_plus_core::claude_hooks::devin_settings_path(),
-                &codex_plus_core::claude_hooks::DEVIN_EVENTS,
-            )),
-            Self::Builtin(_) => None,
-            Self::Custom(custom) => custom
-                .claude_settings_path()
-                .map(|path| (path, &codex_plus_core::claude_hooks::CLAUDE_EVENTS[..])),
+            Self::Builtin(target) => TurnHookTarget::builtin(*target),
+            Self::Custom(custom) => TurnHookTarget::custom(custom),
         }
     }
 }
 
 #[tauri::command]
-pub async fn computer_use_install(target: String) -> CommandResult<Value> {
-    let parsed = match TargetRef::resolve(&target) {
-        Ok(target) => target,
-        Err(error) => return failed(&error.to_string(), json!({})),
-    };
-    let hooks_target = parsed.hooks_target();
-    let outcome = match parsed {
-        TargetRef::Builtin(builtin) => {
-            run_blocking(move || codex_plus_core::computer_use::install(builtin)).await
-        }
-        TargetRef::Custom(custom) => {
-            run_blocking(move || codex_plus_core::computer_use::install_custom(&custom.id)).await
-        }
-    };
-    match outcome {
-        Ok(receipt) => {
-            // Claude Code 与 Devin 有 hooks。装完 MCP 顺手挂上回合结束钩子，
-            // 否则浏览器标签不会在回合结束时清理（见 claude_hooks 模块注释）。
-            let hooks = hooks_target.and_then(|(path, events)| {
-                codex_plus_core::claude_hooks::install_events_at(&path, events).ok()
-            });
-            let message = if receipt.changed {
-                "已接入；重启对应客户端后生效。"
-            } else {
-                "已是接入状态，无需改动。"
-            };
-            // 前端的 `CuMutation` 直接读 payload 顶层的 `changed` / `backupPath`，
-            // 所以钩子信息是追加字段，不能把 receipt 再包一层。
-            let mut payload = serde_json::to_value(receipt).unwrap_or_else(|_| json!({}));
-            if let Some(object) = payload.as_object_mut() {
-                object.insert("hooks".into(), json!(hooks));
-            }
-            ok(message, payload)
-        }
-        Err(error) => failed(&error, json!({})),
-    }
+pub async fn computer_use_install(target: String, hooks_only: Option<bool>) -> CommandResult<Value> {
+    mutate_target(target, true, hooks_only.unwrap_or_default()).await
 }
 
 #[tauri::command]
-pub async fn computer_use_uninstall(target: String) -> CommandResult<Value> {
-    let parsed = match TargetRef::resolve(&target) {
-        Ok(target) => target,
-        Err(error) => return failed(&error.to_string(), json!({})),
+pub async fn computer_use_uninstall(target: String, hooks_only: Option<bool>) -> CommandResult<Value> {
+    mutate_target(target, false, hooks_only.unwrap_or_default()).await
+}
+
+async fn mutate_target(target: String, install: bool, hooks_only: bool) -> CommandResult<Value> {
+    use codex_plus_core::computer_use;
+    let outcome = run_blocking(move || {
+        let parsed = TargetRef::resolve(&target)?;
+        let hooks_target = parsed.hooks_target();
+        let receipt = if hooks_only {
+            anyhow::ensure!(hooks_target.is_some(), "此目标没有回合钩子");
+            None
+        } else {
+            Some(match (parsed, install) {
+                (TargetRef::Builtin(builtin), true) => computer_use::install(builtin)?,
+                (TargetRef::Builtin(builtin), false) => computer_use::uninstall(builtin)?,
+                (TargetRef::Custom(custom), true) => computer_use::install_custom(&custom.id)?,
+                (TargetRef::Custom(custom), false) => computer_use::uninstall_custom(&custom.id)?,
+            })
+        };
+        Ok(finish_mutation(receipt, hooks_target.as_ref(), install))
+    }).await;
+    outcome.unwrap_or_else(|error| failed(&error, json!({})))
+}
+
+fn finish_mutation(
+    receipt: Option<codex_plus_core::computer_use::InstallReceipt>,
+    hooks_target: Option<&TurnHookTarget>,
+    install: bool,
+) -> CommandResult<Value> {
+    // MCP 已写入时始终保留顶层的 changed、backupPath 和更新后的目标列表。
+    let message = match (receipt.as_ref().map(|item| item.changed), install) {
+        (None, true) => "已安装浏览器回合钩子。",
+        (None, false) => "已移除浏览器回合钩子。",
+        (Some(true), true) => "已接入；重启对应客户端后生效。",
+        (Some(true), false) => "已移除接入；原配置已备份。",
+        (Some(false), true) => "已是接入状态，无需改动。",
+        (Some(false), false) => "本来就没有接入，未改动配置。",
     };
-    let hooks_target = parsed.hooks_target();
-    let outcome = match parsed {
-        TargetRef::Builtin(builtin) => {
-            run_blocking(move || codex_plus_core::computer_use::uninstall(builtin)).await
-        }
-        TargetRef::Custom(custom) => {
-            run_blocking(move || codex_plus_core::computer_use::uninstall_custom(&custom.id)).await
-        }
+    let mut payload = receipt.as_ref().map(|item| json!(item)).unwrap_or_else(|| json!({}));
+    payload["mcpStatus"] = json!(if receipt.is_some() { "ok" } else { "skipped" });
+    let Some(target) = hooks_target else {
+        payload["hooks"] = Value::Null;
+        return ok(message, payload);
     };
-    match outcome {
-        Ok(receipt) => {
-            // 撤掉接入时同步摘掉回合结束钩子，别在用户不用的客户端里留一条空命令。
-            let hooks = hooks_target
-                .and_then(|(path, _)| codex_plus_core::claude_hooks::uninstall_at(&path).ok());
-            let message = if receipt.changed {
-                "已移除接入；原配置已备份。"
-            } else {
-                "本来就没有接入，未改动配置。"
-            };
-            let mut payload = serde_json::to_value(receipt).unwrap_or_else(|_| json!({}));
-            if let Some(object) = payload.as_object_mut() {
-                object.insert("hooks".into(), json!(hooks));
-            }
+    match target.update(install) {
+        Ok(hooks) => {
+            payload["hooks"] = json!(hooks);
+            payload["hooks"]["status"] = json!("ok");
             ok(message, payload)
         }
-        Err(error) => failed(&error, json!({})),
+        Err(error) => {
+            let detail = format!("{error:#}");
+            payload["hooks"] = json!({"status": "failed", "path": target.path.to_string_lossy(), "message": detail});
+            let operation = if install { "安装" } else { "移除" };
+            let reason = format!("{operation}浏览器回合钩子失败：{detail}");
+            if receipt.is_none() {
+                return failed(&reason, payload);
+            }
+            let mcp = if install { "MCP 已接入" } else { "MCP 已移除" };
+            CommandResult {
+                status: "partial".into(),
+                message: format!("{mcp}，{reason}"),
+                payload,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn turn_hook_failures_keep_the_mcp_receipt_and_can_be_retried_separately() {
+    use codex_plus_core::computer_use::{CustomTarget, InstallReceipt, Target};
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("custom.json");
+    let target = TurnHookTarget::custom(&CustomTarget {
+        id: "custom-fixture".into(),
+        name: String::new(),
+        kind: Target::ClaudeCode,
+        path: config.to_string_lossy().into_owned(),
+    }).unwrap();
+    let path = &target.path;
+    let installed = r#"{"mcpServers":{"codex-plus-browser":{"command":"CodexPlusPlus","args":["--codex-plus-browser-mcp"]}}}"#;
+    for install in [true, false] {
+        let mcp = if install { installed } else { "{}" };
+        std::fs::write(&config, mcp).unwrap();
+        let receipt = InstallReceipt {
+            target: "custom-fixture".into(),
+            changed: true,
+            backup_path: Some("mcp-backup".into()),
+            targets: Default::default(),
+            custom_targets: Vec::new(),
+        };
+        std::fs::write(path, "{").unwrap();
+        let failed = finish_mutation(Some(receipt), Some(&target), install);
+        assert_eq!(failed.status, "partial");
+        assert_eq!(failed.payload["mcpStatus"], "ok");
+        assert_eq!(failed.payload["hooks"]["status"], "failed");
+        assert_eq!(failed.payload["changed"], true);
+        assert_eq!(failed.payload["backupPath"], "mcp-backup");
+        assert!(failed.message.contains("JSON"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{");
+        std::fs::write(path, "{}").unwrap();
+        if !install {
+            codex_plus_core::claude_hooks::install_at(path).unwrap();
+        }
+        let stale = finish_mutation(None, Some(&target), !install);
+        assert_eq!(stale.status, "failed");
+        assert!(stale.message.contains("接入状态已变化"));
+        let retried = finish_mutation(None, Some(&target), install);
+        assert_eq!(retried.status, "ok");
+        assert_eq!(retried.payload["mcpStatus"], "skipped");
+        assert_eq!(retried.payload["hooks"]["changed"], true);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), mcp);
+        assert_eq!(std::fs::read_to_string(path).unwrap().contains("--codex-plus-browser-turn-end"), install);
     }
 }
 
@@ -263,18 +298,23 @@ pub async fn computer_use_open_app() -> CommandResult<Value> {
     .await;
     match result {
         Ok((app_path, label)) => {
-            let status = std::process::Command::new("open").arg(&app_path).status();
+            let app_path_for_response = app_path.clone();
+            let status = tauri::async_runtime::spawn_blocking(move || {
+                std::process::Command::new("open").arg(&app_path).status()
+            })
+            .await;
             match status {
-                Ok(status) if status.success() => ok(
+                Ok(Ok(status)) if status.success() => ok(
                     &format!(
                         "已打开 {label}；请确认 Computer Use 的辅助功能与屏幕录制权限已授予。"
                     ),
-                    json!({ "appPath": app_path }),
+                    json!({ "appPath": app_path_for_response }),
                 ),
-                Ok(status) => failed(
+                Ok(Ok(status)) => failed(
                     &format!("打开 {label} 失败（退出码 {:?}）", status.code()),
-                    json!({ "appPath": app_path }),
+                    json!({ "appPath": app_path_for_response }),
                 ),
+                Ok(Err(error)) => failed(&format!("打开 {label} 失败：{error}"), json!({})),
                 Err(error) => failed(&format!("打开 {label} 失败：{error}"), json!({})),
             }
         }
@@ -534,9 +574,10 @@ pub const PREVIEW_FRAME_EVENT: &str = "cu-preview-frame";
 /// 预览结束事件名（窗口关闭、取流失败、主动停止）。
 pub const PREVIEW_END_EVENT: &str = "cu-preview-end";
 
-/// 当前预览会话。同一时刻只允许一个。
-static PREVIEW: std::sync::Mutex<Option<codex_plus_core::window_capture::PreviewHandle>> =
+/// 当前预览会话与代数编号。同一时刻只允许一个；代数用于识别已被取代的监视线程。
+static PREVIEW: std::sync::Mutex<Option<(u64, codex_plus_core::window_capture::PreviewHandle)>> =
     std::sync::Mutex::new(None);
+static PREVIEW_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 申请「屏幕录制」权限（没授权时弹系统对话框）。
 #[tauri::command]
@@ -593,9 +634,22 @@ pub async fn computer_use_preview_start(
     use base64::Engine as _;
     use tauri::Emitter as _;
 
+    let scale = match scale {
+        Some(value) if !value.is_finite() => {
+            return failed("缩放比例必须是有限数字。", json!({}));
+        }
+        Some(value) => value.clamp(0.1, 2.0),
+        None => 0.5,
+    };
+    let max_fps = match max_fps {
+        Some(value) if !value.is_finite() => {
+            return failed("帧率上限必须是有限数字。", json!({}));
+        }
+        Some(value) => value.clamp(1.0, 30.0),
+        None => 12.0,
+    };
+
     stop_preview();
-    let scale = scale.unwrap_or(0.5);
-    let max_fps = max_fps.unwrap_or(12.0);
     let capture_mode = match mode.as_deref() {
         Some("stream") => codex_plus_core::window_capture::CaptureMode::Stream,
         _ => codex_plus_core::window_capture::CaptureMode::Screenshot,
@@ -621,26 +675,43 @@ pub async fn computer_use_preview_start(
         Err(error) => return failed(&error.to_string(), json!({})),
     };
 
-    // 抓取线程因窗口关闭等原因自行退出时，把原因转达给前端
-    let watch_app = app.clone();
+    let my_gen = PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let watch_error = handle.error_slot();
+    // 先登记新会话再拉起监视线程，避免监视线程首轮就误判会话不存在或覆盖新会话。
+    let previous = {
+        let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+        slot.replace((my_gen, handle))
+    };
+    if let Some((_, old_handle)) = previous {
+        old_handle.stop();
+    }
+
+    // 抓取线程因窗口关闭等原因自行退出时，把原因转达给前端；若已被新会话取代则直接退出。
+    let watch_app = app.clone();
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
-            let reason = watch_error.lock().ok().and_then(|e| e.clone());
-            if let Some(reason) = reason {
-                let _ = watch_app.emit(PREVIEW_END_EVENT, json!({ "reason": reason }));
+            let is_current = PREVIEW
+                .lock()
+                .map(|slot| slot.as_ref().is_some_and(|(current_gen, _)| *current_gen == my_gen))
+                .unwrap_or(false);
+            if !is_current {
                 return;
             }
-            // 预览已被换掉或主动停掉时，错误槽不会再有变化，别常驻
-            if PREVIEW.lock().map(|slot| slot.is_none()).unwrap_or(true) {
+            let reason = watch_error.lock().ok().and_then(|e| e.clone());
+            if let Some(reason) = reason {
+                let still_current = PREVIEW
+                    .lock()
+                    .map(|slot| slot.as_ref().is_some_and(|(current_gen, _)| *current_gen == my_gen))
+                    .unwrap_or(false);
+                if still_current {
+                    let _ = watch_app.emit(PREVIEW_END_EVENT, json!({ "reason": reason }));
+                }
                 return;
             }
         }
     });
 
-    let mut slot = PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
-    *slot = Some(handle);
     ok(
         "预览已开始。",
         json!({ "event": PREVIEW_FRAME_EVENT, "scale": scale, "maxFps": max_fps, "mode": format!("{:?}", capture_mode).to_lowercase() }),
@@ -654,9 +725,9 @@ pub async fn computer_use_preview_stop() -> CommandResult<Value> {
     ok("预览已停止。", json!({}))
 }
 
-fn stop_preview() {
+pub fn stop_preview() {
     let handle = PREVIEW.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(handle) = handle {
+    if let Some((_, handle)) = handle {
         handle.stop();
     }
 }

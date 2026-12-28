@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::env;
+use std::fmt;
 use std::net::SocketAddr;
 use std::str;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -11,9 +13,19 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, mpsc};
-use tokio_tungstenite::accept_hdr_async;
+use tokio::sync::mpsc;
+use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::http::{Response as HttpResponse, StatusCode};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+const CHANNEL_CAPACITY: usize = 256;
+const MAX_WS_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_QUEUED_BYTES_PER_PEER: usize = 64 * 1024 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -66,11 +78,8 @@ struct RelayState {
 
 struct RoomState {
     token: String,
-    host: Option<mpsc::UnboundedSender<Message>>,
-    client: Option<mpsc::UnboundedSender<Message>>,
-    connected_at: Instant,
-    forwarded_messages: u64,
-    forwarded_bytes: u64,
+    host: Option<PeerSender>,
+    client: Option<PeerSender>,
 }
 
 impl RoomState {
@@ -79,27 +88,30 @@ impl RoomState {
             token,
             host: None,
             client: None,
-            connected_at: Instant::now(),
-            forwarded_messages: 0,
-            forwarded_bytes: 0,
         }
     }
 
-    fn sender_for(&self, role: Role) -> Option<mpsc::UnboundedSender<Message>> {
+    fn sender_for(&self, role: Role) -> Option<PeerSender> {
         match role {
             Role::Host => self.host.clone(),
             Role::Client => self.client.clone(),
         }
     }
 
-    fn set_sender(&mut self, role: Role, sender: mpsc::UnboundedSender<Message>) {
+    fn has_online_peer(&self, role: Role) -> bool {
+        let slot = match role {
+            Role::Host => &self.host,
+            Role::Client => &self.client,
+        };
+        slot.as_ref().is_some_and(|sender| !sender.is_closed())
+    }
+
+    fn set_sender(&mut self, role: Role, sender: PeerSender) {
         let slot = match role {
             Role::Host => &mut self.host,
             Role::Client => &mut self.client,
         };
-        if let Some(previous) = slot.replace(sender) {
-            let _ = previous.send(Message::Close(None));
-        }
+        *slot = Some(sender);
     }
 
     fn clear_sender(&mut self, role: Role) {
@@ -114,6 +126,12 @@ impl RoomState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegisterError {
+    TokenMismatch,
+    Conflict,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RelayStatus {
@@ -126,26 +144,142 @@ struct RelayStatus {
     total_connections: u64,
     forwarded_messages: u64,
     forwarded_bytes: u64,
-    room_details: Vec<RoomStatus>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RoomStatus {
-    room: String,
-    host_online: bool,
-    client_online: bool,
-    connections: u8,
-    age_seconds: u64,
-    forwarded_messages: u64,
-    forwarded_bytes: u64,
 }
 
 #[derive(Clone)]
 struct RegisteredPeer {
     room: String,
     role: Role,
-    sender: mpsc::UnboundedSender<Message>,
+    sender: PeerSender,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerSendError {
+    MessageTooLarge,
+    QueueFull,
+    Closed,
+}
+
+impl fmt::Display for PeerSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MessageTooLarge => f.write_str("message exceeds the per-peer queue budget"),
+            Self::QueueFull => f.write_str("peer send queue is full"),
+            Self::Closed => f.write_str("peer send queue is closed"),
+        }
+    }
+}
+
+impl std::error::Error for PeerSendError {}
+
+struct QueuedMessage {
+    message: Option<Message>,
+    bytes: usize,
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+impl QueuedMessage {
+    fn new(message: Message, queued_bytes: Arc<AtomicUsize>) -> Self {
+        let bytes = message_len(&message);
+        Self {
+            message: Some(message),
+            bytes,
+            queued_bytes,
+        }
+    }
+
+    fn into_message(mut self) -> Message {
+        self.message
+            .take()
+            .expect("queued message must contain a message")
+    }
+}
+
+impl Drop for QueuedMessage {
+    fn drop(&mut self) {
+        self.queued_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone)]
+struct PeerSender {
+    sender: mpsc::Sender<QueuedMessage>,
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+impl PeerSender {
+    fn try_send(&self, message: Message) -> Result<(), PeerSendError> {
+        self.try_send_with_limit(message, MAX_QUEUED_BYTES_PER_PEER)
+    }
+
+    fn try_send_with_limit(
+        &self,
+        message: Message,
+        max_queued_bytes: usize,
+    ) -> Result<(), PeerSendError> {
+        let bytes = message_len(&message);
+        if bytes > max_queued_bytes {
+            return Err(PeerSendError::MessageTooLarge);
+        }
+        if !reserve_queued_bytes(&self.queued_bytes, bytes, max_queued_bytes) {
+            return Err(PeerSendError::QueueFull);
+        }
+        match self
+            .sender
+            .try_send(QueuedMessage::new(message, Arc::clone(&self.queued_bytes)))
+        {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(PeerSendError::QueueFull),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(PeerSendError::Closed),
+        }
+    }
+
+    fn same_channel(&self, other: &Self) -> bool {
+        self.sender.same_channel(&other.sender)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
+    #[cfg(test)]
+    fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Acquire)
+    }
+}
+
+fn reserve_queued_bytes(counter: &AtomicUsize, bytes: usize, max: usize) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    counter
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            current.checked_add(bytes).filter(|next| *next <= max)
+        })
+        .is_ok()
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_WS_MESSAGE_BYTES))
+}
+
+fn http_reject(status: StatusCode, body: &str) -> HttpResponse<Option<String>> {
+    HttpResponse::builder()
+        .status(status)
+        .body(Some(body.to_string()))
+        .expect("valid http error response")
 }
 
 #[tokio::main]
@@ -163,7 +297,7 @@ async fn main() -> anyhow::Result<()> {
         "Clients must send first message: {{\"type\":\"register\",\"role\":\"host|client\",\"room\":\"...\",\"token\":\"...\"}}"
     );
 
-    let state = Arc::new(Mutex::new(RelayState {
+    let state = Arc::new(StdMutex::new(RelayState {
         started_at: Some(Instant::now()),
         ..RelayState::default()
     }));
@@ -190,7 +324,7 @@ async fn main() -> anyhow::Result<()> {
 async fn handle_tcp_connection(
     stream: TcpStream,
     addr: SocketAddr,
-    state: Arc<Mutex<RelayState>>,
+    state: Arc<StdMutex<RelayState>>,
 ) -> anyhow::Result<()> {
     if !looks_like_websocket(&stream).await? {
         return handle_http_connection(stream, state).await;
@@ -201,31 +335,48 @@ async fn handle_tcp_connection(
 async fn handle_websocket_connection(
     stream: TcpStream,
     addr: SocketAddr,
-    state: Arc<Mutex<RelayState>>,
+    state: Arc<StdMutex<RelayState>>,
 ) -> anyhow::Result<()> {
     let url_registration = Arc::new(StdMutex::new(None::<Registration>));
     let callback_registration = Arc::clone(&url_registration);
-    let websocket = accept_hdr_async(
-        stream,
-        move |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
-            if let Some(registration) =
-                registration_from_uri(request.uri().path(), request.uri().query())
-            {
-                if let Ok(mut slot) = callback_registration.lock() {
-                    *slot = Some(registration);
+    let callback_state = Arc::clone(&state);
+    let websocket = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        accept_hdr_async_with_config(
+            stream,
+            move |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                  response| {
+                if let Some(registration) =
+                    registration_from_uri(request.uri().path(), request.uri().query())
+                {
+                    if let Err(err) = precheck_registration(&callback_state, &registration) {
+                        return match err {
+                            RegisterError::TokenMismatch => {
+                                Err(http_reject(StatusCode::FORBIDDEN, "room token mismatch"))
+                            }
+                            RegisterError::Conflict => {
+                                Err(http_reject(StatusCode::CONFLICT, "peer already online"))
+                            }
+                        };
+                    }
+                    if let Ok(mut slot) = callback_registration.lock() {
+                        *slot = Some(registration);
+                    }
                 }
-            }
-            Ok(response)
-        },
+                Ok(response)
+            },
+            Some(ws_config()),
+        ),
     )
     .await
+    .context("websocket handshake timed out")?
     .context("failed to accept websocket")?;
     let (mut outgoing, mut incoming) = websocket.split();
 
     let registration = match url_registration.lock().ok().and_then(|slot| slot.clone()) {
         Some(registration) => registration,
         None => {
-            let first = tokio::time::timeout(Duration::from_secs(10), incoming.next())
+            let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming.next())
                 .await
                 .context("registration timed out")?
                 .transpose()
@@ -235,11 +386,59 @@ async fn handle_websocket_connection(
         }
     };
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
-    let peer = register_peer(&state, registration, tx).await?;
+    let (tx, mut rx) = mpsc::channel::<QueuedMessage>(CHANNEL_CAPACITY);
+    let sender = PeerSender {
+        sender: tx,
+        queued_bytes: Arc::new(AtomicUsize::new(0)),
+    };
+    let peer = match register_peer(&state, registration, sender) {
+        Ok(peer) => peer,
+        Err(RegisterError::TokenMismatch) => {
+            let _ = outgoing
+                .send(Message::Text(
+                    serde_json::json!({
+                        "type": "error",
+                        "status": 403,
+                        "error": "room token mismatch"
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            let _ = outgoing.send(Message::Close(None)).await;
+            bail!("room token mismatch");
+        }
+        Err(RegisterError::Conflict) => {
+            let _ = outgoing
+                .send(Message::Text(
+                    serde_json::json!({
+                        "type": "error",
+                        "status": 409,
+                        "error": "peer already online"
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            let _ = outgoing.send(Message::Close(None)).await;
+            bail!("peer already online (409)");
+        }
+    };
+    if let Err(error) = peer.sender.try_send(Message::Text(
+        serde_json::json!({
+            "type": "registered",
+            "role": peer.role.as_str(),
+            "room": peer.room
+        })
+        .to_string()
+        .into(),
+    )) {
+        unregister_peer(&state, &peer);
+        bail!("failed to queue registration acknowledgement: {error}");
+    }
     let writer = tokio::spawn(async move {
         while let Some(message) = rx.recv().await {
-            if outgoing.send(message).await.is_err() {
+            if outgoing.send(message.into_message()).await.is_err() {
                 break;
             }
         }
@@ -252,38 +451,76 @@ async fn handle_websocket_connection(
         addr
     );
 
-    while let Some(message) = incoming.next().await {
-        let message = message.context("failed to read websocket message")?;
-        if message.is_close() {
-            break;
+    let mut ping_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + WS_PING_INTERVAL,
+        WS_PING_INTERVAL,
+    );
+    let mut last_activity = Instant::now();
+    let loop_result: anyhow::Result<()> = loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                if last_activity.elapsed() >= WS_IDLE_TIMEOUT {
+                    break Ok(());
+                }
+                if let Err(error) = peer.sender.try_send(Message::Ping(Default::default())) {
+                    break Err(anyhow::anyhow!("failed to queue websocket ping: {error}"));
+                }
+            }
+            next = incoming.next() => {
+                let Some(message) = next else { break Ok(()); };
+                let message = match message {
+                    Ok(message) => message,
+                    Err(error) => break Err(anyhow::anyhow!("failed to read websocket message: {error}")),
+                };
+                last_activity = Instant::now();
+                if message.is_close() {
+                    break Ok(());
+                }
+                if matches!(message, Message::Pong(_)) {
+                    continue;
+                }
+                if let Message::Ping(payload) = message {
+                    if let Err(error) = peer.sender.try_send(Message::Pong(payload)) {
+                        break Err(anyhow::anyhow!("failed to queue websocket pong: {error}"));
+                    }
+                    continue;
+                }
+                if let Err(error) = forward_message(&state, &peer, message) {
+                    break Err(error);
+                }
+            }
         }
-        forward_message(&state, &peer, message).await;
-    }
+    };
 
-    unregister_peer(&state, &peer).await;
+    unregister_peer(&state, &peer);
     writer.abort();
+    let _ = writer.await;
     println!(
         "relay disconnected {} room={} addr={}",
         peer.role.as_str(),
         peer.room,
         addr
     );
-    Ok(())
+    loop_result
 }
 
 async fn looks_like_websocket(stream: &TcpStream) -> anyhow::Result<bool> {
     let mut buffer = [0_u8; 2048];
-    let read = stream.peek(&mut buffer).await?;
+    let read = tokio::time::timeout(HTTP_READ_TIMEOUT, stream.peek(&mut buffer))
+        .await
+        .context("timed out waiting for initial bytes")??;
     let head = String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase();
     Ok(head.contains("\r\nupgrade: websocket") || head.contains("\r\nsec-websocket-key:"))
 }
 
 async fn handle_http_connection(
     mut stream: TcpStream,
-    state: Arc<Mutex<RelayState>>,
+    state: Arc<StdMutex<RelayState>>,
 ) -> anyhow::Result<()> {
     let mut buffer = vec![0_u8; 8192];
-    let read = stream.read(&mut buffer).await?;
+    let read = tokio::time::timeout(HTTP_READ_TIMEOUT, stream.read(&mut buffer))
+        .await
+        .context("timed out reading http request")??;
     let request = String::from_utf8_lossy(&buffer[..read]);
     let request_line = request.lines().next().unwrap_or_default();
     let path = request_line
@@ -318,7 +555,7 @@ async fn handle_http_connection(
         "/status" => (
             "200 OK",
             "application/json; charset=utf-8",
-            serde_json::to_string(&relay_status(&state).await)?.into_bytes(),
+            serde_json::to_string(&relay_status(&state))?.into_bytes(),
         ),
         _ => (
             "404 Not Found",
@@ -430,31 +667,43 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&output).to_string()
 }
 
-async fn register_peer(
-    state: &Arc<Mutex<RelayState>>,
+fn precheck_registration(
+    state: &Arc<StdMutex<RelayState>>,
+    registration: &Registration,
+) -> Result<(), RegisterError> {
+    let state = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(room) = state.rooms.get(&registration.room) {
+        if !constant_time_eq(&room.token, &registration.token) {
+            return Err(RegisterError::TokenMismatch);
+        }
+        if room.has_online_peer(registration.role) {
+            return Err(RegisterError::Conflict);
+        }
+    }
+    Ok(())
+}
+
+fn register_peer(
+    state: &Arc<StdMutex<RelayState>>,
     registration: Registration,
-    sender: mpsc::UnboundedSender<Message>,
-) -> anyhow::Result<RegisteredPeer> {
-    let mut state = state.lock().await;
+    sender: PeerSender,
+) -> Result<RegisteredPeer, RegisterError> {
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(room) = state.rooms.get(&registration.room) {
+        if !constant_time_eq(&room.token, &registration.token) {
+            return Err(RegisterError::TokenMismatch);
+        }
+        if room.has_online_peer(registration.role) {
+            return Err(RegisterError::Conflict);
+        }
+    }
     state.total_connections = state.total_connections.saturating_add(1);
     state.active_connections = state.active_connections.saturating_add(1);
     let room = state
         .rooms
         .entry(registration.room.clone())
         .or_insert_with(|| RoomState::new(registration.token.clone()));
-    if room.token != registration.token {
-        bail!("room token mismatch");
-    }
     room.set_sender(registration.role, sender.clone());
-    let _ = sender.send(Message::Text(
-        serde_json::json!({
-            "type": "registered",
-            "role": registration.role.as_str(),
-            "room": registration.room
-        })
-        .to_string()
-        .into(),
-    ));
     Ok(RegisteredPeer {
         room: registration.room,
         role: registration.role,
@@ -462,30 +711,61 @@ async fn register_peer(
     })
 }
 
-async fn forward_message(state: &Arc<Mutex<RelayState>>, peer: &RegisteredPeer, message: Message) {
+fn forward_message(
+    state: &Arc<StdMutex<RelayState>>,
+    peer: &RegisteredPeer,
+    message: Message,
+) -> anyhow::Result<()> {
     let message_bytes = message_len(&message);
-    let target = {
-        let mut state = state.lock().await;
-        state.forwarded_messages = state.forwarded_messages.saturating_add(1);
-        state.forwarded_bytes = state.forwarded_bytes.saturating_add(message_bytes);
-        let Some(room) = state.rooms.get_mut(&peer.room) else {
-            return;
+    let (target_role, target) = {
+        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(room) = state.rooms.get(&peer.room) else {
+            bail!("room disappeared while forwarding a message");
         };
-        room.forwarded_messages = room.forwarded_messages.saturating_add(1);
-        room.forwarded_bytes = room.forwarded_bytes.saturating_add(message_bytes);
         let target_role = match peer.role {
             Role::Host => Role::Client,
             Role::Client => Role::Host,
         };
-        room.sender_for(target_role)
+        (target_role, room.sender_for(target_role))
     };
-    if let Some(target) = target {
-        let _ = target.send(message);
+    let target = target.context("target peer is offline")?;
+    if let Err(error) = target.try_send(message) {
+        clear_sender_if_same(state, &peer.room, target_role, &target);
+        bail!("failed to queue message for target peer: {error}");
+    }
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    state.forwarded_messages = state.forwarded_messages.saturating_add(1);
+    state.forwarded_bytes = state.forwarded_bytes.saturating_add(message_bytes as u64);
+    Ok(())
+}
+
+fn clear_sender_if_same(
+    state: &Arc<StdMutex<RelayState>>,
+    room_name: &str,
+    role: Role,
+    sender: &PeerSender,
+) {
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    let should_remove_room = if let Some(room) = state.rooms.get_mut(room_name) {
+        let still_same_sender = room
+            .sender_for(role)
+            .as_ref()
+            .map(|current| current.same_channel(sender))
+            .unwrap_or(false);
+        if still_same_sender {
+            room.clear_sender(role);
+        }
+        room.is_empty()
+    } else {
+        false
+    };
+    if should_remove_room {
+        state.rooms.remove(room_name);
     }
 }
 
-async fn unregister_peer(state: &Arc<Mutex<RelayState>>, peer: &RegisteredPeer) {
-    let mut state = state.lock().await;
+fn unregister_peer(state: &Arc<StdMutex<RelayState>>, peer: &RegisteredPeer) {
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     state.active_connections = state.active_connections.saturating_sub(1);
     let Some(room) = state.rooms.get_mut(&peer.room) else {
         return;
@@ -503,36 +783,18 @@ async fn unregister_peer(state: &Arc<Mutex<RelayState>>, peer: &RegisteredPeer) 
     }
 }
 
-fn message_len(message: &Message) -> u64 {
+fn message_len(message: &Message) -> usize {
     match message {
-        Message::Text(text) => text.len() as u64,
-        Message::Binary(bytes) => bytes.len() as u64,
-        Message::Ping(bytes) | Message::Pong(bytes) => bytes.len() as u64,
+        Message::Text(text) => text.len(),
+        Message::Binary(bytes) => bytes.len(),
+        Message::Ping(bytes) | Message::Pong(bytes) => bytes.len(),
         Message::Close(_) | Message::Frame(_) => 0,
     }
 }
 
-async fn relay_status(state: &Arc<Mutex<RelayState>>) -> RelayStatus {
-    let state = state.lock().await;
+fn relay_status(state: &Arc<StdMutex<RelayState>>) -> RelayStatus {
+    let state = state.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
-    let mut room_details = state
-        .rooms
-        .iter()
-        .map(|(room, detail)| {
-            let host_online = detail.host.is_some();
-            let client_online = detail.client.is_some();
-            RoomStatus {
-                room: room.clone(),
-                host_online,
-                client_online,
-                connections: u8::from(host_online) + u8::from(client_online),
-                age_seconds: now.saturating_duration_since(detail.connected_at).as_secs(),
-                forwarded_messages: detail.forwarded_messages,
-                forwarded_bytes: detail.forwarded_bytes,
-            }
-        })
-        .collect::<Vec<_>>();
-    room_details.sort_by(|left, right| left.room.cmp(&right.room));
     RelayStatus {
         status: "ok",
         service: "codex-plus-mobile-relay",
@@ -546,7 +808,6 @@ async fn relay_status(state: &Arc<Mutex<RelayState>>) -> RelayStatus {
         total_connections: state.total_connections,
         forwarded_messages: state.forwarded_messages,
         forwarded_bytes: state.forwarded_bytes,
-        room_details,
     }
 }
 
@@ -695,7 +956,7 @@ fn mobile_relay_page() -> String {
     .layout { min-height: 0; display: grid; grid-template-columns: 340px 1fr; }
     .sessions { min-height: 0; border-right: 1px solid var(--line); background: var(--panel); display: grid; grid-template-rows: auto 1fr; }
     .connect { display: grid; gap: 8px; padding: 10px; border-bottom: 1px solid var(--line); }
-    .connect-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; }
+    .connect-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; }
     .search { padding: 10px; border-bottom: 1px solid var(--line); }
     .search input { width: 100%; }
     .list { overflow: auto; }
@@ -740,6 +1001,7 @@ fn mobile_relay_page() -> String {
       <div class="connect">
         <div class="connect-row">
           <input id="room" placeholder="房间 ID" autocomplete="off">
+          <input id="token" placeholder="Relay Token" type="password" autocomplete="off">
           <input id="key" placeholder="Key" type="password" autocomplete="off">
           <button id="connect" class="primary">连接</button>
         </div>
@@ -784,6 +1046,7 @@ function b64url(bytes) {
   let text = btoa(String.fromCharCode(...new Uint8Array(bytes)));
   return text.replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/g, "");
 }
+
 function b64urlDecode(text) {
   const padded = text.replaceAll("-", "+").replaceAll("_", "/") + "===".slice((text.length + 3) % 4);
   return Uint8Array.from(atob(padded), ch => ch.charCodeAt(0));
@@ -795,10 +1058,6 @@ async function cryptoKey() {
   return crypto.subtle.importKey("raw", digest, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 async function encrypt(payload) {
-  if (!crypto?.subtle) {
-    setStatus("当前浏览器禁用 WebCrypto，已使用兼容模式", true);
-    return { type: "plaintext", payload };
-  }
   const key = await cryptoKey();
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const plain = new TextEncoder().encode(JSON.stringify(payload));
@@ -806,7 +1065,6 @@ async function encrypt(payload) {
   return { type: "encrypted", nonce: b64url(nonce), payload: b64url(encrypted) };
 }
 async function decrypt(envelope) {
-  if (envelope?.type === "plaintext") return envelope.payload;
   if (!envelope || envelope.type !== "encrypted") throw new Error("收到未加密数据包");
   const key = await cryptoKey();
   const nonce = b64urlDecode(envelope.nonce);
@@ -816,10 +1074,11 @@ async function decrypt(envelope) {
 }
 async function connect() {
   const room = encodeURIComponent($("room").value.trim());
-  if (!room || !$("key").value) { setStatus("需要房间 ID 和 Key", true); return; }
+  const token = encodeURIComponent($("token").value.trim());
+  if (!room || !token || !$("key").value) { setStatus("需要房间 ID、Token 和 Key", true); return; }
   const scheme = location.protocol === "https:" ? "wss" : "ws";
   if (socket) try { socket.close(); } catch {}
-  socket = new WebSocket(`${scheme}://${location.host}/client?room=${room}&token=${room}`);
+  socket = new WebSocket(`${scheme}://${location.host}/client?room=${room}&token=${token}`);
   socket.onopen = async () => { setStatus("已连接 relay，正在读取会话..."); try { await loadSessions(); } catch (e) { setStatus(e.message, true); } };
   socket.onclose = () => { appServerConnected = false; setStatus("已断开"); };
   socket.onerror = () => setStatus("连接错误", true);
@@ -1274,10 +1533,107 @@ $("composer").onsubmit = async (event) => {
   }
 };
 if (params.get("room")) $("room").value = params.get("room");
+if (params.get("token")) $("token").value = params.get("token");
 if (params.get("key")) $("key").value = params.get("key");
-if (params.get("auto") === "1" && $("room").value && $("key").value) connect();
+if (params.get("auto") === "1" && $("room").value && $("token").value && $("key").value) connect();
 </script>
 </body>
 </html>"#
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sender(capacity: usize) -> (PeerSender, mpsc::Receiver<QueuedMessage>) {
+        let (sender, receiver) = mpsc::channel(capacity);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        (
+            PeerSender {
+                sender,
+                queued_bytes,
+            },
+            receiver,
+        )
+    }
+
+    fn peer_sender(
+        state: &Arc<StdMutex<RelayState>>,
+        room: &str,
+        role: Role,
+        peer_sender: PeerSender,
+    ) -> RegisteredPeer {
+        register_peer(
+            state,
+            Registration {
+                role,
+                room: room.to_string(),
+                token: "token".to_string(),
+            },
+            peer_sender,
+        )
+        .expect("fixture peer should register")
+    }
+
+    #[test]
+    fn queued_bytes_are_released_when_messages_leave_the_queue() {
+        let (peer, mut receiver) = sender(2);
+        assert_eq!(peer.try_send(Message::Text("1234".into())), Ok(()));
+        assert_eq!(peer.queued_bytes(), 4);
+
+        let queued = receiver.try_recv().expect("message should be queued");
+        assert_eq!(peer.queued_bytes(), 4);
+        assert_eq!(queued.into_message(), Message::Text("1234".into()));
+        assert_eq!(peer.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn queue_byte_budget_rejects_new_messages_without_leaking_budget() {
+        let (peer, mut receiver) = sender(2);
+        assert_eq!(
+            peer.try_send_with_limit(Message::Text("1234".into()), 5),
+            Ok(())
+        );
+        assert_eq!(
+            peer.try_send_with_limit(Message::Text("56".into()), 5),
+            Err(PeerSendError::QueueFull)
+        );
+        assert_eq!(peer.queued_bytes(), 4);
+        drop(receiver.try_recv().expect("first message should be queued"));
+        assert_eq!(peer.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn full_queue_is_reported_and_forward_stats_only_count_successful_enqueues() {
+        let state = Arc::new(StdMutex::new(RelayState::default()));
+        let (host_sender, _host_receiver) = sender(2);
+        let (client_sender, mut client_receiver) = sender(1);
+        let host = peer_sender(&state, "room", Role::Host, host_sender);
+        let _client = peer_sender(&state, "room", Role::Client, client_sender);
+
+        forward_message(&state, &host, Message::Text("ok".into())).expect("first message fits");
+        assert_eq!(
+            forward_message(&state, &host, Message::Text("drop".into()))
+                .expect_err("full target queue must be observable")
+                .to_string(),
+            "failed to queue message for target peer: peer send queue is full"
+        );
+        let status = relay_status(&state);
+        assert_eq!(status.forwarded_messages, 1);
+        assert_eq!(status.forwarded_bytes, 2);
+        assert_eq!(
+            client_receiver.try_recv().unwrap().into_message(),
+            Message::Text("ok".into())
+        );
+    }
+
+    #[test]
+    fn oversized_message_is_rejected_before_it_enters_the_queue() {
+        let (peer, mut receiver) = sender(1);
+        let result = peer.try_send_with_limit(Message::Binary(vec![0; 8].into()), 4);
+        assert_eq!(result, Err(PeerSendError::MessageTooLarge));
+        assert_eq!(peer.queued_bytes(), 0);
+        assert!(receiver.try_recv().is_err());
+    }
 }

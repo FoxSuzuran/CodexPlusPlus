@@ -35,7 +35,7 @@ function harness() {
     useCallback: (callback: unknown) => callback,
     useRef: (current: unknown) => ({ current }),
     useEffect: (effect: () => () => void) => { cleanup = effect(); },
-    hasUnfinishedTasks: true,
+    hasUnfinishedTasks: true, pinnedTaskId: { current: null },
     setRefreshing: () => {}, setReadError: () => {}, errorText: String,
     applySnapshot: (snapshot: unknown) => snapshots.push(snapshot),
     invoke: (command: string, args: { action: string }) => {

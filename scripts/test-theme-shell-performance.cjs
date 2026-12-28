@@ -233,7 +233,6 @@ async function run() {
       </div>`);
     await page.evaluate(`(() => {
       const styleId = "codex-delete-style";
-      const codexPlusIsWindowsPlatform = true;
       const codexPlusPageClass = "codex-plus-page-overlay";
       const codexPlusRailSelector = "nav[data-app-navigation-rail]";
       const codexPlusRailDestinationSelector = "[data-sidebar-destination]";

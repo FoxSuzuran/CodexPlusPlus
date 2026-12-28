@@ -41,7 +41,7 @@ test("社区拓展不能替换已装的官方 / 精选版本时，安装确认�
 
 test("社区和精选重装保留同源拓展现有开关，首次安装默认启用", () => {
   for (const file of ["./CommunityExtensionsPanel.tsx", "./CuratedPackages.tsx"]) {
-    assert.match(read(file), /<InstallDialog initialEnabled=\{installedCards\.find\(prepared\)\?\.enabled\}/);
+    assert.match(read(file), /<InstallDialog key=\{prepared\.token\} initialEnabled=\{installedCards\.find\(prepared\)\?\.enabled\}/);
   }
   const dialog = functionSource(read("./CommunityExtensionsPanel.tsx"), "InstallDialog");
   assert.match(dialog, /initialEnabled = true/);
@@ -70,4 +70,29 @@ test("拓展列表的小细节：头像懒加载、提示行带 role、dsh 复�
   assert.match(dsh, /try \{\n\s*await navigator\.clipboard\.writeText\(plugin\.mcpJson\);\n\s*setCopyState\("copied"\);\n\s*\} catch \{\n\s*setCopyState\("failed"\);/);
   // 筛选数量按插件列表记忆，不随搜索词重算。
   assert.match(read("./PluginMarketScreen.tsx"), /const filterCounts = useMemo\(/);
+});
+
+test("拓展详情自己带上基础样式，不依赖先打开过插件页", () => {
+  const card = read("./ExtensionCard.tsx");
+  assert.match(card, /import "\.\/PluginMarketScreen\.css"/);
+});
+
+test("供应商编辑弹窗：内容靠上排，直连编辑宽到能放下模型表格的删除按钮", () => {
+  const css = read("./cursor-ui.css");
+  assert.match(css, /:root \.pf-modal > \.pf-body \{\s*align-content: start;/);
+  assert.match(css, /:root \.gw-portal \.pf-modal\.relay-edit-modal \{\s*width: min\(860px, 100%\);/);
+});
+
+test("Agent 协作的示例提示不会被压成零高度", () => {
+  const css = read("./cx-pages-settings.css");
+  assert.match(css, /\.cx-collab-examples \{\s*flex: none;/);
+});
+
+test("整页滚动的页面按内容撑高，滚到最底仍有留白", () => {
+  const css = read("./cursor-ui.css");
+  assert.match(css, /:root \.shell \.screen:not\(\.management-screen, \.request-log-screen\) > \.cx-page \{\s*min-height: auto;/);
+});
+
+test("在线演示里「Codex 插件」页拿得到已安装列表，不会整页报错", () => {
+  assert.match(read("../web-preview/tauri-web-shim.ts"), /case "list_native_installed_plugins": return \[\] as T;/);
 });

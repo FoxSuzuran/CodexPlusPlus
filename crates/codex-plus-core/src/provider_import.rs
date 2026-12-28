@@ -656,6 +656,9 @@ fn relay_profile_from_request(
         vlm_api_key: String::new(),
         vlm_model: String::new(),
         vlm_base_url: String::new(),
+        vlm_provider_id: String::new(),
+        vlm_protocol: String::new(),
+        vlm_image_encoding: String::new(),
         image_compress: Default::default(),
         zstd_request_compression: false,
         compaction_model: String::new(),
@@ -667,6 +670,7 @@ fn relay_profile_from_request(
         standard_openai_protocol: false,
         web_search_history_compat: false,
         local_compaction_prompt_at_end: false,
+        text_compaction: false,
         trust_upstream_catalog_lite: false,
         strict_responses_reasoning: false,
         strip_image_generation_tool: false,
@@ -682,6 +686,7 @@ fn relay_profile_from_request(
         anthropic_impersonate_claude_code: false,
         anthropic_thinking_mode: String::new(),
         gateway_proxy: None,
+        gateway_key_scope: None,
         accounts: Vec::new(),
         model_protocols: std::collections::BTreeMap::new(),
         direct_only: false,
@@ -817,22 +822,34 @@ fn required_value(
 }
 
 fn percent_decode(value: &str) -> String {
-    let value = value.replace('+', " ");
+    let hex_digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
     let bytes = value.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(hex) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                output.push(hex);
-                index += 3;
-                continue;
+        match bytes[index] {
+            b'+' => output.push(b' '),
+            b'%' if index + 2 < bytes.len() => {
+                // 只在字节层面取两个十六进制位，避免在 `%` 后的多字节 UTF-8 字符内部切片。
+                if let (Some(high), Some(low)) =
+                    (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2]))
+                {
+                    output.push(high * 16 + low);
+                    index += 3;
+                    continue;
+                }
+                output.push(b'%');
             }
+            byte => output.push(byte),
         }
-        output.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8_lossy(&output).to_string()
+    String::from_utf8_lossy(&output).into_owned()
 }
 
 fn provider_identity(name: &str, base_url: &str) -> String {
@@ -924,6 +941,25 @@ mod tests {
         assert_eq!(pool.wire_api, "anthropic");
         assert!(!is_pool_import(&unknown));
         assert!(!is_pool_import(&legacy));
+    }
+
+    #[test]
+    fn percent_decode_preserves_literal_percent_before_multibyte_characters() {
+        assert_eq!(percent_decode("100%中文"), "100%中文");
+        assert_eq!(percent_decode("折扣%😀"), "折扣%😀");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%2"), "%2");
+        assert_eq!(percent_decode("a+b%2Fc"), "a b/c");
+        assert_eq!(percent_decode("%E4%BD%A0%E5%A5%BD"), "你好");
+    }
+
+    #[test]
+    fn provider_import_url_accepts_literal_percent_before_chinese_name() {
+        let request = request_from_url(
+            "codexplusplus://v1/import/provider?name=100%中文&baseUrl=https%3A%2F%2Fa.example%2Fv1&apiKey=sk-test",
+        )
+        .unwrap();
+        assert_eq!(request.name, "100%中文");
     }
 
     #[test]

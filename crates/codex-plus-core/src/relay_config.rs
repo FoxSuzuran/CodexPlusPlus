@@ -1,9 +1,13 @@
 use anyhow::Context;
+use fs2::FileExt;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::Digest as _;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
@@ -13,6 +17,238 @@ use crate::settings::{
 
 const RELAY_PROVIDER: &str = "custom";
 const MANAGED_SESSION_PROVIDER: &str = "codex_plus_managed";
+const CONFIG_WRITE_LOCK_FILE: &str = ".codex-plus-config.lock";
+
+/// 统一锁序（全局无环）：
+/// 1. `crate::official_login::native_auth_write_guard` / `native_auth_selection_write_guard`
+/// 2. `SettingsStore::write_lock`（`settings.json.lock`）
+/// 3. `relay_config::native_auth_write_guard`（本模块按规范化 home 路径的进程内锁 + `fs2` 跨进程文件锁）
+///
+/// 第 3 层绝不回取第 1 层或第 2 层，因此任何持有 `settings.json.lock` 的调用方
+/// （如 `aggregate_catalog`）均可安全再获取本锁；同线程嵌套重入通过 `thread_local!`
+/// 计数放行，不会自死锁。
+struct HomeProcessLock {
+    key: PathBuf,
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl HomeProcessLock {
+    fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<(Mutex<bool>, Condvar)>>> {
+        static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<(Mutex<bool>, Condvar)>>>> =
+            OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn acquire(key: &Path) -> Self {
+        let state = {
+            let mut map = Self::registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.entry(key.to_path_buf())
+                .or_insert_with(|| Arc::new((Mutex::new(false), Condvar::new())))
+                .clone()
+        };
+        let (lock, cvar) = &*state;
+        let mut held = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *held {
+            held = cvar
+                .wait(held)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *held = true;
+        drop(held);
+        Self {
+            key: key.to_path_buf(),
+            state,
+        }
+    }
+}
+
+impl Drop for HomeProcessLock {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut held = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *held = false;
+        cvar.notify_one();
+        drop(held);
+        if let Ok(mut map) = Self::registry().lock()
+            && map
+                .get(&self.key)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &self.state) && Arc::strong_count(entry) == 2)
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+thread_local! {
+    static CONFIG_WRITE_LOCK_DEPTH: RefCell<HashMap<PathBuf, usize>> =
+        RefCell::new(HashMap::new());
+    static OFFICIAL_NATIVE_AUTH_GUARD_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) struct ConfigWriteGuard {
+    key: PathBuf,
+    file: Option<File>,
+    process_lock: Option<HomeProcessLock>,
+}
+
+impl Drop for ConfigWriteGuard {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = FileExt::unlock(&file);
+            drop(file);
+        }
+        CONFIG_WRITE_LOCK_DEPTH.with(|depths| {
+            let mut depths = depths.borrow_mut();
+            if let Some(count) = depths.get_mut(&self.key) {
+                if *count <= 1 {
+                    depths.remove(&self.key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        });
+        drop(self.process_lock.take());
+    }
+}
+
+fn canonical_config_lock_key(home: &Path) -> PathBuf {
+    let absolute = std::path::absolute(home).unwrap_or_else(|_| home.to_path_buf());
+    std::fs::canonicalize(&absolute).unwrap_or(absolute)
+}
+
+fn open_config_lock_file(lock_path: &Path) -> anyhow::Result<File> {
+    if let Ok(meta) = std::fs::symlink_metadata(lock_path) {
+        anyhow::ensure!(
+            !meta.file_type().is_symlink(),
+            "拒绝使用符号链接作为配置锁文件：{}",
+            lock_path.display()
+        );
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(lock_path)
+        .with_context(|| format!("打开配置锁文件失败：{}", lock_path.display()))
+}
+
+/// 统一的 `config.toml` 跨进程写锁：
+/// - 同一线程对同一规范化 `home` 路径可安全重入（不自死锁）；
+/// - 同进程不同线程通过按路径 `HomeProcessLock` 串行；
+/// - 跨进程通过 `<home>/.codex-plus-config.lock` 的 `fs2` 排他锁串行。
+pub(crate) fn native_auth_write_guard(home: &Path) -> anyhow::Result<ConfigWriteGuard> {
+    // 先确保目录存在再 canonicalize，避免 macOS `/var` -> `/private/var` 等软链导致
+    // 外层与内层拿到不同规范化键而自死锁。
+    std::fs::create_dir_all(home)?;
+    let key = canonical_config_lock_key(home);
+    let reentered = CONFIG_WRITE_LOCK_DEPTH.with(|depths| {
+        let mut depths = depths.borrow_mut();
+        if let Some(count) = depths.get_mut(&key)
+            && *count > 0
+        {
+            *count += 1;
+            true
+        } else {
+            false
+        }
+    });
+    if reentered {
+        return Ok(ConfigWriteGuard {
+            key,
+            file: None,
+            process_lock: None,
+        });
+    }
+
+    let process_lock = HomeProcessLock::acquire(&key);
+    let lock_path = key.join(CONFIG_WRITE_LOCK_FILE);
+    let file = open_config_lock_file(&lock_path)?;
+    FileExt::lock_exclusive(&file).context("获取 config.toml 跨进程写锁失败")?;
+    CONFIG_WRITE_LOCK_DEPTH.with(|depths| {
+        depths.borrow_mut().insert(key.clone(), 1);
+    });
+    Ok(ConfigWriteGuard {
+        key,
+        file: Some(file),
+        process_lock: Some(process_lock),
+    })
+}
+
+pub(crate) struct ReentrantOfficialNativeAuthGuard {
+    active: bool,
+    _inner: Option<crate::official_login::NativeAuthWriteGuard>,
+}
+
+impl Drop for ReentrantOfficialNativeAuthGuard {
+    fn drop(&mut self) {
+        if self.active {
+            OFFICIAL_NATIVE_AUTH_GUARD_DEPTH.with(|depth| {
+                depth.set(depth.get().saturating_sub(1));
+            });
+        }
+    }
+}
+
+/// 第 1 层 `official_login::native_auth_write_guard` 的同线程可重入包装，
+/// 防止外层 apply/clear 与内层 `write_codex_live_atomic` 在默认 home 上自死锁。
+pub(crate) fn reentrant_official_native_auth_write_guard(
+    home: &Path,
+) -> anyhow::Result<ReentrantOfficialNativeAuthGuard> {
+    reentrant_native_auth_guard(home, false)
+}
+
+/// 切身份从释放虚拟登录到落盘或回滚共用发布锁。首次选择也必须排除进行中的刷新。
+pub(crate) fn reentrant_native_auth_selection_guard(
+    home: &Path,
+) -> anyhow::Result<ReentrantOfficialNativeAuthGuard> {
+    reentrant_native_auth_guard(home, true)
+}
+
+fn reentrant_native_auth_guard(
+    home: &Path,
+    selecting: bool,
+) -> anyhow::Result<ReentrantOfficialNativeAuthGuard> {
+    if !crate::native_auth::is_default_home(home) {
+        return Ok(ReentrantOfficialNativeAuthGuard {
+            active: false,
+            _inner: None,
+        });
+    }
+    let already_held = OFFICIAL_NATIVE_AUTH_GUARD_DEPTH.with(|depth| {
+        let current = depth.get();
+        if current > 0 {
+            depth.set(current + 1);
+            true
+        } else {
+            false
+        }
+    });
+    if already_held {
+        return Ok(ReentrantOfficialNativeAuthGuard {
+            active: true,
+            _inner: None,
+        });
+    }
+    let inner = if selecting {
+        Some(crate::official_login::native_auth_selection_write_guard()?)
+    } else {
+        crate::official_login::native_auth_write_guard(home)?
+    };
+    let active = inner.is_some();
+    if active {
+        OFFICIAL_NATIVE_AUTH_GUARD_DEPTH.with(|depth| depth.set(1));
+    }
+    Ok(ReentrantOfficialNativeAuthGuard {
+        active,
+        _inner: inner,
+    })
+}
 
 #[derive(Clone, Copy)]
 enum ManagedSessionProviderScan {
@@ -78,6 +314,96 @@ pub struct RelayApplyResult {
     pub config_path: String,
     pub backup_path: Option<String>,
     pub configured: bool,
+    #[serde(skip)]
+    home: PathBuf,
+    #[serde(skip)]
+    changes: Vec<RelayFileChange>,
+    #[serde(skip)]
+    projection: Option<crate::native_auth::ProjectionChange>,
+}
+
+/// 持锁写入时记录原文和本次真正发布的字节。凭据只用于回滚，不能进入日志或 IPC。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RelayFileChange {
+    pub(crate) path: PathBuf,
+    pub(crate) before: Option<Vec<u8>>,
+    /// None 表示本次提交删除了文件。
+    pub(crate) written: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for RelayFileChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayFileChange").field("path", &self.path).finish_non_exhaustive()
+    }
+}
+
+impl RelayFileChange {
+    pub(crate) fn restore(&self) -> anyhow::Result<()> {
+        let current = read_optional_bytes(&self.path)?;
+        if current == self.before {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            current == self.written,
+            "文件已被其他程序修改，已保留当前文件和备份"
+        );
+        restore_optional_file(&self.path, self.before.as_deref())
+    }
+}
+
+impl RelayApplyResult {
+    fn from_live(home: &Path, backup_path: Option<String>, changes: Vec<RelayFileChange>) -> Self {
+        let status = relay_config_status_from_home(home);
+        Self {
+            config_path: status.config_path,
+            backup_path,
+            configured: status.configured,
+            home: canonical_config_lock_key(home),
+            changes,
+            projection: None,
+        }
+    }
+
+    /// 供应商切换与保存重启共用同一写后校验。纯官方模式允许没有 custom provider。
+    pub fn ensure_configured_for(self, mode: RelayMode) -> anyhow::Result<Self> {
+        if mode != RelayMode::PureApi || self.configured {
+            return Ok(self);
+        }
+        let reason = "纯 API 配置写入后未检测到完整 custom provider，请检查 config.toml 和供应商 API Key。";
+        if let Err(error) = self.rollback_live() {
+            anyhow::bail!("{reason}回滚实时文件时发生冲突或失败：{error}");
+        }
+        anyhow::bail!(reason)
+    }
+
+    /// 同步重启等待期间不能持有配置锁，失败时重新加锁，逐一核对实际写入版本。
+    pub fn rollback_live(self) -> anyhow::Result<()> {
+        if self.changes.is_empty() {
+            return Ok(());
+        }
+        let _official_guard = reentrant_official_native_auth_write_guard(&self.home)?;
+        let _config_guard = native_auth_write_guard(&self.home)?;
+        let mut failures = Vec::new();
+        let auth_path = self.home.join("auth.json");
+        let config_path = self.home.join("config.toml");
+        let mut config_conflict = false;
+        for change in self.changes.iter().rev() {
+            // 外部写入者可能基于新指针编辑了其它键。保留它正在使用的目录和闸门。
+            if config_conflict && change.path.parent().is_some_and(|dir| dir.ends_with("model-catalogs")) {
+                continue;
+            }
+            if let Err(error) = change.restore() {
+                config_conflict |= change.path == config_path;
+                failures.push(format!("{}：{error}", change.path.display()));
+            } else if change.path == auth_path && let Some(projection) = &self.projection
+                && let Err(error) = projection.restore(&crate::gateway::store::GatewayStore::default())
+            {
+                failures.push(format!("恢复原生登录代次失败：{error}"));
+            }
+        }
+        anyhow::ensure!(failures.is_empty(), "{}", failures.join("；"));
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +443,7 @@ pub fn default_relay_status() -> RelayStatus {
 }
 
 pub fn set_codex_goals_feature_in_home(home: &Path, enabled: bool) -> anyhow::Result<()> {
-    std::fs::create_dir_all(home)?;
+    let _guard = native_auth_write_guard(home)?;
     let config_path = home.join("config.toml");
     let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
     let updated = match parse_toml_document(&existing) {
@@ -135,29 +461,98 @@ pub fn set_codex_goals_feature_in_home(home: &Path, enabled: bool) -> anyhow::Re
         }
         Err(_) => set_codex_goals_feature_text_fallback(&existing, enabled),
     };
-    crate::settings::atomic_write(&config_path, updated.as_bytes())
+    crate::settings::atomic_write_secret(&config_path, updated.as_bytes())
 }
 
 fn set_codex_goals_feature_text_fallback(existing: &str, enabled: bool) -> String {
-    let mut kept = Vec::new();
-    let mut skipping_features = false;
+    let mut output: Vec<String> = Vec::new();
+    let mut in_features = false;
+    let mut features_header_idx: Option<usize> = None;
+    let mut features_has_other_content = false;
+    let mut wrote_goals = false;
+
+    let finalize_features = |output: &mut Vec<String>,
+                             header_idx: &mut Option<usize>,
+                             has_other: &mut bool,
+                             wrote_goals: &mut bool| {
+        let Some(start) = header_idx.take() else {
+            return;
+        };
+        if enabled {
+            if !*wrote_goals {
+                let mut insert_at = output.len();
+                while insert_at > start + 1 && output[insert_at - 1].trim().is_empty() {
+                    insert_at -= 1;
+                }
+                output.insert(insert_at, "goals = true".to_string());
+                *wrote_goals = true;
+            }
+        } else if !*has_other {
+            // 关闭 goals 且 [features] 中无其他键或注释时，移除空的表头与尾随空行。
+            output.truncate(start);
+        }
+        *has_other = false;
+    };
 
     for line in existing.lines() {
         let trimmed = line.trim();
-        if trimmed == "[features]" {
-            skipping_features = true;
-            continue;
+        let is_table_header = trimmed.starts_with('[')
+            && !trimmed.starts_with("[[")
+            && trimmed
+                .split_once('#')
+                .map_or(trimmed, |(head, _)| head.trim_end())
+                .ends_with(']');
+        let is_array_header = trimmed.starts_with("[[");
+
+        if is_table_header || is_array_header {
+            if in_features {
+                finalize_features(
+                    &mut output,
+                    &mut features_header_idx,
+                    &mut features_has_other_content,
+                    &mut wrote_goals,
+                );
+                in_features = false;
+            }
+            let header_without_comment = trimmed
+                .split_once('#')
+                .map_or(trimmed, |(head, _)| head.trim_end());
+            if header_without_comment == "[features]" {
+                in_features = true;
+                features_header_idx = Some(output.len());
+                features_has_other_content = false;
+                output.push(line.to_string());
+                continue;
+            }
         }
-        if skipping_features && trimmed.starts_with('[') && trimmed.ends_with(']') {
-            skipping_features = false;
+
+        if in_features {
+            if root_line_key(line) == Some("goals") {
+                if enabled && !wrote_goals {
+                    output.push("goals = true".to_string());
+                    wrote_goals = true;
+                }
+                continue;
+            }
+            if !trimmed.is_empty() {
+                features_has_other_content = true;
+            }
         }
-        if !skipping_features {
-            kept.push(line);
-        }
+
+        output.push(line.to_string());
     }
 
-    let mut updated = kept.join("\n").trim_end().to_string();
-    if enabled {
+    if in_features {
+        finalize_features(
+            &mut output,
+            &mut features_header_idx,
+            &mut features_has_other_content,
+            &mut wrote_goals,
+        );
+    }
+
+    let mut updated = output.join("\n").trim_end().to_string();
+    if enabled && !wrote_goals {
         if !updated.is_empty() {
             updated.push_str("\n\n");
         }
@@ -353,6 +748,14 @@ pub fn ensure_active_protocol_proxy_config_in_home(
             && profile.official_mix_api_key);
 
     let config_path = home.join("config.toml");
+    if !home.exists() && !transport_uses_proxy && !openai_identity_uses_proxy {
+        return Ok(false);
+    }
+    let _guard = if home.exists() {
+        Some(native_auth_write_guard(home)?)
+    } else {
+        None
+    };
     let existing = match std::fs::read_to_string(&config_path) {
         Ok(existing) => existing,
         Err(error)
@@ -449,7 +852,7 @@ pub fn ensure_active_protocol_proxy_config_in_home(
     if !changed {
         return Ok(false);
     }
-    crate::settings::atomic_write(
+    crate::settings::atomic_write_secret(
         &config_path,
         ensure_trailing_newline(doc.to_string()).as_bytes(),
     )?;
@@ -671,14 +1074,20 @@ pub fn ensure_managed_session_provider_in_home(
     {
         return Ok(false);
     }
-    repair_managed_session_provider_in_home(home, ManagedSessionProviderScan::IndexOnly)
+    repair_managed_session_provider_in_home(home, ManagedSessionProviderScan::IndexOnly, None)
 }
 
 fn repair_managed_session_provider_in_home(
     home: &Path,
     scan: ManagedSessionProviderScan,
+    changes: Option<&mut Vec<RelayFileChange>>,
 ) -> anyhow::Result<bool> {
+    if !home.exists() {
+        return Ok(false);
+    }
+    let _guard = native_auth_write_guard(home)?;
     let path = home.join("config.toml");
+    let before = read_optional_bytes(&path)?;
     let text = read_optional_text(&path)?;
     let mut doc = parse_toml_document(&text)?;
     let has_managed = doc
@@ -691,11 +1100,28 @@ fn repair_managed_session_provider_in_home(
     ) {
         return Ok(false);
     }
-    if read_optional_text(&path)? != text {
+    create_live_backup(home, before.as_deref(), None)?;
+    let written = ensure_trailing_newline(doc.to_string()).into_bytes();
+    if read_optional_bytes(&path)? != before {
         anyhow::bail!("Codex 配置已被其他窗口更新，请重试");
     }
-    create_live_backup(home, Some(text.as_bytes()), None)?;
-    crate::settings::atomic_write(&path, ensure_trailing_newline(doc.to_string()).as_bytes())?;
+    crate::settings::atomic_write_secret(&path, &written)?;
+    if let Some(changes) = changes {
+        let path = _guard.key.join("config.toml");
+        // 同一次切换可能先应用供应商、再补一次历史会话映射。回滚只认最后发布的版本。
+        if let Some(previous) = changes.iter_mut().find(|change| change.path == path) {
+            if before != previous.written {
+                previous.before = before;
+            }
+            previous.written = Some(written);
+        } else {
+            changes.push(RelayFileChange {
+                path,
+                before,
+                written: Some(written),
+            });
+        }
+    }
     Ok(true)
 }
 
@@ -733,14 +1159,25 @@ pub fn apply_relay_config_to_home_with_protocol(
 /// 解析"要不要把默认成员的官方登录同步进 Codex"，以及要写进去的凭据。
 ///
 /// 返回 `None` 表示本次切换不碰 Token 段（开关关着、不是聚合、或刚升级还没设置过）；
-/// 返回 `Some(Some(contents))` 是要同步的 auth.json 片段；`Some(None)` 表示开关开着
+/// 返回 `Some(contents)` 是要同步的 auth.json 片段；`Some("")` 表示开关开着
 /// 但默认成员没有可用的官方登录凭据，此时要顺手清掉 live 里残留的登录态。
-fn resolve_synced_chatgpt_tokens(profile: &RelayProfile) -> SyncedChatgptTokens {
+pub(crate) fn resolve_synced_chatgpt_tokens_with_settings(
+    profile: &RelayProfile,
+    settings: Option<&BackendSettings>,
+) -> SyncedChatgptTokens {
     if profile.relay_mode != crate::settings::RelayMode::Aggregate {
         return None;
     }
-    let Ok(settings) = crate::settings::SettingsStore::default().load() else {
-        return None;
+    let loaded;
+    let settings = match settings {
+        Some(settings) => settings,
+        None => {
+            let Ok(disk) = crate::settings::SettingsStore::default().load() else {
+                return None;
+            };
+            loaded = disk;
+            &loaded
+        }
     };
     if settings.native_auth_selection.is_some() {
         return None;
@@ -772,8 +1209,11 @@ fn resolve_synced_chatgpt_tokens(profile: &RelayProfile) -> SyncedChatgptTokens 
 }
 
 /// 聚合是否会把默认成员的 ChatGPT 登录同步进 Codex（开关开着且成员确有可用凭据）。
-fn aggregate_syncs_member_login(profile: &RelayProfile) -> bool {
-    resolve_synced_chatgpt_tokens(profile).is_some_and(|contents| {
+fn aggregate_syncs_member_login_with_settings(
+    profile: &RelayProfile,
+    settings: Option<&BackendSettings>,
+) -> bool {
+    resolve_synced_chatgpt_tokens_with_settings(profile, settings).is_some_and(|contents| {
         !crate::official_login::chatgpt_account_id_from_auth_contents(&contents).is_empty()
     })
 }
@@ -797,6 +1237,8 @@ pub fn apply_relay_config_to_home_with_session_provider(
     if session_provider == RelaySessionProvider::Openai && protocol != RelayProtocol::Responses {
         anyhow::bail!("OpenAI 会话身份仅支持 Responses API");
     }
+    let _official_guard = reentrant_official_native_auth_write_guard(home)?;
+    let _config_guard = native_auth_write_guard(home)?;
     let codex_base_url = codex_base_url_for_protocol(base_url, protocol, proxy_port);
     let updated = upsert_model_provider_config_with_session_provider(
         "",
@@ -809,14 +1251,7 @@ pub fn apply_relay_config_to_home_with_session_provider(
     // 整体覆盖成只含代理 Key 的 JSON 会清掉登录态，重启后 Codex 退回登录页
     // （issue #1604 / PR #1813 的数据完整性风险）。
     let auth_contents = auth_contents_with_proxy_key(home, "", bearer_token, None)?;
-    let backup_path =
-        write_codex_live_atomic(home, Some(&updated), Some(auth_contents.as_bytes()))?;
-    let status = relay_config_status_from_home(home);
-    Ok(RelayApplyResult {
-        config_path: status.config_path,
-        backup_path,
-        configured: status.configured,
-    })
+    write_codex_live_atomic(home, Some(&updated), Some(auth_contents.as_bytes()))
 }
 
 pub fn apply_pure_api_config_to_home(
@@ -838,20 +1273,27 @@ pub fn apply_relay_files_to_home(
     config_contents: &str,
     auth_contents: &str,
 ) -> anyhow::Result<RelayApplyResult> {
+    apply_relay_files_to_home_with_settings(home, config_contents, auth_contents, None)
+}
+
+fn apply_relay_files_to_home_with_settings(
+    home: &Path,
+    config_contents: &str,
+    auth_contents: &str,
+    settings: Option<&BackendSettings>,
+) -> anyhow::Result<RelayApplyResult> {
     if config_contents.trim().is_empty() {
         anyhow::bail!("config.toml 内容不能为空");
     }
-    std::fs::create_dir_all(home)?;
+    let _official_guard = reentrant_official_native_auth_write_guard(home)?;
+    let _config_guard = native_auth_write_guard(home)?;
 
-    let backup_path =
-        write_codex_live_atomic(home, Some(config_contents), Some(auth_contents.as_bytes()))?;
-
-    let status = relay_config_status_from_home(home);
-    Ok(RelayApplyResult {
-        config_path: status.config_path,
-        backup_path,
-        configured: status.configured,
-    })
+    write_codex_live_atomic_with_settings(
+        home,
+        Some(config_contents),
+        Some(auth_contents.as_bytes()),
+        settings,
+    )
 }
 
 pub fn apply_relay_files_to_home_with_common(
@@ -872,6 +1314,8 @@ pub fn apply_relay_files_to_home_with_context(
     context_window: &str,
     auto_compact_limit: &str,
 ) -> anyhow::Result<RelayApplyResult> {
+    let _official_guard = reentrant_official_native_auth_write_guard(home)?;
+    let _config_guard = native_auth_write_guard(home)?;
     let selected_common = prepare_common_config_for_apply(common_config_contents)?;
     let config_with_common = merge_common_config_into_config(config_contents, &selected_common)?;
     let config_with_common =
@@ -886,15 +1330,38 @@ pub fn apply_relay_profile_files_to_home_with_context(
     profile: &RelayProfile,
     common_config_contents: &str,
 ) -> anyhow::Result<RelayApplyResult> {
+    apply_relay_profile_files_to_home_with_context_and_settings(
+        home,
+        profile,
+        common_config_contents,
+        None,
+    )
+}
+
+pub fn apply_relay_profile_files_to_home_with_context_and_settings(
+    home: &Path,
+    profile: &RelayProfile,
+    common_config_contents: &str,
+    settings: Option<&BackendSettings>,
+) -> anyhow::Result<RelayApplyResult> {
+    let _official_guard = reentrant_official_native_auth_write_guard(home)?;
+    let _config_guard = native_auth_write_guard(home)?;
     let selected_common = if profile.use_common_config {
         prepare_common_config_for_apply(common_config_contents)?
     } else {
         String::new()
     };
-    let profile_config = complete_relay_profile_config(profile)?;
+    let profile_config = complete_relay_profile_config_with_proxy_port_and_settings(
+        profile,
+        crate::protocol_proxy::protocol_proxy_port(),
+        settings,
+    )?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
-    let config_with_common =
-        apply_aggregate_memory_models_to_config_text(profile, &config_with_common)?;
+    let config_with_common = apply_aggregate_memory_models_to_config_text_with_settings(
+        profile,
+        &config_with_common,
+        settings,
+    )?;
     let config_with_common =
         preserve_unmanaged_live_context_entries(home, &config_with_common, common_config_contents)?;
     let config_with_limits = apply_context_limits_to_config(
@@ -902,9 +1369,14 @@ pub fn apply_relay_profile_files_to_home_with_context(
         &profile.context_window,
         &profile.auto_compact_limit,
     )?;
-    with_model_catalog_rollback(home, profile, || {
-        let config_with_catalog =
-            apply_model_catalog_to_config(home, profile, &config_with_limits)?;
+    with_model_catalog_rollback(|changes| {
+        let config_with_catalog = apply_model_catalog_to_config_with_settings(
+            home,
+            profile,
+            &config_with_limits,
+            settings,
+            changes,
+        )?;
         let compatible_config =
             apply_deepseek_responses_compatibility(profile, &config_with_catalog)?;
         // 聚合 profile 的快照里没有凭据，必须现生成一份含代理 token 的合法 JSON，
@@ -919,7 +1391,7 @@ pub fn apply_relay_profile_files_to_home_with_context(
         } else {
             profile.auth_contents.clone()
         };
-        apply_relay_files_to_home(home, &compatible_config, &auth_contents)
+        apply_relay_files_to_home_with_settings(home, &compatible_config, &auth_contents, settings)
     })
 }
 
@@ -1044,6 +1516,10 @@ pub fn align_live_config_model_with_goal_thread(
     profile: &RelayProfile,
 ) -> anyhow::Result<bool> {
     let config_path = home.join("config.toml");
+    if !config_path.exists() {
+        return Ok(false);
+    }
+    let _guard = native_auth_write_guard(home)?;
     let Ok(text) = std::fs::read_to_string(&config_path) else {
         return Ok(false);
     };
@@ -1075,7 +1551,7 @@ pub fn align_live_config_model_with_goal_thread(
     }
     let mut doc = parse_toml_document(&text)?;
     doc["model"] = toml_edit::value(goal_model.as_str());
-    crate::settings::atomic_write(&config_path, doc.to_string().as_bytes())?;
+    crate::settings::atomic_write_secret(&config_path, doc.to_string().as_bytes())?;
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "launcher.goal_thread_model_aligned",
         serde_json::json!({
@@ -1107,16 +1583,50 @@ pub fn apply_relay_profile_with_preservation(
     proxy_port: u16,
     preserve_nonprovider: bool,
 ) -> anyhow::Result<RelayApplyResult> {
+    apply_relay_profile_with_preservation_and_settings(
+        home,
+        profile,
+        common,
+        proxy_port,
+        preserve_nonprovider,
+        None,
+    )
+}
+
+pub fn apply_relay_profile_with_preservation_and_settings(
+    home: &Path,
+    profile: &RelayProfile,
+    common: &str,
+    proxy_port: u16,
+    preserve_nonprovider: bool,
+    settings: Option<&BackendSettings>,
+) -> anyhow::Result<RelayApplyResult> {
     if !preserve_nonprovider {
-        return apply_relay_profile_to_home_with_switch_rules_and_proxy_port(home, profile, common, proxy_port);
+        return apply_relay_profile_to_home_with_switch_rules_and_settings(
+            home, profile, common, proxy_port, settings,
+        );
     }
+    let _official_guard = reentrant_official_native_auth_write_guard(home)?;
+    let _config_guard = native_auth_write_guard(home)?;
     let mut effective = profile.clone();
     let config = if profile.use_common_config {
         merge_common_config_into_config(&profile.config_contents, &prepare_common_config_for_apply(common)?)?
     } else { profile.config_contents.clone() };
     effective.config_contents = preserve_live_nonprovider_settings(home, &config)?;
     effective.use_common_config = false;
-    apply_relay_profile_to_home_with_switch_rules_and_proxy_port(home, &effective, common, proxy_port)
+    apply_relay_profile_to_home_with_switch_rules_and_settings(
+        home, &effective, common, proxy_port, settings,
+    )
+}
+
+/// 多开管理器和独立 worker 必须按相同锁序读、改、回滚实例配置和登录文件。
+pub fn with_isolated_instance_config_lock<T>(
+    home: &Path,
+    operation: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let _official_guard = reentrant_official_native_auth_write_guard(home)?;
+    let _config_guard = native_auth_write_guard(home)?;
+    operation()
 }
 
 /// 多开实例专用（issue #2794）：把纯 API 供应商整理成「只用供应商 Key」的形态。
@@ -1218,14 +1728,104 @@ pub fn apply_relay_profile_to_home_with_switch_rules_and_proxy_port(
     common_config_contents: &str,
     proxy_port: u16,
 ) -> anyhow::Result<RelayApplyResult> {
-    let resolved_profile = crate::native_auth::resolve_profile_credentials(profile)?;
+    apply_relay_profile_to_home_with_switch_rules_and_settings(
+        home,
+        profile,
+        common_config_contents,
+        proxy_port,
+        None,
+    )
+}
+
+/// 多开首次引入账号与正常切换共用引用校验和登录字段筛选。
+pub fn resolve_relay_profile_for_apply(
+    profile: &RelayProfile,
+) -> anyhow::Result<RelayProfile> {
+    let mut resolved_profile = crate::native_auth::resolve_profile_credentials(profile)
+        .context("无法读取引用的 ChatGPT 账号，请重新选择账号")?;
+    if crate::official_login::is_official_login_profile(profile)
+        && !profile.official_account_ref.trim().is_empty()
+    {
+        // 引用可能失效或被换成纯 API 账号。只投影所选账号的登录字段，保留原始刷新时间。
+        anyhow::ensure!(
+            crate::official_login::official_login_from_auth_contents(&resolved_profile.auth_contents).is_some(),
+            "所引用的 ChatGPT 账号没有可用登录，请重新选择账号"
+        );
+        let mut login = parse_json_object(&resolved_profile.auth_contents)
+            .context("所引用的 ChatGPT 登录格式无效")?;
+        login.retain(|key, _| matches!(key.as_str(), "tokens" | "auth_mode" | "last_refresh"));
+        resolved_profile.auth_contents = serde_json::to_string_pretty(&login)?;
+    }
+    Ok(resolved_profile)
+}
+
+/// 旧版官方档没有登录快照。保持显式原生身份优先，其余情况核对引用和实际写入的登录，
+/// 同账号桌面刷新过的登录可用，账号池主账号发生替换则停止提交。
+fn verify_referenced_login(
+    home: &Path,
+    profile: &RelayProfile,
+    settings: Option<&BackendSettings>,
+) -> anyhow::Result<()> {
+    let reference = profile.official_account_ref.trim();
+    if reference.is_empty() || !crate::official_login::is_official_login_profile(profile) {
+        return Ok(());
+    }
+    if crate::native_auth::is_default_home(home) {
+        let explicit = match settings {
+            Some(settings) => settings.native_auth_selection.is_some(),
+            None => SettingsStore::default().load()?.native_auth_selection.is_some(),
+        };
+        if explicit {
+            return Ok(());
+        }
+    }
+    let current = crate::native_auth::gateway_auth(reference)
+        .context("引用的 ChatGPT 账号已失效，请重新选择账号")?;
+    let written = read_optional_text(&home.join("auth.json"))?;
+    let login_tokens = |text: &str| parse_json_object(text)?.remove("tokens");
+    let expected = login_tokens(&profile.auth_contents).context("引用的 ChatGPT 账号缺少登录凭据")?;
+    anyhow::ensure!(
+        login_tokens(&current).as_ref() == Some(&expected)
+            && crate::official_login::official_login_from_auth_contents(&written).is_some()
+            && (login_tokens(&written).as_ref() == Some(&expected)
+                || crate::native_auth::same_account(&profile.auth_contents, &written)),
+        "引用的 ChatGPT 账号与当前登录不符，请重新选择账号"
+    );
+    Ok(())
+}
+
+pub fn apply_relay_profile_to_home_with_switch_rules_and_settings(
+    home: &Path,
+    profile: &RelayProfile,
+    common_config_contents: &str,
+    proxy_port: u16,
+    settings: Option<&BackendSettings>,
+) -> anyhow::Result<RelayApplyResult> {
+    let _official_guard = reentrant_official_native_auth_write_guard(home)?;
+    let _config_guard = native_auth_write_guard(home)?;
+    let resolved_profile = resolve_relay_profile_for_apply(profile)?;
     let profile = &resolved_profile;
     let previous_model = live_root_model(home);
-    let result =
-        apply_relay_profile_to_home_inner(home, profile, common_config_contents, proxy_port)?;
+    let mut result = apply_relay_profile_to_home_inner_with_settings(
+        home,
+        profile,
+        common_config_contents,
+        proxy_port,
+        settings,
+    )?;
+    if let Err(error) = verify_referenced_login(home, profile, settings) {
+        if let Err(restore_error) = result.rollback_live() {
+            return Err(error.context(format!("核对官方登录失败，回滚实时文件失败：{restore_error}")));
+        }
+        return Err(error);
+    }
+    // 写后检查失败的切换会回滚，不能向启动器发布这个目标的迁移记录。
+    if profile.relay_mode == RelayMode::PureApi && !result.configured {
+        return Ok(result);
+    }
     if profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
         if let Err(error) =
-            repair_managed_session_provider_in_home(home, ManagedSessionProviderScan::LegacyRollouts)
+            repair_managed_session_provider_in_home(home, ManagedSessionProviderScan::LegacyRollouts, Some(&mut result.changes))
         {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "relay_config.managed_session_provider_repair_failed",
@@ -1235,15 +1835,19 @@ pub fn apply_relay_profile_to_home_with_switch_rules_and_proxy_port(
     }
     // issue #2081：默认模型变了就记一笔，旧会话迁移留到下次启动前执行（opt-in）。
     let new_model = live_root_model(home);
-    if let Err(error) = crate::codex_sqlite::record_pending_thread_model_migration(
+    match crate::codex_sqlite::record_pending_thread_model_migration_change(
         home,
         &previous_model,
         &new_model,
     ) {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "relay_config.record_thread_model_migration_failed",
-            serde_json::json!({ "message": error.to_string() }),
-        );
+        Ok(Some(change)) => result.changes.push(change),
+        Ok(None) => {}
+        Err(error) => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "relay_config.record_thread_model_migration_failed",
+                serde_json::json!({ "message": error.to_string() }),
+            );
+        }
     }
     Ok(result)
 }
@@ -1255,14 +1859,20 @@ fn live_root_model(home: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn apply_relay_profile_to_home_inner(
+fn apply_relay_profile_to_home_inner_with_settings(
     home: &Path,
     profile: &RelayProfile,
     common_config_contents: &str,
     proxy_port: u16,
+    settings: Option<&BackendSettings>,
 ) -> anyhow::Result<RelayApplyResult> {
     if profile.relay_mode == RelayMode::Official && !profile.official_mix_api_key {
-        return apply_official_profile_to_home(home, profile, common_config_contents);
+        return apply_official_profile_to_home_with_settings(
+            home,
+            profile,
+            common_config_contents,
+            settings,
+        );
     }
     let profile = align_profile_model_with_active_goal_thread(home, profile);
     let profile = &profile;
@@ -1271,10 +1881,14 @@ fn apply_relay_profile_to_home_inner(
     } else {
         String::new()
     };
-    let profile_config = complete_relay_profile_config_with_proxy_port(profile, proxy_port)?;
+    let profile_config =
+        complete_relay_profile_config_with_proxy_port_and_settings(profile, proxy_port, settings)?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
-    let config_with_common =
-        apply_aggregate_memory_models_to_config_text(profile, &config_with_common)?;
+    let config_with_common = apply_aggregate_memory_models_to_config_text_with_settings(
+        profile,
+        &config_with_common,
+        settings,
+    )?;
     let config_with_common =
         preserve_unmanaged_live_context_entries(home, &config_with_common, common_config_contents)?;
     let config_with_limits = apply_context_limits_to_config(
@@ -1282,9 +1896,14 @@ fn apply_relay_profile_to_home_inner(
         &profile.context_window,
         &profile.auto_compact_limit,
     )?;
-    with_model_catalog_rollback(home, profile, || {
-        let config_with_catalog =
-            apply_model_catalog_to_config(home, profile, &config_with_limits)?;
+    with_model_catalog_rollback(|changes| {
+        let config_with_catalog = apply_model_catalog_to_config_with_settings(
+            home,
+            profile,
+            &config_with_limits,
+            settings,
+            changes,
+        )?;
         let compatible_config =
             apply_deepseek_responses_compatibility(profile, &config_with_catalog)?;
 
@@ -1296,7 +1915,12 @@ fn apply_relay_profile_to_home_inner(
             // 用户表现为「本来能用，某天开始报 unsupported Codex auth method: apikey」，
             // 且没有任何配置报错。
             let auth_contents = pure_api_auth_contents_with_live_login(home, profile)?;
-            apply_relay_files_to_home(home, &compatible_config, &auth_contents)
+            apply_relay_files_to_home_with_settings(
+                home,
+                &compatible_config,
+                &auth_contents,
+                settings,
+            )
         } else if profile.relay_mode == crate::settings::RelayMode::Aggregate {
             // 聚合模式的实际请求发往本地代理，它需要 API 模式的凭据。
             // 不能走 Official 分支删 OPENAI_API_KEY，否则 auth.json 会被清成空文件/空对象，
@@ -1304,8 +1928,8 @@ fn apply_relay_profile_to_home_inner(
             //
             // 聚合默认只写代理 Key，Codex 侧看不到官方成员的账号态；用户在聚合里打开
             // 「同步默认成员登录」后，这里再把该成员的 ChatGPT 凭据并进去，账号在 Codex
-            // 里就是登录态（`resolve_synced_chatgpt_tokens` 负责判定，默认返回 None）。
-            let synced_login = resolve_synced_chatgpt_tokens(profile);
+            // 里就是登录态（`resolve_synced_chatgpt_tokens_with_settings` 负责判定，默认返回 None）。
+            let synced_login = resolve_synced_chatgpt_tokens_with_settings(profile, settings);
             let mut auth_contents = auth_contents_with_proxy_key(
                 home,
                 &profile.auth_contents,
@@ -1323,10 +1947,20 @@ fn apply_relay_profile_to_home_inner(
             {
                 auth_contents = merged;
             }
-            apply_relay_files_to_home(home, &compatible_config, &auth_contents)
+            apply_relay_files_to_home_with_settings(
+                home,
+                &compatible_config,
+                &auth_contents,
+                settings,
+            )
         } else {
             let auth_contents = official_profile_auth_for_switch(home, &profile.auth_contents)?;
-            apply_relay_files_to_home(home, &compatible_config, &auth_contents)
+            apply_relay_files_to_home_with_settings(
+                home,
+                &compatible_config,
+                &auth_contents,
+                settings,
+            )
         }
     })
 }
@@ -1336,26 +1970,54 @@ pub fn apply_relay_profile_config_to_home_with_context(
     profile: &RelayProfile,
     common_config_contents: &str,
 ) -> anyhow::Result<RelayApplyResult> {
+    apply_relay_profile_config_to_home_with_context_and_settings(
+        home,
+        profile,
+        common_config_contents,
+        None,
+    )
+}
+
+pub fn apply_relay_profile_config_to_home_with_context_and_settings(
+    home: &Path,
+    profile: &RelayProfile,
+    common_config_contents: &str,
+    settings: Option<&BackendSettings>,
+) -> anyhow::Result<RelayApplyResult> {
+    let _official_guard = reentrant_official_native_auth_write_guard(home)?;
+    let _config_guard = native_auth_write_guard(home)?;
     let selected_common = if profile.use_common_config {
         prepare_common_config_for_apply(common_config_contents)?
     } else {
         String::new()
     };
-    let profile_config = complete_relay_profile_config(profile)?;
+    let profile_config = complete_relay_profile_config_with_proxy_port_and_settings(
+        profile,
+        crate::protocol_proxy::protocol_proxy_port(),
+        settings,
+    )?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
-    let config_with_common =
-        apply_aggregate_memory_models_to_config_text(profile, &config_with_common)?;
+    let config_with_common = apply_aggregate_memory_models_to_config_text_with_settings(
+        profile,
+        &config_with_common,
+        settings,
+    )?;
     let config_with_limits = apply_context_limits_to_config(
         &config_with_common,
         &profile.context_window,
         &profile.auto_compact_limit,
     )?;
-    with_model_catalog_rollback(home, profile, || {
-        let config_with_catalog =
-            apply_model_catalog_to_config(home, profile, &config_with_limits)?;
+    with_model_catalog_rollback(|changes| {
+        let config_with_catalog = apply_model_catalog_to_config_with_settings(
+            home,
+            profile,
+            &config_with_limits,
+            settings,
+            changes,
+        )?;
         let compatible_config =
             apply_deepseek_responses_compatibility(profile, &config_with_catalog)?;
-        apply_relay_config_file_to_home(home, &compatible_config)
+        apply_relay_config_file_to_home_with_settings(home, &compatible_config, settings)
     })
 }
 
@@ -1363,22 +2025,24 @@ pub fn apply_relay_config_file_to_home(
     home: &Path,
     config_contents: &str,
 ) -> anyhow::Result<RelayApplyResult> {
+    apply_relay_config_file_to_home_with_settings(home, config_contents, None)
+}
+
+fn apply_relay_config_file_to_home_with_settings(
+    home: &Path,
+    config_contents: &str,
+    settings: Option<&BackendSettings>,
+) -> anyhow::Result<RelayApplyResult> {
     let config_contents = config_contents
         .strip_prefix('\u{feff}')
         .unwrap_or(config_contents);
     if config_contents.trim().is_empty() {
         anyhow::bail!("config.toml 内容不能为空");
     }
-    std::fs::create_dir_all(home)?;
+    let _official_guard = reentrant_official_native_auth_write_guard(home)?;
+    let _config_guard = native_auth_write_guard(home)?;
 
-    let backup_path = write_codex_live_atomic(home, Some(config_contents), None)?;
-
-    let status = relay_config_status_from_home(home);
-    Ok(RelayApplyResult {
-        config_path: status.config_path,
-        backup_path,
-        configured: status.configured,
-    })
+    write_codex_live_atomic_with_settings(home, Some(config_contents), None, settings)
 }
 
 pub fn apply_pure_api_config_to_home_with_protocol(
@@ -1428,17 +2092,11 @@ pub fn apply_pure_api_config_to_home_with_session_provider(
     let auth_contents = serde_json::to_string_pretty(&json!({
         "OPENAI_API_KEY": bearer_token
     }))?;
-    let backup_path = write_codex_live_atomic(
+    write_codex_live_atomic(
         home,
         Some(&updated),
         Some(auth_contents.as_bytes()),
-    )?;
-    let status = relay_config_status_from_home(home);
-    Ok(RelayApplyResult {
-        config_path: status.config_path,
-        backup_path,
-        configured: status.configured,
-    })
+    )
 }
 
 pub async fn test_relay_profile(
@@ -1631,13 +2289,17 @@ fn relay_profile_test_payload(protocol: RelayProtocol, model: &str) -> Value {
             "input": "hi",
             "max_output_tokens": 16
         }),
-        RelayProtocol::ChatCompletions => serde_json::json!({
-            "model": model,
-            "messages": [
-                { "role": "user", "content": "hi" }
-            ],
-            "max_tokens": 16
-        }),
+        RelayProtocol::ChatCompletions => {
+            let mut payload = serde_json::json!({
+                "model": model,
+                "messages": [
+                    { "role": "user", "content": "hi" }
+                ]
+            });
+            // GPT-5 及以后的模型只认 max_completion_tokens（#3962）。
+            payload[crate::protocol_proxy::chat_output_limit_field(model)] = serde_json::json!(16);
+            payload
+        }
         RelayProtocol::AnthropicMessages => serde_json::json!({
             "model": model,
             "messages": [
@@ -1835,9 +2497,20 @@ pub fn clear_relay_config_to_home_with_auth(
     home: &Path,
     auth_contents: Option<&str>,
 ) -> anyhow::Result<RelayApplyResult> {
-    std::fs::create_dir_all(home)?;
+    clear_relay_config_to_home_with_auth_and_settings(home, auth_contents, None)
+}
+
+fn clear_relay_config_to_home_with_auth_and_settings(
+    home: &Path,
+    auth_contents: Option<&str>,
+    settings: Option<&BackendSettings>,
+) -> anyhow::Result<RelayApplyResult> {
+    let _official_guard = reentrant_official_native_auth_write_guard(home)?;
+    let _config_guard = native_auth_write_guard(home)?;
     let auth_bytes = match auth_contents {
-        Some(contents) if !contents.trim().is_empty() => Some(contents.as_bytes().to_vec()),
+        Some(contents) if !contents.trim().is_empty() => {
+            Some(official_profile_auth_for_switch(home, contents)?.into_bytes())
+        }
         _ => pure_api_auth_json_removed(home)?,
     };
     let config_path = home.join("config.toml");
@@ -1907,13 +2580,12 @@ pub fn clear_relay_config_to_home_with_auth(
         updated = remove_root_key(&updated, "model");
     }
     updated = remove_managed_remote_control_openai_base_url(&updated)?;
-    let backup_path = write_codex_live_atomic(home, Some(&updated), auth_bytes.as_deref())?;
-    let status = relay_config_status_from_home(home);
-    Ok(RelayApplyResult {
-        config_path: status.config_path,
-        backup_path,
-        configured: status.configured,
-    })
+    write_codex_live_atomic_with_settings(
+        home,
+        Some(&updated),
+        auth_bytes.as_deref(),
+        settings,
+    )
 }
 
 fn pure_api_auth_json_removed(home: &Path) -> anyhow::Result<Option<Vec<u8>>> {
@@ -2192,18 +2864,7 @@ fn recognized_managed_proxy_endpoint(profile: &RelayProfile, config: &str) -> bo
         return true;
     }
     let proxy_mode = profile.requires_protocol_proxy_conversion()
-        || profile.has_model_routes()
-        || profile.uses_no_auth()
-        || profile.uses_independent_proxy()
-        || profile.web_search_history_compat_enabled()
-        || profile.local_compaction_prompt_at_end_enabled()
-        || profile.request_compatibility_enabled()
-        || profile.rewrites_auto_review_model()
-        || profile.strips_image_generation_tool()
-        || profile.enables_pure_api_image_generation()
-        || profile.strips_responses_image_detail()
-        || profile.strips_responses_output_encrypted_content()
-        || profile.compression_requires_proxy()
+        || profile.requires_local_forwarding()
         || profile.relay_mode == RelayMode::Aggregate;
     let saved_endpoint_matches = provider_string_from_config(&profile.config_contents, "base_url")
         .is_some_and(|saved| {
@@ -2426,12 +3087,15 @@ fn sanitize_official_profile_table(table: &mut dyn TableLike) {
     }
 }
 
-pub(crate) fn apply_official_profile_to_home(
+fn apply_official_profile_to_home_with_settings(
     home: &Path,
     profile: &RelayProfile,
     common_config: &str,
+    settings: Option<&BackendSettings>,
 ) -> anyhow::Result<RelayApplyResult> {
-    normalize_relay_profile_for_storage(&mut profile.clone())?;
+    let _official_guard = reentrant_official_native_auth_write_guard(home)?;
+    let _config_guard = native_auth_write_guard(home)?;
+    normalize_relay_profile_for_storage_with_settings(&mut profile.clone(), settings)?;
     let auth = (!profile.auth_contents.trim().is_empty()).then_some(profile.auth_contents.as_str());
     let has_explicit_model_settings = [
         &profile.model,
@@ -2449,7 +3113,7 @@ pub(crate) fn apply_official_profile_to_home(
         && !has_explicit_model_settings
     {
         // 旧版本没有独立快照时沿用仅清路由的行为，不凭空清掉现有非认证设置。
-        return clear_relay_config_to_home_with_auth(home, auth);
+        return clear_relay_config_to_home_with_auth_and_settings(home, auth, settings);
     }
     let snapshot = if profile.config_contents.trim().is_empty() {
         read_optional_text(&home.join("config.toml"))?
@@ -2477,22 +3141,23 @@ pub(crate) fn apply_official_profile_to_home(
         &profile.context_window,
         &profile.auto_compact_limit,
     )?;
-    with_model_catalog_rollback(home, profile, || {
+    with_model_catalog_rollback(|changes| {
         // 旧API目录指针已移除；仍按本官方profile明确声明的窗口/元数据重新生成。
         let config = if uses_native_official_catalog(profile) {
             config
         } else {
-            apply_model_catalog_to_config_with_live_policy(home, profile, &config, false)?
+            apply_model_catalog_to_config_with_live_policy_and_settings(
+                home, profile, &config, false, settings, changes,
+            )?
         };
         let auth = official_profile_auth_for_switch(home, &profile.auth_contents)?;
         // 空配置是官方默认模式的合法状态，不能经过API入口的非空断言。
-        let backup_path = write_codex_live_atomic(home, Some(&config), Some(auth.as_bytes()))?;
-        let status = relay_config_status_from_home(home);
-        Ok(RelayApplyResult {
-            config_path: status.config_path,
-            backup_path,
-            configured: status.configured,
-        })
+        write_codex_live_atomic_with_settings(
+            home,
+            Some(&config),
+            Some(auth.as_bytes()),
+            settings,
+        )
     })
 }
 
@@ -2525,7 +3190,19 @@ pub fn strip_common_config_from_config(
         parse_toml_document(config_text),
         parse_toml_document(trimmed),
     ) {
-        (Ok(mut target_doc), Ok(source_doc)) => {
+        (Ok(mut target_doc), Ok(mut source_doc)) => {
+            if let Some((target, source)) = common_skill_arrays(&mut target_doc, &mut source_doc) {
+                let managed: Vec<_> = skill_config_entries_of(source)
+                    .iter()
+                    .filter_map(toml_item_to_json)
+                    .collect();
+                let mut entries = skill_config_entries_of(target);
+                entries.retain(|entry| {
+                    toml_item_to_json(entry).is_none_or(|value| !managed.contains(&value))
+                });
+                write_skill_config_entries(target, entries);
+                source.remove(SKILLS_CONFIG_KEY);
+            }
             remove_toml_table_like(target_doc.as_table_mut(), source_doc.as_table());
             Ok(normalize_optional_toml(target_doc))
         }
@@ -2549,7 +3226,11 @@ pub fn merge_common_config_into_config(
         .and_then(Item::as_table_like)
         .and_then(|features| features.get("goals"))
         .and_then(Item::as_bool);
-    let source_doc = parse_toml_document(trimmed)?;
+    let mut source_doc = parse_toml_document(trimmed)?;
+    if let Some((target, source)) = common_skill_arrays(&mut target_doc, &mut source_doc) {
+        merge_managed_skill_config(target, source);
+        source.remove(SKILLS_CONFIG_KEY);
+    }
     // 合并前先给 profile 侧已有的 mcp_servers 条目留一份备份（#2147）。
     let profile_mcp_servers = target_doc
         .get("mcp_servers")
@@ -2661,6 +3342,82 @@ pub fn list_context_entries_from_common_config(
     })
 }
 
+/// MCP 开关优先直接修改公共配置的原表，保留表头、注释和子表。
+/// 只有 live 文件中独有的条目，才需要用该条目的原表体补入公共配置。
+pub fn set_mcp_enabled_in_common_config(
+    common_config: &str,
+    id: &str,
+    live_body: &str,
+    enabled: bool,
+) -> anyhow::Result<String> {
+    let normalized = normalize_duplicate_toml_text(common_config);
+    let mut doc = parse_toml_document(&normalized)?;
+    if let Some(entry) = doc
+        .get_mut("mcp_servers")
+        .and_then(|servers| servers.get_mut(id))
+    {
+        let server = entry
+            .as_table_like_mut()
+            .context("MCP 条目必须是 TOML 表")?;
+        crate::mcp_config::validate_codex_transport(server)?;
+        crate::mcp_config::set_server_enabled(server, enabled)?;
+        return Ok(normalize_optional_toml(doc));
+    }
+    anyhow::ensure!(
+        !crate::agent_mcp::is_sse(live_body)?,
+        "Codex 无法无损写入 SSE 服务"
+    );
+    let body = crate::mcp_config::set_mcp_body_enabled(live_body, enabled)?;
+    upsert_context_entry_in_common_config(common_config, "mcp", id, &body)
+}
+
+/// 只改目标文档里这一个插件的根开关。条目仅存在于另一份配置时才复制它的原表，
+/// 避免从前端展示用的表体重建 TOML，丢失子表、注释或多行字符串。
+pub fn set_plugin_enabled_in_common_config(
+    config: &str,
+    id: &str,
+    fallback_config: &str,
+    enabled: bool,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(!id.trim().is_empty(), "插件配置键不能为空");
+    let mut doc = parse_toml_document(&normalize_duplicate_toml_text(config))?;
+    if !doc.contains_key("plugins") {
+        doc["plugins"] = toml_edit::table();
+    }
+    let plugins = doc["plugins"]
+        .as_table_like_mut()
+        .context("plugins 必须是 TOML 表")?;
+    if !plugins.contains_key(id) {
+        let fallback = parse_toml_document(&normalize_duplicate_toml_text(fallback_config))?;
+        let original = fallback
+            .get("plugins")
+            .and_then(|table| table.get(id))
+            .context("插件配置已变化，请刷新插件列表重试")?;
+        plugins.insert(id, original.clone());
+    }
+    let plugin = plugins
+        .get_mut(id)
+        .and_then(Item::as_table_like_mut)
+        .context("插件条目必须是 TOML 表")?;
+    crate::mcp_config::set_server_enabled(plugin, enabled)
+        .map_err(|_| anyhow::anyhow!("插件启停字段必须是布尔值"))?;
+    Ok(normalize_optional_toml(doc))
+}
+
+/// 新建时检查原始键，包含内联表、停用项以及无法在列表里展示的损坏条目。
+pub fn ensure_context_entry_absent(config: &str, kind: &str, id: &str) -> anyhow::Result<()> {
+    let name = context_table_name(kind)?;
+    let doc = parse_toml_document(&normalize_duplicate_toml_text(config))?;
+    if let Some(item) = doc.get(name) {
+        let table = item.as_table_like().with_context(|| format!("{name} 必须是 TOML 表"))?;
+        anyhow::ensure!(
+            !table.contains_key(id.trim()),
+            "Codex 已有同名条目，请刷新列表后编辑。"
+        );
+    }
+    Ok(())
+}
+
 pub fn upsert_context_entry_in_common_config(
     common_config: &str,
     kind: &str,
@@ -2674,18 +3431,18 @@ pub fn upsert_context_entry_in_common_config(
     let table_name = context_table_name(kind)?;
     let body_doc = parse_toml_document(toml_body)?;
     // #2887：残缺 mcp 条目（没有 command/url）写进去会让 Codex 拒载整份 config.toml。
-    if table_name == "mcp_servers" && !mcp_server_entry_has_transport(body_doc.as_table()) {
-        anyhow::bail!("MCP 条目缺少 command 或 url，已拒绝保存（这会让 Codex 拒载整份 config.toml）");
+    if table_name == "mcp_servers" {
+        crate::mcp_config::validate_codex_transport(body_doc.as_table())?;
     }
     let normalized = normalize_duplicate_toml_text(common_config);
     let mut doc = parse_toml_document(&normalized)?;
     if !doc.as_table().contains_key(table_name) {
         doc[table_name] = toml_edit::table();
     }
-    if doc[table_name].as_table().is_none() {
-        anyhow::bail!("{table_name} 必须是 TOML 表");
-    }
-    doc[table_name][id] = Item::Table(body_doc.as_table().clone());
+    let entries = doc[table_name]
+        .as_table_like_mut()
+        .with_context(|| format!("{table_name} 必须是 TOML 表"))?;
+    entries.insert(id, Item::Table(body_doc.as_table().clone()));
     Ok(normalize_optional_toml(doc))
 }
 
@@ -2697,7 +3454,7 @@ pub fn delete_context_entry_from_common_config(
     let table_name = context_table_name(kind)?;
     let normalized = normalize_duplicate_toml_text(common_config);
     let mut doc = parse_toml_document(&normalized)?;
-    if let Some(table) = doc[table_name].as_table_mut() {
+    if let Some(table) = doc.get_mut(table_name).and_then(Item::as_table_like_mut) {
         table.remove(id.trim());
         if table.is_empty() {
             doc.as_table_mut().remove(table_name);
@@ -2706,63 +3463,131 @@ pub fn delete_context_entry_from_common_config(
     Ok(normalize_optional_toml(doc))
 }
 
+/// 用户点了删除：从设置里彻底去掉这一条——公共配置，以及各供应商自己存的配置。
+/// 切走供应商时会把 live config.toml 存进供应商配置，只删公共配置的话，切回来又会带回这一条。
+pub fn delete_context_entry_from_settings(
+    settings: &mut BackendSettings,
+    kind: &str,
+    id: &str,
+) -> anyhow::Result<()> {
+    let table_name = context_table_name(kind)?;
+    settings.relay_context_config_contents =
+        delete_context_entry_from_common_config(&settings.relay_context_config_contents, kind, id)?;
+    for profile in &mut settings.relay_profiles {
+        // 没有这一条的配置（包括解析不了的）原样保留，不顺手改写格式。
+        let has_entry = parse_toml_document(&normalize_duplicate_toml_text(&profile.config_contents))
+            .is_ok_and(|doc| {
+                doc.get(table_name)
+                    .and_then(Item::as_table_like)
+                    .is_some_and(|table| table.contains_key(id.trim()))
+            });
+        if has_entry {
+            profile.config_contents =
+                delete_context_entry_from_common_config(&profile.config_contents, kind, id)?;
+        }
+    }
+    Ok(())
+}
+
 /// `[[skills.config]]` 是 codex 现在的技能启停写法：一个数组，每项按 `path`（或 `name`）
 /// 标识一个技能。它和 `[mcp_servers.<id>]` / `[plugins.<id>]` 这种「按 id 分表」的结构不同，
 /// 不能把整个 `config` 当成一个 id 覆盖，否则用户自己写进去的条目会被模板里的几条顶掉（#3115）。
 const SKILLS_CONFIG_KEY: &str = "config";
 
-fn skill_config_entry_key(entry: &toml_edit::Table) -> Option<String> {
-    entry
-        .get("path")
-        .and_then(Item::as_str)
-        .map(str::to_string)
-        .or_else(|| entry.get("name").and_then(Item::as_str).map(str::to_string))
+// 通用合并器按整项覆盖内联数组。两边都有 Skill 规则时须先按条目处理，
+// 回填供应商快照时也要能剥离写法不同、内容相同的公共条目。
+fn common_skill_arrays<'a>(
+    target: &'a mut DocumentMut,
+    source: &'a mut DocumentMut,
+) -> Option<(&'a mut dyn TableLike, &'a mut dyn TableLike)> {
+    fn skills_with_array(doc: &mut DocumentMut) -> Option<&mut dyn TableLike> {
+        let skills = doc.get_mut("skills")?.as_table_like_mut()?;
+        let config = skills.get(SKILLS_CONFIG_KEY)?;
+        (config.is_array() || config.is_array_of_tables()).then_some(skills)
+    }
+    let target = skills_with_array(target)?;
+    let source = skills_with_array(source)?;
+    // 两边都是表数组时，沿用通用合并器的追加与剥离语义。
+    if target.get(SKILLS_CONFIG_KEY)?.is_array() || source.get(SKILLS_CONFIG_KEY)?.is_array() {
+        Some((target, source))
+    } else {
+        None
+    }
 }
 
-fn skill_config_entries_of(table: &toml_edit::Table) -> Vec<toml_edit::Table> {
-    table
-        .get(SKILLS_CONFIG_KEY)
-        .and_then(Item::as_array_of_tables)
-        .map(|entries| entries.iter().cloned().collect())
-        .unwrap_or_default()
+// 与 NativeSkillConfig 的匹配条件一致：同时指定 path 和 name 时，两者都必须匹配。
+fn skill_config_entry_key(entry: &Item) -> Option<(Option<&str>, Option<&str>)> {
+    let entry = entry.as_table_like()?;
+    let path = entry.get("path").and_then(Item::as_str).filter(|value| !value.is_empty());
+    let name = entry.get("name").and_then(Item::as_str).map(str::trim).filter(|value| !value.is_empty());
+    (path.is_some() || name.is_some()).then_some((path, name))
 }
 
-fn write_skill_config_entries(table: &mut toml_edit::Table, entries: Vec<toml_edit::Table>) {
+// 手写 config = [{…}] 和 [[skills.config]] 的规则语义相同。
+// 保留原始 Item，让没有可识别键的值也能随未托管的规则一起写回。
+fn skill_config_entries_of(table: &dyn TableLike) -> Vec<Item> {
+    match table.get(SKILLS_CONFIG_KEY) {
+        Some(Item::ArrayOfTables(entries)) => entries.iter().cloned().map(Item::Table).collect(),
+        Some(Item::Value(toml_edit::Value::Array(entries))) => {
+            entries.iter().cloned().map(Item::Value).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn write_skill_config_entries(table: &mut dyn TableLike, entries: Vec<Item>) {
     if entries.is_empty() {
         table.remove(SKILLS_CONFIG_KEY);
         return;
     }
-    let mut array = toml_edit::ArrayOfTables::new();
-    for entry in entries {
-        array.push(entry);
+    let existing = table.get(SKILLS_CONFIG_KEY);
+    let as_tables = match existing {
+        Some(item) => item.is_array_of_tables() && entries.iter().all(Item::is_table_like),
+        None => entries.iter().all(Item::is_table),
+    };
+    if as_tables {
+        let mut array = toml_edit::ArrayOfTables::new();
+        for entry in entries {
+            array.push(entry.into_table().expect("Skill 规则已确认为表"));
+        }
+        table.insert(SKILLS_CONFIG_KEY, Item::ArrayOfTables(array));
+    } else {
+        let mut array = existing.and_then(Item::as_array).cloned().unwrap_or_default();
+        array.clear();
+        for entry in entries {
+            array.push_formatted(entry.into_value().expect("Skill 规则来自数组"));
+        }
+        table.insert(SKILLS_CONFIG_KEY, toml_edit::value(array));
     }
-    table.insert(SKILLS_CONFIG_KEY, Item::ArrayOfTables(array));
 }
 
 /// 模板（managed）里的技能条目按 `path` / `name` 覆盖同名的 live 条目，其余 live 条目原样保留。
-fn merge_managed_skill_config(target: &mut toml_edit::Table, managed: &toml_edit::Table) {
+fn merge_managed_skill_config(target: &mut dyn TableLike, managed: &dyn TableLike) {
     let managed_entries = skill_config_entries_of(managed);
     if managed_entries.is_empty() {
         return;
     }
     let mut target_entries = skill_config_entries_of(target);
     for managed_entry in managed_entries {
-        let key = skill_config_entry_key(&managed_entry);
-        match key.as_deref().and_then(|key| {
-            target_entries
-                .iter()
-                .position(|entry| skill_config_entry_key(entry).as_deref() == Some(key))
+        if let Some(key) = skill_config_entry_key(&managed_entry) {
+            if let Some(index) = target_entries.iter().rposition(|entry| skill_config_entry_key(entry) == Some(key)) {
+                target_entries[index] = managed_entry;
+                continue;
+            }
+        } else if toml_item_to_json(&managed_entry).is_some_and(|value| {
+            target_entries.iter().any(|item| toml_item_to_json(item).as_ref() == Some(&value))
         }) {
-            Some(index) => target_entries[index] = managed_entry,
-            None => target_entries.push(managed_entry),
+            continue;
         }
+        target_entries.push(managed_entry);
     }
     write_skill_config_entries(target, target_entries);
 }
 
 /// 删掉模板里出现过的技能条目（同样按 `path` / `name` 匹配），其余保留。
-fn remove_managed_skill_config(target: &mut toml_edit::Table, managed: &toml_edit::Table) {
-    let managed_keys: std::collections::HashSet<String> = skill_config_entries_of(managed)
+fn remove_managed_skill_config(target: &mut dyn TableLike, managed: &dyn TableLike) {
+    let managed_entries = skill_config_entries_of(managed);
+    let managed_keys: HashSet<_> = managed_entries
         .iter()
         .filter_map(skill_config_entry_key)
         .collect();
@@ -2770,27 +3595,28 @@ fn remove_managed_skill_config(target: &mut toml_edit::Table, managed: &toml_edi
         return;
     }
     let mut entries = skill_config_entries_of(target);
+    let original_len = entries.len();
     entries.retain(|entry| {
         skill_config_entry_key(entry).is_none_or(|key| !managed_keys.contains(&key))
     });
-    write_skill_config_entries(target, entries);
+    if entries.len() != original_len {
+        write_skill_config_entries(target, entries);
+    }
 }
 
 /// 把 live 里模板没有的技能条目补回目标（同一个技能以模板为准）。
-fn preserve_unmanaged_skill_config(target: &mut toml_edit::Table, live: &toml_edit::Table) {
-    let live_entries = skill_config_entries_of(live);
+fn preserve_unmanaged_skill_config(target: &mut dyn TableLike, live: &dyn TableLike) {
+    let mut live_entries = skill_config_entries_of(live);
     if live_entries.is_empty() {
         return;
     }
     let mut target_entries = skill_config_entries_of(target);
-    let existing: std::collections::HashSet<String> =
+    let existing: HashSet<_> =
         target_entries.iter().filter_map(skill_config_entry_key).collect();
-    for entry in live_entries {
-        match skill_config_entry_key(&entry) {
-            Some(key) if existing.contains(&key) => {}
-            _ => target_entries.push(entry),
-        }
-    }
+    live_entries.retain(|entry| {
+        skill_config_entry_key(entry).is_none_or(|key| !existing.contains(&key))
+    });
+    target_entries.append(&mut live_entries);
     write_skill_config_entries(target, target_entries);
 }
 
@@ -2806,6 +3632,34 @@ pub fn prepare_common_config_for_apply(common_config: &str) -> anyhow::Result<St
     let mut filtered = parse_toml_document(&sanitized_common)?;
     remove_disabled_context_tables(filtered.as_table_mut());
     Ok(normalize_optional_toml(filtered))
+}
+
+/// 调用方先持有 settings 写锁，在同一实时配置锁下完成读取、合并和发布。
+/// 此处只修改并备份 config.toml。读取失败或合成结果非法时保留原文件。
+pub fn update_live_context_config(
+    path: &Path,
+    transform: impl FnOnce(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<CodexContextEntries> {
+    let home = path.parent().context("缺少 Codex 配置目录")?;
+    let _guard = native_auth_write_guard(home)?;
+    let before =
+        read_optional_bytes(path).with_context(|| format!("读取 {} 失败", path.display()))?;
+    let current = std::str::from_utf8(before.as_deref().unwrap_or_default())
+        .with_context(|| format!("{} 不是有效的 UTF-8 文件", path.display()))?;
+    let updated = transform(current)?;
+    parse_toml_document(&updated).context("同步结果不是合法 TOML，已拒绝写入 live config.toml")?;
+    let entries = list_context_entries_from_common_config(&updated)?;
+    if updated == current || (before.is_none() && updated.trim().is_empty()) {
+        return Ok(entries);
+    }
+    create_live_backup(home, before.as_deref(), None).context("备份 live 配置失败")?;
+    anyhow::ensure!(
+        read_optional_bytes(path)? == before,
+        "实时配置在写入前已变更，请刷新后重试"
+    );
+    crate::settings::atomic_write_secret(path, updated.as_bytes())
+        .context("写入 live config.toml 失败")?;
+    Ok(entries)
 }
 
 pub fn sync_live_config_context_entries(
@@ -2920,17 +3774,13 @@ fn merge_managed_context_table(
     if target.get(table_name).is_none() {
         target[table_name] = toml_edit::table();
     }
-    if table_name == "skills" {
-        if let (Some(target_plain), Some(managed_plain)) =
-            (target.get_mut(table_name).and_then(Item::as_table_mut), managed.get(table_name).and_then(Item::as_table))
-        {
-            merge_managed_skill_config(target_plain, managed_plain);
-        }
-    }
     let Some(target_table) = target.get_mut(table_name).and_then(Item::as_table_like_mut) else {
         target[table_name] = managed_item.clone();
         return;
     };
+    if table_name == "skills" {
+        merge_managed_skill_config(target_table, managed_table);
+    }
     for (id, item) in managed_table.iter() {
         if table_name == "skills" && id == SKILLS_CONFIG_KEY {
             continue;
@@ -2956,16 +3806,12 @@ fn remove_managed_context_entry_table(
     let Some(managed_table) = managed_item.as_table_like() else {
         return;
     };
-    if table_name == "skills" {
-        if let (Some(target_plain), Some(managed_plain)) =
-            (target.get_mut(table_name).and_then(Item::as_table_mut), managed.get(table_name).and_then(Item::as_table))
-        {
-            remove_managed_skill_config(target_plain, managed_plain);
-        }
-    }
     let Some(target_table) = target.get_mut(table_name).and_then(Item::as_table_like_mut) else {
         return;
     };
+    if table_name == "skills" {
+        remove_managed_skill_config(target_table, managed_table);
+    }
     for (id, _) in managed_table.iter() {
         if table_name == "skills" && id == SKILLS_CONFIG_KEY {
             continue;
@@ -2999,17 +3845,12 @@ fn preserve_unmanaged_context_table(
     if target.get(table_name).is_none() {
         target[table_name] = toml_edit::table();
     }
-    if table_name == "skills" {
-        if let (Some(target_plain), Some(live_plain)) = (
-            target.get_mut(table_name).and_then(Item::as_table_mut),
-            live.get(table_name).and_then(Item::as_table),
-        ) {
-            preserve_unmanaged_skill_config(target_plain, live_plain);
-        }
-    }
     let Some(target_table) = target.get_mut(table_name).and_then(Item::as_table_like_mut) else {
         return;
     };
+    if table_name == "skills" {
+        preserve_unmanaged_skill_config(target_table, live_table);
+    }
     let managed_ids = managed
         .get(table_name)
         .and_then(Item::as_table_like)
@@ -3054,13 +3895,13 @@ fn remove_disabled_context_tables(table: &mut toml_edit::Table) {
         let Some(item) = table.get_mut(table_name) else {
             continue;
         };
-        let Some(context_table) = item.as_table_mut() else {
+        let Some(context_table) = item.as_table_like_mut() else {
             continue;
         };
         let disabled_ids: Vec<String> = context_table
             .iter()
             .filter_map(|(id, item)| {
-                let enabled = item.as_table().map(context_entry_enabled).unwrap_or(true);
+                let enabled = item.as_table_like().map(context_entry_enabled).unwrap_or(true);
                 (!enabled).then_some(id.to_string())
             })
             .collect();
@@ -3074,9 +3915,23 @@ fn write_codex_live_atomic(
     home: &Path,
     config_text: Option<&str>,
     auth_bytes: Option<&[u8]>,
-) -> anyhow::Result<Option<String>> {
-    let result =
-        write_codex_live_atomic_with(home, config_text, auth_bytes, crate::settings::atomic_write)?;
+) -> anyhow::Result<RelayApplyResult> {
+    write_codex_live_atomic_with_settings(home, config_text, auth_bytes, None)
+}
+
+fn write_codex_live_atomic_with_settings(
+    home: &Path,
+    config_text: Option<&str>,
+    auth_bytes: Option<&[u8]>,
+    settings: Option<&BackendSettings>,
+) -> anyhow::Result<RelayApplyResult> {
+    let result = write_codex_live_atomic_with_writer_and_settings(
+        home,
+        config_text,
+        auth_bytes,
+        settings,
+        crate::settings::atomic_write_secret,
+    )?;
     if config_text.is_some() {
         // 「工作位置：WSL」同步开着时把新配置带到 WSL 侧（#3235）；后台线程做，非 Windows 不动。
         crate::wsl_sync::sync_after_codex_write(home);
@@ -3084,35 +3939,54 @@ fn write_codex_live_atomic(
     Ok(result)
 }
 
+#[cfg(test)]
 fn write_codex_live_atomic_with(
     home: &Path,
     config_text: Option<&str>,
     auth_bytes: Option<&[u8]>,
+    write: impl FnMut(&Path, &[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<RelayApplyResult> {
+    write_codex_live_atomic_with_writer_and_settings(home, config_text, auth_bytes, None, write)
+}
+
+fn write_codex_live_atomic_with_writer_and_settings(
+    home: &Path,
+    config_text: Option<&str>,
+    auth_bytes: Option<&[u8]>,
+    settings: Option<&BackendSettings>,
     mut write: impl FnMut(&Path, &[u8]) -> anyhow::Result<()>,
-) -> anyhow::Result<Option<String>> {
-    let _guard = crate::official_login::native_auth_write_guard(home)?;
-    std::fs::create_dir_all(home)?;
+) -> anyhow::Result<RelayApplyResult> {
+    let _official_guard = reentrant_official_native_auth_write_guard(home)?;
+    let _config_guard = native_auth_write_guard(home)?;
     let config_path = home.join("config.toml");
     let auth_path = home.join("auth.json");
     let old_auth = read_optional_bytes(&auth_path)?;
+    let old_config = read_optional_bytes(&config_path)?;
     let is_default_home = crate::native_auth::is_default_home(home);
+    let loaded_settings;
     let default_settings = if is_default_home {
-        Some(SettingsStore::default().load()?)
+        match settings {
+            Some(settings) => Some(settings),
+            None => {
+                loaded_settings = SettingsStore::default().load()?;
+                Some(&loaded_settings)
+            }
+        }
     } else {
         None
     };
     let chatgpt_compat_active = default_settings
-        .as_ref()
         .is_some_and(|settings| settings.chatgpt_compat_enabled)
-        && crate::chatgpt_compat_apply::enabled();
+        && crate::chatgpt_compat_apply::written();
     #[cfg(windows)]
     let normalized_config_text = config_text.map(normalize_config_text_for_write);
     #[cfg(windows)]
     let config_text = normalized_config_text.as_deref();
 
+    let mut released_gate = None;
     let config_text = match config_text {
         Some(config_text) => {
-            let config_text = preserve_live_app_settings(home, config_text)?;
+            let config_text = prepare_live_app_settings(home, config_text, &mut released_gate)?;
             let config_text = preserve_live_marketplace_configs(home, &config_text)?;
             let mut doc = parse_toml_document(&config_text)?;
             let live = read_optional_text(&config_path)?;
@@ -3120,9 +3994,14 @@ fn write_codex_live_atomic_with(
                 .is_ok_and(|live| live.get("model_providers").and_then(|providers| providers.get(MANAGED_SESSION_PROVIDER)).is_some());
             sync_managed_session_provider(&mut doc, had_managed);
             let rendered = ensure_trailing_newline(doc.to_string());
-            let projected = crate::native_auth::project_native_auth_config(home, &rendered)?;
+            let projected = match default_settings {
+                Some(settings) => crate::native_auth::project_native_auth_config_for_settings(
+                    home, &rendered, settings,
+                )?,
+                None => rendered,
+            };
             let projected = if chatgpt_compat_active {
-                crate::chatgpt_compat_apply::project_config_contents(&projected)?
+                crate::chatgpt_compat_apply::project_config_contents(home, &projected)?
             } else {
                 projected
             };
@@ -3137,23 +4016,22 @@ fn write_codex_live_atomic_with(
         crate::chatgpt_compat_apply::config_supports_local_login,
     );
     let apply_native_selection = default_settings
-        .as_ref()
         .is_some_and(|settings| settings.native_auth_selection.is_some());
     let auth_bytes = auth_bytes.or_else(|| {
         apply_native_selection.then(|| old_auth.as_deref().unwrap_or(b"{}"))
     });
-    let projected_auth = auth_bytes
-        .map(|bytes| {
+    let projected_auth = auth_bytes.zip(default_settings)
+        .map(|(bytes, settings)| {
             let proposed = std::str::from_utf8(bytes).context("auth.json 不是有效 UTF-8")?;
             crate::native_auth::project_native_auth_with_local_login(
                 home,
                 proposed,
                 allow_local_login,
+                settings,
             )
-            .map(String::into_bytes)
         })
         .transpose()?;
-    let auth_bytes = projected_auth.as_deref();
+    let auth_bytes = projected_auth.as_deref().map(str::as_bytes).or(auth_bytes);
 
     if let Some(config_text) = config_text {
         validate_toml_config(config_text, &config_path)?;
@@ -3162,15 +4040,14 @@ fn write_codex_live_atomic_with(
         validate_auth_json(auth_bytes, &auth_path)?;
     }
 
-    let old_config = read_optional_bytes(&config_path)?;
     let auth_changed = auth_bytes.is_some_and(|bytes| old_auth.as_deref() != Some(bytes));
     let config_changed =
         config_text.is_some_and(|text| old_config.as_deref() != Some(text.as_bytes()));
-    if !auth_changed && !config_changed {
-        return Ok(None);
+    if !auth_changed && !config_changed && released_gate.is_none() {
+        return Ok(RelayApplyResult::from_live(home, None, Vec::new()));
     }
     let backup_path = create_live_backup(home, old_config.as_deref(), old_auth.as_deref())?;
-    let mut auth_written = false;
+    let mut changes = Vec::new();
 
     if auth_changed && let Some(auth_bytes) = auth_bytes {
         if read_optional_bytes(&auth_path)? != old_auth {
@@ -3179,7 +4056,11 @@ fn write_codex_live_atomic_with(
         if let Err(error) = write(&auth_path, auth_bytes) {
             return Err(error.context("写入 auth.json 失败"));
         }
-        auth_written = true;
+        changes.push(RelayFileChange {
+            path: _config_guard.key.join("auth.json"),
+            written: Some(auth_bytes.to_vec()),
+            before: old_auth,
+        });
     }
 
     if config_changed && let Some(config_text) = config_text {
@@ -3190,45 +4071,92 @@ fn write_codex_live_atomic_with(
             write(&config_path, config_text.as_bytes())
         })();
         if let Err(error) = result {
-            if auth_written
-                && read_optional_bytes(&auth_path)
-                    .is_ok_and(|current| current.as_deref() == auth_bytes)
+            if let Some(auth) = changes.first()
+                && let Err(restore_error) = auth.restore()
             {
-                if let Err(restore_error) = restore_optional_file(&auth_path, old_auth.as_deref()) {
-                    return Err(error.context(format!("写入 config.toml 失败；恢复 auth.json 也失败：{restore_error}")));
-                }
+                return Err(error.context(format!("写入 config.toml 失败；恢复 auth.json 也失败：{restore_error}")));
             }
             // atomic_write leaves the previous config intact on failure. Never overwrite
             // another process's config or newer OAuth generation with a stale backup.
             return Err(error.context("写入 config.toml 失败"));
         }
+        changes.push(RelayFileChange {
+            path: _config_guard.key.join("config.toml"),
+            before: old_config,
+            written: Some(config_text.as_bytes().to_vec()),
+        });
     }
 
-    Ok(backup_path)
+    let mut result = RelayApplyResult::from_live(home, backup_path, changes);
+    let commit = (|| -> anyhow::Result<()> {
+        if auth_changed && let Some((settings, auth)) = default_settings.zip(projected_auth.as_deref()) {
+            result.projection = crate::native_auth::commit_live_projection(
+                home, crate::native_auth::selection_account_ref(settings), auth,
+            )?;
+        }
+        if let Some(change) = released_gate {
+            anyhow::ensure!(
+                read_optional_bytes(&change.path)? == change.before,
+                "multi_agent_v2 原值存档已更新，请重试"
+            );
+            std::fs::remove_file(&change.path).context("清理 multi_agent_v2 原值存档失败")?;
+            result.changes.push(change);
+        }
+        Ok(())
+    })();
+    if let Err(error) = commit {
+        if let Err(restore_error) = result.rollback_live() {
+            return Err(error.context(format!("应用配置失败，回滚实时文件失败：{restore_error}")));
+        }
+        return Err(error);
+    }
+    Ok(result)
 }
 
-fn with_model_catalog_rollback<T>(
-    home: &Path,
-    profile: &RelayProfile,
-    operation: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    let catalog_path = home
-        .join("model-catalogs")
-        .join(format!("{}.json", sanitize_catalog_filename(&profile.id)));
-    let previous_catalog = read_optional_bytes(&catalog_path)?;
-    match operation() {
-        Ok(value) => Ok(value),
+/// 目录与闸门存档可能先于实时配置写入。内部失败就地恢复，外部校验或重启失败
+/// 则和配置一起按写入的确切字节回滚，避免覆盖此后其他写入者的修改。
+fn with_model_catalog_rollback(
+    operation: impl FnOnce(&mut Vec<RelayFileChange>) -> anyhow::Result<RelayApplyResult>,
+) -> anyhow::Result<RelayApplyResult> {
+    let mut changes = Vec::new();
+    match operation(&mut changes) {
+        Ok(mut result) => {
+            changes.append(&mut result.changes);
+            result.changes = changes;
+            Ok(result)
+        }
         Err(error) => {
-            if let Err(restore_error) =
-                restore_optional_file(&catalog_path, previous_catalog.as_deref())
-            {
-                return Err(
-                    error.context(format!("应用失败后恢复模型 catalog 失败：{restore_error}"))
-                );
+            let mut failures = Vec::new();
+            for change in changes.iter().rev() {
+                if let Err(restore_error) = change.restore() {
+                    failures.push(format!("{}：{restore_error}", change.path.display()));
+                }
+            }
+            if !failures.is_empty() {
+                return Err(error.context(format!("恢复模型目录失败：{}", failures.join("；"))));
             }
             Err(error)
         }
     }
+}
+
+fn write_catalog_file(
+    changes: &mut Vec<RelayFileChange>,
+    path: &Path,
+    contents: &[u8],
+) -> anyhow::Result<()> {
+    let path = std::path::absolute(path)?;
+    let before = read_optional_bytes(&path)?;
+    if before.as_deref() == Some(contents) {
+        return Ok(());
+    }
+    crate::settings::atomic_write(&path, contents)?;
+    changes.push(RelayFileChange {
+        path,
+        before,
+        written: Some(contents.to_vec()),
+    });
+    Ok(())
 }
 
 fn preserve_live_marketplace_configs(home: &Path, config_text: &str) -> anyhow::Result<String> {
@@ -3312,6 +4240,10 @@ fn remove_legacy_official_marketplace_overrides(home: &Path, doc: &mut DocumentM
 
 pub fn cleanup_legacy_official_marketplace_overrides_in_home(home: &Path) -> anyhow::Result<bool> {
     let config_path = home.join("config.toml");
+    if !config_path.exists() {
+        return Ok(false);
+    }
+    let _guard = native_auth_write_guard(home)?;
     let text = read_optional_text(&config_path)?;
     let mut doc = parse_toml_document(&text)
         .map_err(|_| anyhow::anyhow!("Codex 配置格式错误，未修复历史插件市场注册"))?;
@@ -3321,7 +4253,7 @@ pub fn cleanup_legacy_official_marketplace_overrides_in_home(home: &Path) -> any
     if read_optional_text(&config_path)? != text {
         anyhow::bail!("Codex 配置已被其他窗口更新，请刷新插件列表重试");
     }
-    crate::settings::atomic_write(
+    crate::settings::atomic_write_secret(
         &config_path,
         ensure_trailing_newline(doc.to_string()).as_bytes(),
     )?;
@@ -3355,7 +4287,7 @@ fn provider_table_exists(doc: &DocumentMut, provider_id: &str) -> bool {
         .is_some()
 }
 
-fn parse_toml_document(contents: &str) -> anyhow::Result<DocumentMut> {
+pub(crate) fn parse_toml_document(contents: &str) -> anyhow::Result<DocumentMut> {
     let contents = contents.trim_start_matches('\u{feff}');
     if contents.trim().is_empty() {
         Ok(DocumentMut::new())
@@ -3466,6 +4398,35 @@ pub fn normalize_config_text(contents: &str) -> String {
     normalize_duplicate_toml_text(contents)
 }
 
+/// 多开预检和原地修改允许合并旧版重复表，但不能丢弃无法解析的行或回显凭据。
+pub fn parse_isolated_instance_config(contents: &str) -> anyhow::Result<DocumentMut> {
+    parse_toml_document(contents).or_else(|error| merge_duplicate_toml_blocks(contents).ok_or(error))
+}
+
+/// 模板里可能包含完整的 TOML 示例。只移动解析树中真实的上下文表，
+/// 不把多行字符串、数组续行或注释当成分界线。
+pub fn split_context_config_sections(config: &str) -> (String, String) {
+    let mut common = match parse_toml_document(config) {
+        Ok(doc) => doc,
+        Err(_) => match merge_duplicate_toml_blocks(config) {
+            Some(doc) => doc,
+            None => return (config.to_string(), String::new()),
+        },
+    };
+    let mut context = DocumentMut::new();
+    for name in ["mcp_servers", "skills", "plugins"] {
+        let has_entries = common.get(name).and_then(Item::as_table_like)
+            .is_some_and(|table| table.iter().any(|(_, item)| item.is_table_like()));
+        if has_entries && let Some(table) = common.as_table_mut().remove(name) {
+            context.as_table_mut().insert(name, table);
+        }
+    }
+    (
+        normalize_text_toml(common.to_string()),
+        normalize_text_toml(context.to_string()),
+    )
+}
+
 /// 把可能含重复表头/重复根键的文本，折叠成一份合法、去重的 TOML。
 ///
 /// 历史实现是逐行文本去重：按表头整行字符串匹配，撞见第二次出现的 `[header]`
@@ -3483,6 +4444,10 @@ pub fn normalize_config_text(contents: &str) -> String {
 /// 任何一块解析失败就说明输入本身已经坏到不是逐块可解析的程度，退回历史的逐行
 /// 丢弃策略，不让这次修复反而让原本能跑的输入报错。
 fn normalize_duplicate_toml_text(contents: &str) -> String {
+    // 合法配置无需分块。按行推测重复表头会破坏字符串内的同名示例。
+    if let Ok(doc) = parse_toml_document(contents) {
+        return normalize_optional_toml(doc);
+    }
     match merge_duplicate_toml_blocks(contents) {
         Some(merged) => normalize_optional_toml(merged),
         None => normalize_duplicate_toml_text_line_fallback(contents),
@@ -4098,7 +5063,16 @@ pub fn preserve_live_app_settings_for_test(home: &Path, config_text: &str) -> an
     preserve_live_app_settings(home, config_text)
 }
 
-fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<String> {    let normalized = normalize_config_text_for_write(config_text);
+fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<String> {
+    prepare_live_app_settings(home, config_text, &mut None)
+}
+
+fn prepare_live_app_settings(
+    home: &Path,
+    config_text: &str,
+    released_gate: &mut Option<RelayFileChange>,
+) -> anyhow::Result<String> {
+    let normalized = normalize_config_text_for_write(config_text);
     let mut target_doc = parse_toml_document(&normalized)?;
     remove_unsupported_approval_policies(&mut target_doc);
     let live_text = read_optional_text(&home.join("config.toml"))?;
@@ -4158,7 +5132,9 @@ fn preserve_live_app_settings(home: &Path, config_text: &str) -> anyhow::Result<
         .and_then(Item::as_table_like)
         .is_some_and(|features| features.get("multi_agent_v2").is_some());
     preserve_missing_table_keys(&mut target_doc, &live_doc, "features");
-    restore_multi_agent_v2_gate(home, &mut target_doc, &live_doc, target_declares_multi_agent_v2);
+    *released_gate = restore_multi_agent_v2_gate(
+        home, &mut target_doc, &live_doc, target_declares_multi_agent_v2,
+    )?;
     // 同上：`[plugins."<id>"]` 由用户与 Codex 桌面端管理，模板里没有时从 live 补回。
     // 这条是兜底——正常切换路径已经在 preserve_unmanaged_live_context_entries 补过，
     // 但 apply_relay_files_to_home / apply_relay_config_file_to_home 等入口不经过那一步，
@@ -4293,9 +5269,10 @@ fn gateway_managed_memory_stages(config_text: &str) -> (bool, bool) {
 ///   不覆盖用户手写配置；
 /// - 直连聚合供应商配置了「记忆成员」时写入两项托管 slug；
 /// - 其余情况只清理托管 slug，不动用户手写的 `[memories]` 配置。
-fn apply_aggregate_memory_models_to_config_text(
+pub(crate) fn apply_aggregate_memory_models_to_config_text_with_settings(
     profile: &RelayProfile,
     config_text: &str,
+    settings: Option<&BackendSettings>,
 ) -> anyhow::Result<String> {
     let mut doc = parse_toml_document(config_text)?;
     if profile.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
@@ -4342,17 +5319,26 @@ fn apply_aggregate_memory_models_to_config_text(
         }
         return Ok(normalize_optional_toml(doc));
     }
-    let has_memory_member = profile.relay_mode == RelayMode::Aggregate
-        && SettingsStore::default()
-            .load()
-            .ok()
+    let has_memory_member = if profile.relay_mode == RelayMode::Aggregate {
+        let loaded;
+        let resolved = match settings {
+            Some(settings) => Some(settings),
+            None => {
+                loaded = SettingsStore::default().load().ok();
+                loaded.as_ref()
+            }
+        };
+        resolved
             .and_then(|settings| {
                 settings
                     .aggregate_relay_profiles
-                    .into_iter()
+                    .iter()
                     .find(|aggregate| aggregate.id == profile.id)
             })
-            .is_some_and(|aggregate| !aggregate.memory_relay_id.trim().is_empty());
+            .is_some_and(|aggregate| !aggregate.memory_relay_id.trim().is_empty())
+    } else {
+        false
+    };
     if has_memory_member {
         if doc.get("memories").and_then(Item::as_table_like).is_none() {
             doc["memories"] = toml_edit::table();
@@ -4416,6 +5402,10 @@ pub fn align_isolated_instance_windows_settings(
     let main_live = read_optional_text(&main_home.join("config.toml")).unwrap_or_default();
     let desired = windows_table(&main_live).or_else(|| windows_table(instance_live_before));
     let config_path = instance_home.join("config.toml");
+    if desired.is_none() && !config_path.exists() {
+        return Ok(false);
+    }
+    let _guard = native_auth_write_guard(instance_home)?;
     let current = read_optional_text(&config_path)?;
     let mut doc = parse_toml_document(&current)?;
     let changed = match desired {
@@ -4431,7 +5421,7 @@ pub fn align_isolated_instance_windows_settings(
         None => doc.as_table_mut().remove("windows").is_some(),
     };
     if changed {
-        crate::settings::atomic_write(&config_path, normalize_optional_toml(doc).as_bytes())?;
+        crate::settings::atomic_write_secret(&config_path, normalize_optional_toml(doc).as_bytes())?;
     }
     Ok(changed)
 }
@@ -4453,6 +5443,10 @@ fn ensure_windows_sandbox_usable_with(home: &Path, process_elevated: bool) -> an
         return Ok(false);
     }
     let config_path = home.join("config.toml");
+    if !config_path.exists() {
+        return Ok(false);
+    }
+    let _guard = native_auth_write_guard(home)?;
     let existing = match std::fs::read_to_string(&config_path) {
         Ok(existing) => existing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -4470,7 +5464,7 @@ fn ensure_windows_sandbox_usable_with(home: &Path, process_elevated: bool) -> an
         return Ok(false);
     }
     windows["sandbox"] = toml_edit::value("unelevated");
-    crate::settings::atomic_write(&config_path, normalize_optional_toml(doc).as_bytes())?;
+    crate::settings::atomic_write_secret(&config_path, normalize_optional_toml(doc).as_bytes())?;
     // 这是替用户改写了他的配置，留一条诊断记录，方便排障时回溯。
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "launcher.windows_sandbox_downgraded",
@@ -4599,6 +5593,10 @@ fn remove_unsupported_approval_policies(doc: &mut DocumentMut) -> bool {
 
 pub fn cleanup_unsupported_approval_policies_in_home(home: &Path) -> anyhow::Result<bool> {
     let config_path = home.join("config.toml");
+    if !config_path.exists() {
+        return Ok(false);
+    }
+    let _guard = native_auth_write_guard(home)?;
     let existing = match std::fs::read_to_string(&config_path) {
         Ok(existing) => existing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -4608,7 +5606,7 @@ pub fn cleanup_unsupported_approval_policies_in_home(home: &Path) -> anyhow::Res
     if !remove_unsupported_approval_policies(&mut doc) {
         return Ok(false);
     }
-    crate::settings::atomic_write(&config_path, normalize_optional_toml(doc).as_bytes())?;
+    crate::settings::atomic_write_secret(&config_path, normalize_optional_toml(doc).as_bytes())?;
     Ok(true)
 }
 
@@ -4666,8 +5664,12 @@ fn apply_context_limits_to_config(
 /// 压下值只在当前供应商生效期间有意义：首次压下前把 live 里的原值存档，切走的
 /// 那次写入由 [`restore_multi_agent_v2_gate`] 还原，否则 features 补回逻辑会把
 /// 压下的 false 一直带给后面的供应商，用户原来的开启状态就丢了。
-fn gate_multi_agent_v2_for_v1(home: &Path, doc: &mut DocumentMut) {
-    let stash = load_multi_agent_gate_stash(home);
+fn gate_multi_agent_v2_for_v1(
+    home: &Path,
+    doc: &mut DocumentMut,
+    changes: &mut Vec<RelayFileChange>,
+) -> anyhow::Result<()> {
+    let stash = read_multi_agent_gate_stash(home)?;
     // live 只在两种形态下需要读：首次压闸存原值，或模板没写而 live 是子表写法
     // （子表要整表带进新配置再压 enabled，见下）。其余情况跳过这次读取。
     let live_gate_item = live_multi_agent_v2_item(home);
@@ -4732,21 +5734,13 @@ fn gate_multi_agent_v2_for_v1(home: &Path, doc: &mut DocumentMut) {
             .and_then(|features| features.get("multi_agent_v2"))
             .and_then(toml_item_to_json)
             .unwrap_or(Value::Bool(false));
-        if let Err(error) = crate::settings::atomic_write(
+        write_catalog_file(
+            changes,
             &multi_agent_gate_stash_path(home),
-            serde_json::to_string_pretty(&MultiAgentGateStash {
-                original,
-                gated,
-            })
-            .unwrap_or_default()
-            .as_bytes(),
-        ) {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "relay_config.multi_agent_gate_stash_write_failed",
-                json!({ "message": error.to_string() }),
-            );
-        }
+            &serde_json::to_vec_pretty(&MultiAgentGateStash { original, gated })?,
+        ).context("保存 multi_agent_v2 原值失败，已停止切换")?;
     }
+    Ok(())
 }
 
 /// v1 闸门的存档（#2714 review：压下前原值 + 写入形态，切走时还原）。
@@ -4765,10 +5759,12 @@ fn multi_agent_gate_stash_path(home: &Path) -> PathBuf {
     home.join("model-catalogs").join("multi-agent-gate.json")
 }
 
-fn load_multi_agent_gate_stash(home: &Path) -> Option<MultiAgentGateStash> {
-    std::fs::read_to_string(multi_agent_gate_stash_path(home))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+fn read_multi_agent_gate_stash(home: &Path) -> anyhow::Result<Option<(MultiAgentGateStash, Vec<u8>)>> {
+    let Some(bytes) = read_optional_bytes(&multi_agent_gate_stash_path(home))? else {
+        return Ok(None);
+    };
+    let stash = serde_json::from_slice(&bytes).context("multi_agent_v2 原值存档损坏，已保留存档")?;
+    Ok(Some((stash, bytes)))
 }
 
 /// 读 live config.toml 里 `[features] multi_agent_v2` 的当前值；键不存在（或 live
@@ -4868,17 +5864,21 @@ fn restore_multi_agent_v2_gate(
     target_doc: &mut DocumentMut,
     live_doc: &DocumentMut,
     target_declares_gate_key: bool,
-) {
-    let Some(stash) = load_multi_agent_gate_stash(home) else {
-        return;
-    };
+) -> anyhow::Result<Option<RelayFileChange>> {
     if target_declares_gate_key {
         // 这次写入自己带 multi_agent_v2（v1 闸门又压下、或模板自带值）：
         // 压下继续有效，存档留给真正切走的那次。
-        return;
+        return Ok(None);
     }
-    // 不再压闸：存档用完即删，无论是否回写。
-    let _ = std::fs::remove_file(multi_agent_gate_stash_path(home));
+    let Some((stash, bytes)) = read_multi_agent_gate_stash(home)? else {
+        return Ok(None);
+    };
+    // 这里只计算还原结果，等实时文件发布成功后再消费存档。
+    let removal = RelayFileChange {
+        path: multi_agent_gate_stash_path(&canonical_config_lock_key(home)),
+        before: Some(bytes),
+        written: None,
+    };
     let live_value = live_doc
         .get("features")
         .and_then(Item::as_table_like)
@@ -4886,7 +5886,7 @@ fn restore_multi_agent_v2_gate(
         .and_then(toml_item_to_json);
     if live_value.as_ref() != Some(&stash.gated) {
         // 闸门期间 live 被改过（用户手动改、或上一家模板写过）：尊重现状，不回写。
-        return;
+        return Ok(Some(removal));
     }
     let features = target_doc
         .entry("features")
@@ -4902,6 +5902,7 @@ fn restore_multi_agent_v2_gate(
             }
         }
     }
+    Ok(Some(removal))
 }
 
 /// 外部 `model_catalog_json` 与每模型配置冲突时的降级路径（issue #2203）。
@@ -5000,12 +6001,30 @@ impl TopLevelContextLimits {
     }
 }
 
+#[cfg(test)]
 fn apply_model_catalog_to_config(
     home: &Path,
     profile: &RelayProfile,
     config_text: &str,
 ) -> anyhow::Result<String> {
-    apply_model_catalog_to_config_with_live_policy(home, profile, config_text, true)
+    apply_model_catalog_to_config_with_settings(home, profile, config_text, None, &mut Vec::new())
+}
+
+fn apply_model_catalog_to_config_with_settings(
+    home: &Path,
+    profile: &RelayProfile,
+    config_text: &str,
+    settings: Option<&BackendSettings>,
+    changes: &mut Vec<RelayFileChange>,
+) -> anyhow::Result<String> {
+    apply_model_catalog_to_config_with_live_policy_and_settings(
+        home,
+        profile,
+        config_text,
+        true,
+        settings,
+        changes,
+    )
 }
 
 fn wsl_catalog_paths_enabled(home: &Path, config: &str) -> bool {
@@ -5121,9 +6140,7 @@ pub fn release_managed_catalog_in_home(
     let Some(relative) = local_catalog_relative(home, raw_path)? else { return Ok(None) };
     let Some(file) = relative.file_name().and_then(|file| file.to_str()) else { return Ok(None) };
     let stem = sanitize_catalog_filename(id);
-    let migrated = file.strip_prefix(&format!("{stem}-context-"))
-        .and_then(|tail| tail.strip_suffix(".json"))
-        .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    let migrated = managed_catalog_digest(file, &stem);
     if file != format!("{stem}.json") && migrated.is_none() {
         return Ok(None);
     }
@@ -5146,6 +6163,7 @@ pub fn release_managed_catalog_in_home(
         .chain_update(id).chain_update([0]).chain_update(&contents).chain_update(digest).finalize());
     let preview = CatalogReleasePreview { file: file.to_string(), revision };
     if let Some(expected) = expected_revision {
+        let _guard = native_auth_write_guard(home)?;
         anyhow::ensure!(
             expected == preview.revision
                 && std::fs::read(&path).is_ok_and(|live| live == contents.as_bytes()),
@@ -5157,7 +6175,7 @@ pub fn release_managed_catalog_in_home(
             toml_edit::ImDocument::parse(next.as_str()).is_ok_and(|updated| !updated.contains_key(key)),
             "无法安全注释目录指针，未修改配置。"
         );
-        crate::settings::atomic_write(&path, next.as_bytes())
+        crate::settings::atomic_write_secret(&path, next.as_bytes())
             .map_err(|_| anyhow::anyhow!("无法保存 Codex 配置文件。"))?;
     }
     Ok(Some(preview))
@@ -5183,6 +6201,7 @@ pub fn migrate_managed_model_catalog_pointer_in_home(
     if config_metadata.file_type().is_symlink() {
         return Ok(false);
     }
+    let _guard = native_auth_write_guard(home)?;
     let contents = std::fs::read_to_string(&config_path).context("读取 catalog 指针配置失败")?;
     // 诊断不附带 TOML 原文，避免把用户配置中的凭据写进启动日志。
     let mut doc = parse_toml_document(&contents)
@@ -5203,7 +6222,7 @@ pub fn migrate_managed_model_catalog_pointer_in_home(
         && filename == std::ffi::OsStr::new(&format!("{}.json", sanitize_catalog_filename(&profile.id)))
     {
         doc.remove("model_catalog_json");
-        crate::settings::atomic_write(&config_path, doc.to_string().as_bytes())
+        crate::settings::atomic_write_secret(&config_path, doc.to_string().as_bytes())
             .context("恢复官方模型目录失败")?;
         return Ok(true);
     }
@@ -5244,7 +6263,7 @@ pub fn migrate_managed_model_catalog_pointer_in_home(
     let pointer = managed_catalog_pointer(home, &relative.to_string_lossy(), &contents)?;
     if raw_path == pointer { return Ok(false); }
     doc["model_catalog_json"] = toml_edit::value(pointer);
-    crate::settings::atomic_write(&config_path, doc.to_string().as_bytes())
+    crate::settings::atomic_write_secret(&config_path, doc.to_string().as_bytes())
         .context("更新升级后的模型目录指针失败")?;
     Ok(true)
 }
@@ -5265,27 +6284,70 @@ pub(crate) fn uses_native_official_catalog(profile: &RelayProfile) -> bool {
             .all(|field| matches!(field.trim(), "" | "{}"))
 }
 
-fn apply_model_catalog_to_config_with_live_policy(
+fn managed_catalog_digest<'a>(file: &'a str, stem: &str) -> Option<&'a str> {
+    file.strip_prefix(&format!("{stem}-context-"))
+        .and_then(|tail| tail.strip_suffix(".json"))
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// 首次生成仍使用原文件名。更新正在使用的目录时，沿用启动迁移的不可变版本路径，
+/// 避免旧配置在校验、提交或回滚期间读到新草稿。
+fn publish_managed_catalog(
+    home: &Path,
+    stem: &str,
+    config: &str,
+    catalog: &str,
+    changes: &mut Vec<RelayFileChange>,
+) -> anyhow::Result<String> {
+    validate_managed_model_catalog(catalog)?;
+    let live = read_optional_text(&home.join("config.toml"))?;
+    let active = root_key_string(&live, "model_catalog_json")
+        .map(|pointer| local_catalog_relative(home, &pointer))
+        .transpose()?
+        .flatten();
+    let original = format!("model-catalogs/{stem}.json");
+    let in_use = active.as_deref().is_some_and(|path| {
+        path == Path::new(&original)
+            || path.file_name().and_then(|name| name.to_str())
+                .and_then(|file| managed_catalog_digest(file, stem)).is_some()
+    });
+    // 网关的多开实例引用主目录同一份固定文件，刷新时必须继续在原路径原子发布。
+    let relative = if stem != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+        && in_use
+        && read_optional_bytes(&home.join(&original))?.as_deref() != Some(catalog.as_bytes())
+    {
+        let digest = format!("{:x}", sha2::Sha256::digest(catalog.as_bytes()));
+        let version = format!("model-catalogs/{stem}-context-{digest}.json");
+        if let Some(existing) = read_optional_bytes(&home.join(&version))? {
+            anyhow::ensure!(existing == catalog.as_bytes(), "已存在的版本化模型目录内容不匹配");
+        }
+        version
+    } else {
+        original
+    };
+    let pointer = managed_catalog_pointer(home, &relative, config)?;
+    write_catalog_file(changes, &home.join(relative), catalog.as_bytes())?;
+    Ok(pointer)
+}
+
+fn apply_model_catalog_to_config_with_live_policy_and_settings(
     home: &Path,
     profile: &RelayProfile,
     config_text: &str,
     allow_live_external_catalog: bool,
+    settings: Option<&BackendSettings>,
+    changes: &mut Vec<RelayFileChange>,
 ) -> anyhow::Result<String> {
-    let catalog_relative = format!(
-        "model-catalogs/{}.json",
-        sanitize_catalog_filename(&profile.id)
-    );
+    let stem = sanitize_catalog_filename(&profile.id);
+    let catalog_relative = format!("model-catalogs/{stem}.json");
     // 不用 canonicalize：它在 Windows 会引入 \\?\ 前缀；absolute 也能处理相对
     // CODEX_HOME，同时保持受管文件原来的位置和符号链接语义。
     let catalog_pointer = managed_catalog_pointer(home, &catalog_relative, config_text)?;
     let mut config_text = config_text.to_string();
-    if let Some(catalog_json) = crate::aggregate_catalog::build_catalog_for_profile(profile)? {
-        let catalog_path = home.join(&catalog_relative);
-        if let Some(parent) = catalog_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        validate_managed_model_catalog(&catalog_json)?;
-    crate::settings::atomic_write(&catalog_path, catalog_json.as_bytes())?;
+    if let Some(catalog_json) =
+        crate::aggregate_catalog::build_catalog_for_profile_with_settings(profile, settings)?
+    {
+        let pointer = publish_managed_catalog(home, &stem, &config_text, &catalog_json, changes)?;
         let mut doc = parse_toml_document(&config_text)?;
         // config.toml 没有 model 时补一个：优先取默认成员的模型（#2958）。
         // 目录按成员顺序输出，默认成员不一定排第一，直接取 first() 会落到别家的 cpx- 模型上。
@@ -5301,7 +6363,7 @@ fn apply_model_catalog_to_config_with_live_policy(
         {
             doc["model"] = toml_edit::value(default_model);
         }
-        doc["model_catalog_json"] = toml_edit::value(catalog_pointer);
+        doc["model_catalog_json"] = toml_edit::value(pointer);
         return Ok(normalize_optional_toml(doc));
     }
     let mut model_windows = parse_model_string_map(&profile.model_windows, "model_windows")?;
@@ -5372,8 +6434,17 @@ fn apply_model_catalog_to_config_with_live_policy(
     // Codex++ 管理的 catalog 必须随当前 profile 切换；否则前一个供应商的模型列表会残留。
     // 该固定文件名属于已知的其他管理器投影，不视为用户手写 catalog；
     // 切换到 Codex++ profile 时应接管，否则旧 catalog 会继续覆盖本 profile 的模型元数据。
-    if let Some(existing) = root_key_string(&config_text, "model_catalog_json") {
-        if existing != catalog_relative && existing != catalog_pointer {
+    let existing = root_key_string(&config_text, "model_catalog_json");
+    let own_catalog = existing.as_deref().is_some_and(|path| {
+        path == catalog_relative || path == catalog_pointer
+            || (is_codex_plus_managed_model_catalog(home, path)
+                && Path::new(path).file_name().and_then(|name| name.to_str())
+                    .and_then(|file| managed_catalog_digest(file, &stem)).is_some())
+    });
+    let own_catalog_exists = own_catalog
+        && existing.as_deref().is_some_and(|path| !model_catalog_pointer_file_missing(home, path));
+    if let Some(existing) = existing {
+        if !own_catalog {
             if is_codex_plus_managed_model_catalog(home, &existing)
                 || is_cc_switch_model_catalog(&existing)
             {
@@ -5404,26 +6475,26 @@ fn apply_model_catalog_to_config_with_live_policy(
                     return Ok(config_text.to_string());
                 }
                 if standard_responses
-                    && copy_standard_responses_catalog(
+                    && let Some(catalog) = standard_responses_catalog_copy(
                         home,
                         &existing,
-                        &catalog_relative,
                         &entries,
                         fallback,
                         lite_supported || profile.trust_upstream_catalog_lite,
                     )?
                 {
                     let mut doc = parse_toml_document(&config_text)?;
-                    doc["model_catalog_json"] = toml_edit::value(catalog_pointer);
+                    let pointer = publish_managed_catalog(home, &stem, &config_text, &catalog, changes)?;
+                    doc["model_catalog_json"] = toml_edit::value(pointer);
                     if provider_multi_agent == Some("v1") {
-                        gate_multi_agent_v2_for_v1(home, &mut doc);
+                        gate_multi_agent_v2_for_v1(home, &mut doc, changes)?;
                     }
                     return Ok(normalize_optional_toml(doc));
                 }
                 if provider_multi_agent == Some("v1") {
                     // 外部目录原样保留，但 v1 的闸门联动不能省（#2683）。
                     let mut doc = parse_toml_document(&config_text)?;
-                    gate_multi_agent_v2_for_v1(home, &mut doc);
+                    gate_multi_agent_v2_for_v1(home, &mut doc, changes)?;
                     return Ok(normalize_optional_toml(doc));
                 }
                 return Ok(config_text);
@@ -5444,22 +6515,22 @@ fn apply_model_catalog_to_config_with_live_policy(
         }
         let mut doc = parse_toml_document(&config_text)?;
         if standard_responses
-            && copy_standard_responses_catalog(
+            && let Some(catalog) = standard_responses_catalog_copy(
                 home,
                 &external_catalog,
-                &catalog_relative,
                 &entries,
                 fallback,
                 lite_supported || profile.trust_upstream_catalog_lite,
             )?
         {
-            doc["model_catalog_json"] = toml_edit::value(catalog_pointer);
+            let pointer = publish_managed_catalog(home, &stem, &config_text, &catalog, changes)?;
+            doc["model_catalog_json"] = toml_edit::value(pointer);
         } else {
             doc["model_catalog_json"] = toml_edit::value(external_catalog);
         }
         // 外部目录（含 copy 副本）路径同样执行 v1 闸门联动（#2683）。
         if provider_multi_agent == Some("v1") {
-            gate_multi_agent_v2_for_v1(home, &mut doc);
+            gate_multi_agent_v2_for_v1(home, &mut doc, changes)?;
         }
         return Ok(normalize_optional_toml(doc));
     }
@@ -5467,7 +6538,6 @@ fn apply_model_catalog_to_config_with_live_policy(
     // 托管 Responses 传输走 model_routes 时需要 catalog，与会话身份无关；
     // 纯平铺 model_list 且无窗口/元数据的仍保持"不生成"契约（无后缀不落盘，见既有测试）。
     // 上游不认 tool_search 时必须落 catalog 关掉该能力，否则 Codex 照发、整单 400。
-    let catalog_path = home.join(&catalog_relative);
     // 已经存在的托管 catalog 必须随当前模型列表重建：否则用户在供应商渠道里
     // 增删/重命名模型后，Codex 重启读到的仍是旧 catalog，选择器不刷新
     // （#2081）。「从没生成过 catalog 的平铺 model_list」保持不凭空创建。
@@ -5482,11 +6552,7 @@ fn apply_model_catalog_to_config_with_live_policy(
         .filter(|value| !value.is_empty())
         .collect::<HashSet<_>>()
         .len();
-    let existing_managed_catalog = catalog_path.exists()
-        && listed_models > 1
-        && root_key_string(&config_text, "model_catalog_json").is_some_and(|pointer| {
-            pointer == catalog_relative || pointer == catalog_pointer
-        });
+    let existing_managed_catalog = own_catalog_exists && listed_models > 1;
     // 供应商级 Multi-Agent 显式选择（#2683）：只认 v1/v2，其余值一律按 Auto 落回现有行为。
     // 提前到落盘判定之前计算：显式选择必须落 catalog，否则单模型无覆盖的
     // 「无后缀不落盘」契约会把声明静默吞掉，设置形同虚设。
@@ -5509,15 +6575,10 @@ fn apply_model_catalog_to_config_with_live_policy(
         && !existing_managed_catalog
     {
         let mut doc = parse_toml_document(&config_text)?;
-        if root_key_string(&config_text, "model_catalog_json")
-            .is_some_and(|pointer| pointer == catalog_relative || pointer == catalog_pointer)
-        {
+        if own_catalog {
             doc.remove("model_catalog_json");
         }
         return Ok(normalize_optional_toml(doc));
-    }
-    if let Some(parent) = catalog_path.parent() {
-        std::fs::create_dir_all(parent)?;
     }
     let top_level = TopLevelContextLimits::for_entries(&config_text, &entries);
     // Lite 线格式跟随上游能力：仅官方登录态 + ChatGPT 后端保留模板原值，
@@ -5525,12 +6586,7 @@ fn apply_model_catalog_to_config_with_live_policy(
     let catalog_json = crate::model_suffix::build_model_catalog_json_with_capabilities(
         &entries,
         fallback.or(top_level.fallback_window()),
-        |slug| {
-            model_metadata_override_for_slug(&model_metadata, slug)?
-                .get("codex_plus_template_slug")?
-                .as_str()
-                .map(crate::model_suffix::model_template_entry)
-        },
+        |slug| model_metadata_template(&model_metadata, slug),
         (!lite_supported).then_some(false),
         official_deepseek_responses,
         provider_multi_agent,
@@ -5551,10 +6607,9 @@ fn apply_model_catalog_to_config_with_live_policy(
         catalog_json
     };
     let catalog_json = fill_required_catalog_fields_json(&catalog_json)?;
-    validate_managed_model_catalog(&catalog_json)?;
-    crate::settings::atomic_write(&catalog_path, catalog_json.as_bytes())?;
+    let pointer = publish_managed_catalog(home, &stem, &config_text, &catalog_json, changes)?;
     let mut doc = parse_toml_document(&config_text)?;
-    doc["model_catalog_json"] = toml_edit::value(catalog_pointer);
+    doc["model_catalog_json"] = toml_edit::value(pointer);
     top_level.remove_folded_keys(&mut doc);
     // #2683 / #3486：供应商级选 v1 时始终压闸；生成的模型目录（含聚合网关与每模型覆盖）里存在
     // 声明 multi_agent_version = "v1" 的条目时，若 live/当前配置启用了 `[features] multi_agent_v2`
@@ -5564,7 +6619,7 @@ fn apply_model_catalog_to_config_with_live_policy(
         || (catalog_declares_multi_agent_v1(&catalog_json)
             && multi_agent_v2_gate_needed_for_catalog(home, &doc))
     {
-        gate_multi_agent_v2_for_v1(home, &mut doc);
+        gate_multi_agent_v2_for_v1(home, &mut doc, changes)?;
     }
     Ok(normalize_optional_toml(doc))
 }
@@ -5599,7 +6654,7 @@ fn multi_agent_v2_gate_needed_for_catalog(home: &Path, doc: &DocumentMut) -> boo
         }
         false
     }
-    if load_multi_agent_gate_stash(home).is_some() {
+    if multi_agent_gate_stash_path(home).exists() {
         return true;
     }
     if doc
@@ -5733,6 +6788,19 @@ fn model_metadata_has_entries(
         })
         .collect::<HashSet<_>>();
     metadata.keys().any(|slug| normalized_entry_slugs.contains(slug))
+}
+
+/// 网关逻辑名和传输别名都由元数据指定上游，不能把含斜杠的原生模型名当作路由拆分。
+pub(crate) fn model_metadata_template(
+    metadata: &serde_json::Map<String, Value>,
+    slug: &str,
+) -> Option<(Value, bool)> {
+    let fields = model_metadata_override_for_slug(metadata, slug)?;
+    if let Some(upstream) = fields.get("codex_plus_template_slug").and_then(Value::as_str) {
+        return Some(crate::model_suffix::model_template_entry(upstream));
+    }
+    let upstream = fields.get("codex_plus_instructions_slug")?.as_str()?;
+    Some(crate::model_suffix::routed_instructions_template(slug, upstream))
 }
 
 fn model_metadata_override_for_slug<'a>(
@@ -6057,7 +7125,7 @@ pub(crate) fn apply_model_metadata_overrides(
             if matches!(
                 key.as_str(),
                 "slug" | "context_window" | "max_context_window" | "auto_compact_token_limit"
-                | "codex_plus_fast_support" | "codex_plus_template_slug"
+                | "codex_plus_fast_support" | "codex_plus_template_slug" | "codex_plus_instructions_slug"
             ) {
                 continue;
             }
@@ -6385,14 +7453,13 @@ fn uses_official_deepseek_responses_for_config(profile: &RelayProfile, config_te
     uses_official_deepseek_responses(profile)
 }
 
-fn copy_standard_responses_catalog(
+fn standard_responses_catalog_copy(
     home: &Path,
     source: &str,
-    target_relative: &str,
     entries: &[crate::model_suffix::ModelCatalogEntry],
     fallback_window: Option<u64>,
     lite_supported: bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<String>> {
     let source_path = {
         let path = Path::new(source);
         if path.is_absolute() {
@@ -6402,13 +7469,13 @@ fn copy_standard_responses_catalog(
         }
     };
     let Ok(contents) = std::fs::read_to_string(source_path) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Ok(mut catalog) = serde_json::from_str::<Value>(&contents) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut changed = false;
     let configured_windows = entries
@@ -6447,17 +7514,9 @@ fn copy_standard_responses_catalog(
     fill_required_catalog_fields(&mut catalog);
     changed |= catalog != before_fill;
     if !changed {
-        return Ok(false);
+        return Ok(None);
     }
-
-    let target = home.join(target_relative);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let catalog = serde_json::to_string_pretty(&catalog)?;
-    validate_managed_model_catalog(&catalog)?;
-    crate::settings::atomic_write(&target, catalog.as_bytes())?;
-    Ok(true)
+    Ok(Some(serde_json::to_string_pretty(&catalog)?))
 }
 
 fn live_external_model_catalog(home: &Path) -> Option<String> {
@@ -6774,13 +7833,13 @@ fn normalize_optional_toml(doc: DocumentMut) -> String {
 }
 
 fn list_context_entries_for_table(doc: &DocumentMut, table_name: &str) -> Vec<CodexContextEntry> {
-    let Some(table) = doc.get(table_name).and_then(Item::as_table) else {
+    let Some(table) = doc.get(table_name).and_then(Item::as_table_like) else {
         return Vec::new();
     };
     table
         .iter()
         .filter_map(|(id, item)| {
-            let table = item.as_table()?;
+            let table = item.as_table_like()?;
             let body = table_body_to_string(table);
             Some(CodexContextEntry {
                 id: id.to_string(),
@@ -6794,7 +7853,7 @@ fn list_context_entries_for_table(doc: &DocumentMut, table_name: &str) -> Vec<Co
         .collect()
 }
 
-fn table_body_to_string(table: &Table) -> String {
+fn table_body_to_string(table: &dyn TableLike) -> String {
     let mut doc = DocumentMut::new();
     merge_toml_table_like(doc.as_table_mut(), table);
     normalize_optional_toml(doc)
@@ -6828,7 +7887,7 @@ fn context_entry_summary(body: &str) -> String {
         .collect()
 }
 
-fn context_entry_enabled(table: &Table) -> bool {
+pub(crate) fn context_entry_enabled(table: &dyn TableLike) -> bool {
     if table
         .get("enabled")
         .and_then(|value| value.as_bool())
@@ -7042,31 +8101,35 @@ fn sync_profile_mode_from_backfilled_live(profile: &mut RelayProfile) {
 /// live 是别的账号、没有登录或读不出来，照旧以快照为准。
 fn official_profile_auth_for_switch(home: &Path, auth_contents: &str) -> anyhow::Result<String> {
     let live = read_optional_text(&home.join("auth.json"));
-    let source = if auth_contents.trim().is_empty() {
-        live?
-    } else {
-        match live {
-            Ok(live)
-                if crate::native_auth::same_account(&live, auth_contents)
-                    && !login_was_refreshed_later(auth_contents, &live) =>
-            {
-                live
-            }
-            _ => auth_contents.to_string(),
+    if auth_contents.trim().is_empty() {
+        return remove_openai_api_key_from_auth_contents(&live?);
+    }
+    if let Ok(live) = live {
+        if crate::native_auth::same_account(&live, auth_contents)
+            && !login_was_refreshed_later(auth_contents, &live)
+        {
+            return remove_openai_api_key_from_auth_contents(&live);
         }
-    };
-    remove_openai_api_key_from_auth_contents(&source)
+        if let Some(mut snapshot) = parse_json_object(auth_contents)
+            && let Some(current) = parse_json_object(&live)
+        {
+            let original = snapshot.len();
+            crate::native_auth::preserve_custom_auth_fields(&mut snapshot, &current);
+            if snapshot.len() != original {
+                snapshot.remove("OPENAI_API_KEY");
+                return Ok(format!("{}\n", serde_json::to_string_pretty(&snapshot)?));
+            }
+        }
+    }
+    remove_openai_api_key_from_auth_contents(auth_contents)
 }
 
-/// 两份 auth.json 都带 `last_refresh` 且 `login` 的更晚（RFC 3339 的 UTC 时间戳按字面比较即可）。
+/// 统一按 RFC 3339 的实际时间比较，缺失、无法解析或相同时保留当前登录。
 fn login_was_refreshed_later(login: &str, than: &str) -> bool {
     let last_refresh = |contents: &str| {
-        serde_json::from_str::<Value>(contents)
-            .ok()?
-            .get("last_refresh")?
-            .as_str()
-            .map(|stamp| stamp.trim().to_string())
-            .filter(|stamp| !stamp.is_empty())
+        let auth = serde_json::from_str::<Value>(contents).ok()?;
+        let stamp = auth.get("last_refresh")?.as_str()?.trim();
+        time::OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339).ok()
     };
     match (last_refresh(login), last_refresh(than)) {
         (Some(login), Some(than)) => login > than,
@@ -7088,7 +8151,7 @@ fn login_was_refreshed_later(login: &str, than: &str) -> bool {
 /// `Some(contents)`：默认成员的 auth.json 快照（可能为空串，表示成员没有可用登录凭据，
 /// 此时要把 live 里残留的 ChatGPT 登录态清掉——否则用户关掉开关、或把默认成员换成
 /// API 供应商之后，Codex 里还挂着一个已经不参与聚合的账号）。
-type SyncedChatgptTokens = Option<String>;
+pub(crate) type SyncedChatgptTokens = Option<String>;
 
 fn auth_contents_with_proxy_key(
     home: &Path,
@@ -7143,42 +8206,34 @@ fn pure_api_auth_contents_with_live_login(
     profile: &RelayProfile,
 ) -> anyhow::Result<String> {
     let auth_contents = profile.auth_contents.as_str();
-    // 只有会话身份是 openai 的 profile 才保留 live 的 ChatGPT 登录态。
-    // 普通纯 API 供应商本就该清掉官方凭据（切换语义要求），无条件保留会破坏它。
-    if relay_session_provider_from_config(&profile.config_contents) != RelaySessionProvider::Openai {
-        return Ok(auth_contents.to_string());
-    }
     let live = read_optional_text(&home.join("auth.json"))?;
-    let Some(mut snapshot) = parse_json_object(auth_contents) else {
-        // 快照本身不是合法 JSON 对象：沿用旧的「快照为空白则视为无凭据」语义，
-        // 非空但损坏时报错，避免写入损坏内容。
-        if auth_contents.trim().is_empty() {
-            return Ok(auth_contents.to_string());
-        }
-        anyhow::bail!(
-            "供应商快照里的 auth.json 不是有效 JSON 对象，已停止切换以避免写入损坏内容"
-        );
+    let mut snapshot = if auth_contents.trim().is_empty() {
+        serde_json::Map::new()
+    } else {
+        parse_json_object(auth_contents)
+            .context("供应商快照里的 auth.json 不是有效 JSON 对象，已停止切换以避免写入损坏内容")?
     };
     let Some(live_object) = parse_json_object(&live) else {
         return Ok(auth_contents.to_string());
     };
 
-    // 登录态键：live 有就保留，避免把用户的 ChatGPT 登录凭据抹掉。
-    const LOGIN_STATE_KEYS: [&str; 2] = ["tokens", "auth_mode"];
+    let original = snapshot.len();
+    crate::native_auth::preserve_custom_auth_fields(&mut snapshot, &live_object);
+    // 普通纯 API 只保留用户自定义字段，openai 会话身份还要带上实时 ChatGPT 登录。
+    if relay_session_provider_from_config(&profile.config_contents) != RelaySessionProvider::Openai {
+        if snapshot.len() == original {
+            return Ok(auth_contents.to_string());
+        }
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&snapshot)?));
+    }
+
+    const LOGIN_STATE_KEYS: [&str; 3] = ["tokens", "auth_mode", "last_refresh"];
     for key in LOGIN_STATE_KEYS {
         if let Some(value) = live_object.get(key) {
             if !value.is_null() {
                 snapshot.insert(key.to_string(), value.clone());
             }
         }
-    }
-
-    // live 里本 profile 未声明的其它键也继承，保持与 Aggregate / Official 一致。
-    for (key, value) in &live_object {
-        if value.is_null() || snapshot.contains_key(key) {
-            continue;
-        }
-        snapshot.insert(key.clone(), value.clone());
     }
 
     // 保留真实 ChatGPT 登录态的同时并入 OPENAI_API_KEY 时，归一化 auth_mode="chatgpt" 与 last_refresh，
@@ -7292,20 +8347,17 @@ pub fn relay_profile_model(profile: &RelayProfile) -> String {
 
 /// 改 profile 的默认模型：`model` 字段和配置快照里的根键 `model =` 一起改。
 /// [`relay_profile_model`] 优先读快照，只改字段的话，读盘规范化时会把旧模型改回来、
-/// 再并回模型列表。快照为空时只改字段（规范化会按字段补全快照）；`model` 为空时去掉根键。
+/// 再并回模型列表。model 字段不落盘，原快照为空时也要创建根键。传入空值则去掉根键。
 pub fn set_relay_profile_model(profile: &mut RelayProfile, model: &str) -> anyhow::Result<()> {
     let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
     let slug = slug.trim().to_string();
-    profile.model = slug.clone();
-    if profile.config_contents.trim().is_empty() {
-        return Ok(());
-    }
     let mut doc = parse_toml_document(&profile.config_contents)?;
     if slug.is_empty() {
         doc.as_table_mut().remove("model");
     } else {
-        doc["model"] = toml_edit::value(slug);
+        doc["model"] = toml_edit::value(slug.as_str());
     }
+    profile.model = slug;
     profile.config_contents = normalize_optional_toml(doc);
     Ok(())
 }
@@ -7379,20 +8431,7 @@ pub fn relay_profile_base_url(profile: &RelayProfile) -> String {
     }
     let has_managed_proxy_config = is_managed_relay_transport(profile, &provider_base_url)
         || saved_proxy_endpoint_has_real_upstream(profile, &provider_base_url);
-    if profile.has_model_routes()
-        || profile.uses_no_auth()
-        || profile.uses_independent_proxy()
-        || profile.web_search_history_compat_enabled()
-        || profile.local_compaction_prompt_at_end_enabled()
-        || profile.request_compatibility_enabled()
-        || profile.rewrites_auto_review_model()
-        || profile.strips_image_generation_tool()
-        || profile.enables_pure_api_image_generation()
-        || profile.strips_responses_image_detail()
-        || profile.strips_responses_output_encrypted_content()
-        || profile.compression_requires_proxy()
-        || has_managed_proxy_config
-    {
+    if profile.requires_local_forwarding() || has_managed_proxy_config {
         if !profile.upstream_base_url.trim().is_empty() {
             return profile.upstream_base_url.trim().to_string();
         }
@@ -7627,23 +8666,27 @@ fn apply_pure_api_image_generation_header(provider: &mut Table, enabled: bool) {
     }
 }
 
-fn complete_relay_profile_config(profile: &RelayProfile) -> anyhow::Result<String> {
-    complete_relay_profile_config_with_proxy_port(
-        profile,
-        crate::protocol_proxy::protocol_proxy_port(),
-    )
-}
-
-fn complete_relay_profile_config_with_proxy_port(
+pub(crate) fn complete_relay_profile_config_with_proxy_port_and_settings(
     profile: &RelayProfile,
     proxy_port: u16,
+    settings: Option<&BackendSettings>,
 ) -> anyhow::Result<String> {
     validate_gateway_snapshot(profile)?;
     let mut doc = parse_toml_document(&profile.config_contents)?;
+    let loaded_settings;
+    let effective_settings = if profile.relay_mode == RelayMode::Aggregate {
+        match settings {
+            Some(settings) => Some(settings),
+            None => {
+                loaded_settings = SettingsStore::default().load().ok();
+                loaded_settings.as_ref()
+            }
+        }
+    } else {
+        settings
+    };
     let session_provider_id = if profile.relay_mode == RelayMode::Aggregate {
-        SettingsStore::default()
-            .load()
-            .ok()
+        effective_settings
             .and_then(|settings| {
                 settings
                     .active_aggregate_relay_profile()
@@ -7768,22 +8811,11 @@ fn complete_relay_profile_config_with_proxy_port(
         // 改成与「官方 + API」混合模式一致的形态：requires_openai_auth = true 让 Codex
         // 读取并显示 auth.json 里的账号登录态，请求仍由 experimental_bearer_token
         // （代理 Key）发往本地聚合代理。为 false 时 Codex 根本不看登录态，界面只显示 provider 名。
-        provider["requires_openai_auth"] =
-            toml_edit::value(aggregate_syncs_member_login(profile));
+        provider["requires_openai_auth"] = toml_edit::value(
+            aggregate_syncs_member_login_with_settings(profile, effective_settings),
+        );
     }
-    let provider_base_url = if profile.has_model_routes()
-        || profile.uses_no_auth()
-        || profile.uses_independent_proxy()
-        || profile.web_search_history_compat_enabled()
-        || profile.local_compaction_prompt_at_end_enabled()
-        || profile.request_compatibility_enabled()
-        || profile.rewrites_auto_review_model()
-        || profile.strips_image_generation_tool()
-        || profile.enables_pure_api_image_generation()
-        || profile.strips_responses_image_detail()
-        || profile.strips_responses_output_encrypted_content()
-        || profile.compression_requires_proxy()
-    {
+    let provider_base_url = if profile.requires_local_forwarding() {
         crate::protocol_proxy::local_responses_proxy_base_url(proxy_port)
     } else {
         codex_base_url_for_protocol(base_url.trim(), profile.protocol, proxy_port)
@@ -7815,6 +8847,13 @@ fn complete_relay_profile_config_with_proxy_port(
 }
 
 pub fn normalize_relay_profile_for_storage(profile: &mut RelayProfile) -> anyhow::Result<()> {
+    normalize_relay_profile_for_storage_with_settings(profile, None)
+}
+
+pub fn normalize_relay_profile_for_storage_with_settings(
+    profile: &mut RelayProfile,
+    settings: Option<&BackendSettings>,
+) -> anyhow::Result<()> {
     // 必须在把旧 auth / TOML 中的 Key 迁入 api_keys 之前校验。
     validate_gateway_snapshot(profile)?;
     if profile.relay_mode == crate::settings::RelayMode::Official
@@ -7942,7 +8981,11 @@ pub fn normalize_relay_profile_for_storage(profile: &mut RelayProfile) -> anyhow
         || profile.relay_mode == crate::settings::RelayMode::PureApi
         || profile.official_mix_api_key
     {
-        profile.config_contents = complete_relay_profile_config(profile)?;
+        profile.config_contents = complete_relay_profile_config_with_proxy_port_and_settings(
+            profile,
+            crate::protocol_proxy::protocol_proxy_port(),
+            settings,
+        )?;
     }
     // PureApi 的 provider token 用于请求鉴权；auth.json 继续保存 API Key，
     // 保持 API 登录态和旧版本兼容，不把它与 live OAuth 凭据混合。
@@ -7983,7 +9026,10 @@ fn remove_openai_api_key_from_auth_contents(auth_contents: &str) -> anyhow::Resu
     let Some(object) = value.as_object_mut() else {
         anyhow::bail!("auth.json 必须是 JSON 对象");
     };
-    object.remove("OPENAI_API_KEY");
+    if object.remove("OPENAI_API_KEY").is_none() && !object.is_empty() {
+        // 官方登录无需清理时按原文透传，避免在每次同步时因格式不同而重写登录文件。
+        return Ok(auth_contents.to_string());
+    }
     if object.is_empty() {
         return Ok(String::new());
     }
@@ -8227,7 +9273,7 @@ fn read_optional_text(path: &Path) -> anyhow::Result<String> {
             let backup_result = if backup.exists() {
                 Ok(())
             } else {
-                std::fs::write(&backup, &bytes)
+                crate::settings::atomic_write_secret(&backup, &bytes)
             };
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "relay_config.non_utf8_config",
@@ -8249,7 +9295,7 @@ fn read_optional_text(path: &Path) -> anyhow::Result<String> {
     }
 }
 
-fn read_optional_bytes(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+pub(crate) fn read_optional_bytes(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -8259,7 +9305,7 @@ fn read_optional_bytes(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
 
 fn restore_optional_file(path: &Path, contents: Option<&[u8]>) -> anyhow::Result<()> {
     match contents {
-        Some(contents) => crate::settings::atomic_write(path, contents),
+        Some(contents) => crate::settings::atomic_write_secret(path, contents),
         None => match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -8290,15 +9336,56 @@ pub fn create_live_backup(
         return Ok(None);
     }
 
-    let backup_dir = home
-        .join("backups")
-        .join(format!("codex-plus-live-{}", timestamp_millis()));
-    std::fs::create_dir_all(&backup_dir)?;
+    let backups_root = home.join("backups");
+    std::fs::create_dir_all(&backups_root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&backups_root, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let base_name = format!("codex-plus-live-{}", timestamp_millis());
+    let mut backup_dir = None;
+    for suffix in 0usize..1000 {
+        let name = if suffix == 0 {
+            base_name.clone()
+        } else {
+            format!("{base_name}-{suffix}")
+        };
+        let candidate = backups_root.join(name);
+        match crate::paths::create_private_dir(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700))?;
+                }
+                backup_dir = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let backup_dir = match backup_dir {
+        Some(dir) => dir,
+        None => {
+            let candidate = backups_root.join(format!("{base_name}-{}", uuid::Uuid::new_v4().simple()));
+            crate::paths::create_private_dir(&candidate)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700))?;
+            }
+            candidate
+        }
+    };
+
     if let Some(config) = config {
-        std::fs::write(backup_dir.join("config.toml"), config)?;
+        crate::settings::atomic_write_secret(&backup_dir.join("config.toml"), config)?;
     }
     if let Some(auth) = auth {
-        std::fs::write(backup_dir.join("auth.json"), auth)?;
+        crate::settings::atomic_write_secret(&backup_dir.join("auth.json"), auth)?;
     }
     Ok(Some(backup_dir.to_string_lossy().to_string()))
 }
@@ -8317,38 +9404,193 @@ fn ensure_trailing_newline(mut contents: String) -> String {
     contents
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct TomlScannerState {
+    multiline_quote: Option<char>,
+    bracket_depth: usize,
+    brace_depth: usize,
+}
+
+impl TomlScannerState {
+    fn is_top_level(&self) -> bool {
+        self.multiline_quote.is_none() && self.bracket_depth == 0 && self.brace_depth == 0
+    }
+
+    fn advance_line(&mut self, line: &str) {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if let Some(quote) = self.multiline_quote {
+                if quote == '"' && bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote as u8
+                    && i + 2 < bytes.len()
+                    && bytes[i + 1] == quote as u8
+                    && bytes[i + 2] == quote as u8
+                {
+                    let mut count = 3;
+                    while count < 5 && i + count < bytes.len() && bytes[i + count] == quote as u8 {
+                        count += 1;
+                    }
+                    i += count;
+                    self.multiline_quote = None;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+
+            match bytes[i] {
+                b'#' => break,
+                b'"' => {
+                    if i + 2 < bytes.len() && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                        self.multiline_quote = Some('"');
+                        i += 3;
+                    } else {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' {
+                                i += 2;
+                            } else if bytes[i] == b'"' {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                b'\'' => {
+                    if i + 2 < bytes.len() && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\'' {
+                        self.multiline_quote = Some('\'');
+                        i += 3;
+                    } else {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\'' {
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                b'[' => {
+                    self.bracket_depth += 1;
+                    i += 1;
+                }
+                b']' => {
+                    self.bracket_depth = self.bracket_depth.saturating_sub(1);
+                    i += 1;
+                }
+                b'{' => {
+                    self.brace_depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    self.brace_depth = self.brace_depth.saturating_sub(1);
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+    }
+}
+
+fn parse_toml_table_header_root(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    if let Ok(doc) = format!("{trimmed}\n").parse::<DocumentMut>()
+        && let Some((root_key, _)) = doc.iter().next()
+    {
+        return Some(root_key.to_string());
+    }
+    let inner = trimmed
+        .strip_prefix("[[")
+        .or_else(|| trimmed.strip_prefix('['))?
+        .trim_start();
+    let end = inner
+        .find(|ch: char| ch == '.' || ch == ']' || ch.is_whitespace())
+        .unwrap_or(inner.len());
+    let first = inner[..end].trim().trim_matches('"').trim_matches('\'');
+    (!first.is_empty()).then(|| first.to_string())
+}
+
 fn move_model_providers_before_profiles(contents: &str) -> String {
     let lines = contents.lines().collect::<Vec<_>>();
-    let Some(provider_start) = lines
+    if lines.is_empty() {
+        return ensure_trailing_newline(contents.to_string());
+    }
+    let mut sections: Vec<(Option<String>, usize, usize)> = Vec::new();
+    let mut current_root: Option<String> = None;
+    let mut current_start: usize = 0;
+    let mut state = TomlScannerState::default();
+
+    for (idx, line) in lines.iter().enumerate() {
+        if state.is_top_level()
+            && let Some(root_key) = parse_toml_table_header_root(line)
+        {
+            if idx > current_start {
+                sections.push((current_root.take(), current_start, idx));
+            }
+            current_root = Some(root_key);
+            current_start = idx;
+            continue;
+        }
+        state.advance_line(line);
+    }
+    if current_start < lines.len() {
+        sections.push((current_root, current_start, lines.len()));
+    }
+
+    let Some(first_profile_idx) = sections
         .iter()
-        .position(|line| line.trim_start().starts_with("[model_providers."))
+        .position(|(root, _, _)| root.as_deref() == Some("profiles"))
     else {
         return ensure_trailing_newline(contents.to_string());
     };
-    let provider_end = lines[provider_start + 1..]
+    let has_later_provider = sections[first_profile_idx + 1..]
         .iter()
-        .position(|line| line.trim_start().starts_with('['))
-        .map(|offset| provider_start + 1 + offset)
-        .unwrap_or(lines.len());
-    let Some(profile_start) = lines
-        .iter()
-        .position(|line| line.trim_start().starts_with("[profiles."))
-    else {
-        return ensure_trailing_newline(contents.to_string());
-    };
-    if provider_start < profile_start {
+        .any(|(root, _, _)| root.as_deref() == Some("model_providers"));
+    if !has_later_provider {
         return ensure_trailing_newline(contents.to_string());
     }
 
-    let mut output = Vec::with_capacity(lines.len());
-    output.extend_from_slice(&lines[..profile_start]);
-    output.extend_from_slice(&lines[provider_start..provider_end]);
-    if output.last().is_some_and(|line| !line.trim().is_empty()) {
-        output.push("");
+    let mut output = Vec::with_capacity(lines.len() + 2);
+    fn append_section<'a>(output: &mut Vec<&'a str>, slice: &[&'a str]) {
+        if !output.is_empty()
+            && output.last().is_some_and(|line| !line.trim().is_empty())
+            && slice.first().is_some_and(|line| !line.trim().is_empty())
+        {
+            output.push("");
+        }
+        output.extend_from_slice(slice);
     }
-    output.extend_from_slice(&lines[profile_start..provider_start]);
-    output.extend_from_slice(&lines[provider_end..]);
-    ensure_trailing_newline(output.join("\n"))
+
+    for &(_, start, end) in &sections[..first_profile_idx] {
+        append_section(&mut output, &lines[start..end]);
+    }
+    for (root, start, end) in &sections[first_profile_idx + 1..] {
+        if root.as_deref() == Some("model_providers") {
+            append_section(&mut output, &lines[*start..*end]);
+        }
+    }
+    for (offset, (root, start, end)) in sections[first_profile_idx..].iter().enumerate() {
+        if offset > 0 && root.as_deref() == Some("model_providers") {
+            continue;
+        }
+        append_section(&mut output, &lines[*start..*end]);
+    }
+
+    let reordered = ensure_trailing_newline(output.join("\n"));
+    if parse_toml_document(contents).is_ok() && parse_toml_document(&reordered).is_err() {
+        return ensure_trailing_newline(contents.to_string());
+    }
+    reordered
 }
 
 fn auth_json_chatgpt_account_label(path: &Path) -> Option<Option<String>> {
@@ -8475,6 +9717,46 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("config.toml"));
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), "model = \"external\"\n");
         assert!(!auth_path.exists());
+    }
+
+    #[test]
+    fn relay_rollback_compares_the_final_repair_and_keeps_recovery_data_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = home.join("config.toml");
+        let auth = home.join("auth.json");
+        std::fs::write(&config, "model = 'original'\n").unwrap();
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (model_provider TEXT);
+            INSERT INTO threads VALUES ('codex_plus_managed');",
+        )
+        .unwrap();
+        let mut applied = write_codex_live_atomic(
+            home,
+            Some("model = 'intermediate'\n"),
+            Some(br#"{"marker":"private-fixture"}"#),
+        )
+        .unwrap();
+        let intermediate = std::fs::read(&config).unwrap();
+        assert!(
+            repair_managed_session_provider_in_home(
+                home,
+                ManagedSessionProviderScan::IndexOnly,
+                Some(&mut applied.changes),
+            )
+            .unwrap()
+        );
+        assert_ne!(std::fs::read(&config).unwrap(), intermediate);
+        assert_eq!(applied.changes.len(), 2);
+        assert!(serde_json::to_value(&applied).unwrap().get("changes").is_none());
+        assert!(!format!("{applied:?}").contains("private-fixture"));
+        let backup = PathBuf::from(applied.backup_path.as_ref().unwrap());
+        std::fs::write(&config, &intermediate).unwrap();
+        assert!(applied.rollback_live().is_err());
+        assert_eq!(std::fs::read(config).unwrap(), intermediate);
+        assert!(!auth.exists());
+        assert!(backup.is_dir());
     }
 
     #[test]
@@ -9848,10 +11130,71 @@ command = \"pwsh -File end.ps1\"
     }
 
     #[test]
+    fn official_reference_applies_only_the_linked_login_and_rejects_a_missing_reference() {
+        use crate::gateway::store::{GatewayPathTestScope, GatewayProvider, GatewayStore};
+
+        let temp = tempfile::tempdir().unwrap();
+        let _scope = GatewayPathTestScope::new(temp.path());
+        let home = temp.path().join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let auth_path = home.join("auth.json");
+        let previous = json!({
+            "tokens": {"account_id": "desktop", "access_token": "first"},
+            "OPENAI_API_KEY": "previous", "desktop_extra": {"keep": true}
+        });
+        std::fs::write(&auth_path, previous.to_string()).unwrap();
+        let linked = json!({
+            "auth_mode": "chatgpt",
+            "tokens": {"account_id":"linked", "access_token":"second", "refresh_token":"new"},
+            "codex_plus_gateway": true, "pool_extra": true
+        });
+        let provider = RelayProfile {
+            id: "linked-id".into(),
+            name: "Linked".into(),
+            relay_mode: RelayMode::Official,
+            auth_contents: linked.to_string(),
+            ..RelayProfile::default()
+        };
+        GatewayStore::default().update(|gateway| {
+            gateway.providers.push(GatewayProvider::new(provider, "login:chatgpt"));
+            Ok(())
+        }).unwrap();
+        let mut profile = RelayProfile {
+            id: "official".into(),
+            relay_mode: RelayMode::Official,
+            official_account_ref: "linked-id".into(),
+            ..RelayProfile::default()
+        };
+        apply_relay_profile_with_preservation(&home, &profile, "", 57321, false).unwrap();
+        let written = std::fs::read(&auth_path).unwrap();
+        let applied: Value = serde_json::from_slice(&written).unwrap();
+        assert_eq!(applied["tokens"], linked["tokens"]);
+        assert_eq!(applied["desktop_extra"], previous["desktop_extra"]);
+        assert!(applied.get("OPENAI_API_KEY").is_none());
+        assert!(applied.get("codex_plus_gateway").is_none());
+        assert!(applied.get("pool_extra").is_none());
+        let resolved = resolve_relay_profile_for_apply(&profile).unwrap();
+        std::fs::write(&auth_path, previous.to_string()).unwrap();
+        assert!(verify_referenced_login(&home, &resolved, None).is_err());
+        std::fs::write(&auth_path, &written).unwrap();
+        GatewayStore::default().update(|gateway| {
+            assert!(gateway.set_credential_auth("linked-id", previous.to_string()));
+            Ok(())
+        }).unwrap();
+        assert!(verify_referenced_login(&home, &resolved, None).is_err());
+        profile.official_account_ref = "removed".into();
+        let error = apply_relay_profile_with_preservation(&home, &profile, "", 57321, false).unwrap_err();
+        assert!(error.to_string().contains("重新选择账号"));
+        assert_eq!(std::fs::read(&auth_path).unwrap(), written);
+    }
+
+    #[test]
     fn pure_api_openai_identity_normalizes_chatgpt_auth_mode_and_last_refresh() {
         let temp = tempfile::tempdir().unwrap();
         let live_auth = json!({
             "auth_mode": "apikey",
+            "OPENAI_API_KEY": "old-provider",
+            "desktop_extra": 1,
             "tokens": {
                 "account_id": "acct-live",
                 "access_token": "eyJhbGciOiJub25lIn0.eyJpYXQiOjE3OTM3NTA0MDB9.sig",
@@ -9878,6 +11221,15 @@ command = \"pwsh -File end.ps1\"
         assert_eq!(parsed["auth_mode"], "chatgpt");
         assert_eq!(parsed["last_refresh"], "2026-11-04T00:00:00.000Z");
         assert_eq!(parsed["tokens"]["account_id"], "acct-live");
+        for contents in ["", "  ", "{}"] {
+            let mut missing = profile.clone();
+            missing.auth_contents = contents.into();
+            let merged = pure_api_auth_contents_with_live_login(temp.path(), &missing).unwrap();
+            let parsed: Value = serde_json::from_str(&merged).unwrap();
+            assert!(parsed.get("OPENAI_API_KEY").is_none());
+            assert_eq!(parsed["desktop_extra"], 1);
+            assert_eq!(parsed["tokens"], live_auth["tokens"]);
+        }
     }
 }
 
@@ -9951,16 +11303,99 @@ fn upsert_model_provider_config_with_session_provider(
 }
 
 fn remove_root_key(contents: &str, key: &str) -> String {
+    if let Some(updated) = remove_root_key_with_toml_edit(contents, key) {
+        return updated;
+    }
+    remove_root_key_line_fallback(contents, key)
+}
+
+fn remove_root_key_with_toml_edit(contents: &str, key: &str) -> Option<String> {
+    let stripped = contents.trim_start_matches('\u{feff}');
+    if stripped.trim().is_empty() {
+        return Some(contents.to_string());
+    }
+    let im_doc = toml_edit::ImDocument::parse(stripped).ok()?;
+    let Some(item) = im_doc.get(key) else {
+        return Some(contents.to_string());
+    };
+    if item.is_value()
+        && let (Some(key_span), Some(val_span)) = (
+            im_doc.as_table().key(key).and_then(|k| k.span()),
+            item.span(),
+        )
+    {
+        let bytes = stripped.as_bytes();
+        let mut line_start = key_span.start;
+        while line_start > 0 && matches!(bytes[line_start - 1], b' ' | b'\t') {
+            line_start -= 1;
+        }
+        let starts_at_line = line_start == 0 || bytes[line_start - 1] == b'\n';
+
+        let mut line_end = val_span.end;
+        while line_end < bytes.len() && matches!(bytes[line_end], b' ' | b'\t') {
+            line_end += 1;
+        }
+        if line_end < bytes.len() && bytes[line_end] == b'#' {
+            while line_end < bytes.len() && !matches!(bytes[line_end], b'\r' | b'\n') {
+                line_end += 1;
+            }
+        }
+        let ends_at_line = if line_end >= bytes.len() {
+            true
+        } else if bytes[line_end] == b'\r'
+            && line_end + 1 < bytes.len()
+            && bytes[line_end + 1] == b'\n'
+        {
+            line_end += 2;
+            true
+        } else if bytes[line_end] == b'\n' {
+            line_end += 1;
+            true
+        } else {
+            false
+        };
+
+        if starts_at_line && ends_at_line {
+            let candidate = format!("{}{}", &stripped[..line_start], &stripped[line_end..]);
+            if toml_edit::ImDocument::parse(candidate.as_str())
+                .is_ok_and(|updated| !updated.contains_key(key))
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    let mut doc = parse_toml_document(stripped).ok()?;
+    doc.as_table_mut().remove(key);
+    Some(doc.to_string())
+}
+
+fn remove_root_key_line_fallback(contents: &str, key: &str) -> String {
     let mut lines = Vec::new();
     let mut in_root = true;
+    let mut skipping_key = false;
+    let mut state = TomlScannerState::default();
     for line in contents.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('[') {
-            in_root = false;
-        }
-        if in_root && root_line_key(line) == Some(key) {
+        if skipping_key {
+            state.advance_line(line);
+            if state.is_top_level() {
+                skipping_key = false;
+            }
             continue;
         }
+        let trimmed = line.trim_start();
+        if state.is_top_level() && trimmed.starts_with('[') {
+            in_root = false;
+            lines.push(line.to_string());
+            continue;
+        }
+        if in_root && state.is_top_level() && root_line_key(line) == Some(key) {
+            state.advance_line(line);
+            if !state.is_top_level() {
+                skipping_key = true;
+            }
+            continue;
+        }
+        state.advance_line(line);
         lines.push(line.to_string());
     }
     lines.join("\n")
@@ -9989,17 +11424,52 @@ fn table_values(contents: &str, table: &str) -> Option<std::collections::HashMap
     in_table.then_some(values)
 }
 
+fn strip_inline_toml_comment(value: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in value.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return value[..idx].trim_end(),
+                _ => {}
+            }
+        }
+    }
+    value.trim_end()
+}
+
 fn unquote_toml_string(value: &str) -> String {
-    let value = value.trim();
-    value
+    let trimmed = value.trim();
+    if let Ok(doc) = format!("v = {trimmed}\n").parse::<DocumentMut>()
+        && let Some(parsed) = doc.get("v").and_then(Item::as_str)
+    {
+        return parsed.to_string();
+    }
+    let cleaned = strip_inline_toml_comment(trimmed).trim();
+    cleaned
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
         .or_else(|| {
-            value
+            cleaned
                 .strip_prefix('\'')
                 .and_then(|value| value.strip_suffix('\''))
         })
-        .unwrap_or(value)
+        .unwrap_or(cleaned)
         .to_string()
 }
 
@@ -10008,7 +11478,15 @@ fn root_line_key(line: &str) -> Option<&str> {
     if trimmed.starts_with('#') || trimmed.starts_with('[') {
         return None;
     }
-    trimmed.split_once('=').map(|(key, _)| key.trim())
+    let raw_key = trimmed.split_once('=')?.0.trim();
+    if let Some(unquoted) = raw_key
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| raw_key.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+    {
+        return Some(unquoted);
+    }
+    Some(raw_key)
 }
 
 #[cfg(test)]
@@ -10233,5 +11711,283 @@ command = "/opt/codex/cua"
         );
         assert_eq!(mcp_arg_local_path_text("file:///C:/a%20b/x.mjs"), None);
         assert_eq!(mcp_arg_local_path_text("--import").as_deref(), Some("--import"));
+    }
+}
+
+#[cfg(test)]
+mod architectural_hardening_tests {
+    use super::*;
+    use crate::settings::{
+        AggregateRelayMember, AggregateRelayProfile, AggregateRelayStrategy, BackendSettings,
+        RelayMode, RelayProfile, RelaySessionProvider,
+    };
+
+    #[test]
+    fn native_auth_write_guard_is_reentrant_on_same_thread_and_blocks_other_threads() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex-home");
+        let other_home = temp.path().join("other-home");
+
+        let outer = native_auth_write_guard(&home).unwrap();
+        // 同线程嵌套重入（含 `.` 别名路径）绝不自死锁。
+        let inner = native_auth_write_guard(&home.join(".")).unwrap();
+
+        // 另一个 home 不受当前锁阻塞。
+        let other_guard = native_auth_write_guard(&other_home).unwrap();
+        drop(other_guard);
+
+        // 底层 fs2 文件锁处于持有状态，外部句柄 try_lock_exclusive 应检测到竞争。
+        let probe = open_config_lock_file(&canonical_config_lock_key(&home).join(CONFIG_WRITE_LOCK_FILE))
+            .unwrap();
+        assert!(FileExt::try_lock_exclusive(&probe).is_err());
+
+        // 另一个线程获取同一 home 锁必须等待最外层释放。
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let worker_home = home.clone();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let _worker_guard = native_auth_write_guard(&worker_home).unwrap();
+            acquired_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(acquired_rx.recv_timeout(std::time::Duration::from_millis(60)).is_err());
+
+        // 仅释放内层守卫，锁仍被外层持有，工作线程不得提前获得锁。
+        drop(inner);
+        assert!(acquired_rx.recv_timeout(std::time::Duration::from_millis(60)).is_err());
+
+        // 释放最外层守卫后，工作线程顺利获得锁并退出，之后 probe 也可重新加锁。
+        drop(outer);
+        acquired_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+
+        FileExt::try_lock_exclusive(&probe).unwrap();
+        let _ = FileExt::unlock(&probe);
+    }
+
+    #[test]
+    fn with_settings_helpers_use_in_memory_settings_instead_of_default_disk_settings() {
+        let official_auth = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"acc-mem","refresh_token":"ref-mem","account_id":"acct-mem-01"}}"#;
+        let member = RelayProfile {
+            id: "member-official".to_string(),
+            name: "官方成员".to_string(),
+            model: "gpt-5.6-sol".to_string(),
+            relay_mode: RelayMode::Official,
+            auth_contents: official_auth.to_string(),
+            ..RelayProfile::default()
+        };
+        let memory_member = RelayProfile {
+            id: "member-mem".to_string(),
+            name: "记忆成员".to_string(),
+            model: "deepseek-chat".to_string(),
+            base_url: "https://mem.example/v1".to_string(),
+            api_key: "sk-mem".to_string(),
+            relay_mode: RelayMode::PureApi,
+            ..RelayProfile::default()
+        };
+        let aggregate_profile = RelayProfile {
+            id: "agg-in-mem".to_string(),
+            name: "内存聚合".to_string(),
+            relay_mode: RelayMode::Aggregate,
+            base_url: "http://127.0.0.1:57321/v1".to_string(),
+            api_key: "sk-agg-proxy".to_string(),
+            ..RelayProfile::default()
+        };
+        let mut settings = BackendSettings::default();
+        settings.active_relay_id = "agg-in-mem".to_string();
+        settings.active_aggregate_relay_id = "agg-in-mem".to_string();
+        settings.relay_profiles = vec![member, memory_member, aggregate_profile.clone()];
+        settings.aggregate_relay_profiles = vec![AggregateRelayProfile {
+            id: "agg-in-mem".to_string(),
+            name: "内存聚合".to_string(),
+            session_provider: RelaySessionProvider::Openai,
+            model_aggregation_enabled: true,
+            sync_default_member_login: true,
+            auto_review_relay_id: String::new(),
+            memory_relay_id: "member-mem".to_string(),
+            memory_extract_model: "deepseek-chat".to_string(),
+            memory_consolidation_model: "deepseek-chat".to_string(),
+            title_relay_id: String::new(),
+            title_model: String::new(),
+            strategy: AggregateRelayStrategy::Failover,
+            members: vec![
+                AggregateRelayMember {
+                    relay_id: "member-official".to_string(),
+                    weight: 1,
+                },
+                AggregateRelayMember {
+                    relay_id: "member-mem".to_string(),
+                    weight: 1,
+                },
+            ],
+            routes: Vec::new(),
+            default_relay_id: "member-official".to_string(),
+        }];
+
+        // 1. resolve_synced_chatgpt_tokens_with_settings 直接命中内存设置中的官方默认成员。
+        let synced = resolve_synced_chatgpt_tokens_with_settings(&aggregate_profile, Some(&settings));
+        assert_eq!(synced.as_deref(), Some(official_auth));
+
+        // 2. apply_aggregate_memory_models_to_config_text_with_settings 注入托管记忆模型。
+        let with_memory = apply_aggregate_memory_models_to_config_text_with_settings(
+            &aggregate_profile,
+            "model = \"gpt-5.6-sol\"\n",
+            Some(&settings),
+        )
+        .unwrap();
+        assert!(
+            with_memory.contains(crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL),
+            "{with_memory}"
+        );
+        assert!(
+            with_memory.contains(crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL),
+            "{with_memory}"
+        );
+
+        // 3. complete_relay_profile_config_with_proxy_port_and_settings 读取内存聚合的
+        //    session_provider = openai 与 requires_openai_auth = true。
+        let completed = complete_relay_profile_config_with_proxy_port_and_settings(
+            &aggregate_profile,
+            57321,
+            Some(&settings),
+        )
+        .unwrap();
+        assert!(completed.contains("model_provider = \"openai\""), "{completed}");
+        assert!(completed.contains("requires_openai_auth = true"), "{completed}");
+
+        // 4. 整条 apply_relay_profile_to_home_with_switch_rules_and_settings 链路也完全
+        //    基于传入的内存设置写入目录、记忆模型与同步登录。
+        let home = tempfile::tempdir().unwrap();
+        apply_relay_profile_to_home_with_switch_rules_and_settings(
+            home.path(),
+            &aggregate_profile,
+            "",
+            57321,
+            Some(&settings),
+        )
+        .unwrap();
+        let live_config = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+        assert!(live_config.contains("model_catalog_json"), "{live_config}");
+        assert!(live_config.contains("cpx-memory/extract"), "{live_config}");
+        let live_auth = std::fs::read_to_string(home.path().join("auth.json")).unwrap();
+        assert!(live_auth.contains("acct-mem-01"), "{live_auth}");
+    }
+
+    #[test]
+    fn remove_root_key_handles_multiline_strings_arrays_and_malformed_fallback() {
+        // 多行基本字符串 + 保留注释与 [profiles.*] 里的同名键。
+        let multiline_str = concat!(
+            "# keep header comment\n",
+            "model_catalog_json = \"\"\"\n",
+            "/tmp/line1\n",
+            "[not_a_table]\n",
+            "\"\"\"\n",
+            "keep_root = \"yes\"\n",
+            "\n",
+            "[profiles.work]\n",
+            "model_catalog_json = \"profile-keep\"\n",
+        );
+        let removed = remove_root_key(multiline_str, "model_catalog_json");
+        assert!(parse_toml_document(&removed).is_ok(), "{removed}");
+        assert!(removed.contains("# keep header comment"), "{removed}");
+        assert!(removed.contains("keep_root = \"yes\""), "{removed}");
+        assert!(!removed.contains("/tmp/line1"), "{removed}");
+        assert!(removed.contains("model_catalog_json = \"profile-keep\""), "{removed}");
+
+        // 多行数组内含 `[not_a_table]` 也不影响移除后续根键，且移除数组本身会清除所有续行。
+        let multiline_array = concat!(
+            "tags = [\n",
+            "  \"[not_a_table]\",\n",
+            "  \"two\",\n",
+            "]\n",
+            "model = \"gpt-5\"\n",
+        );
+        let removed_model = remove_root_key(multiline_array, "model");
+        assert!(parse_toml_document(&removed_model).is_ok(), "{removed_model}");
+        assert!(!removed_model.contains("model ="), "{removed_model}");
+        assert!(removed_model.contains("\"[not_a_table]\""), "{removed_model}");
+
+        let removed_tags = remove_root_key(multiline_array, "tags");
+        assert!(parse_toml_document(&removed_tags).is_ok(), "{removed_tags}");
+        assert!(!removed_tags.contains("tags"), "{removed_tags}");
+        assert!(!removed_tags.contains("not_a_table"), "{removed_tags}");
+        assert!(removed_tags.contains("model = \"gpt-5\""), "{removed_tags}");
+
+        // 损坏 TOML 回落到增强行扫描器时同样完整移除多行数组根键。
+        let malformed = concat!(
+            "tags = [\n",
+            "  \"a\",\n",
+            "  \"b\",\n",
+            "]\n",
+            "broken = [unclosed\n",
+            "keep = \"ok\"\n",
+        );
+        let fallback = remove_root_key(malformed, "tags");
+        assert!(!fallback.contains("tags"), "{fallback}");
+        assert!(!fallback.contains("\"a\""), "{fallback}");
+        assert!(fallback.contains("keep = \"ok\""), "{fallback}");
+    }
+
+    #[test]
+    fn move_model_providers_before_profiles_preserves_multiline_values_and_subtables() {
+        let input = concat!(
+            "# top comment\n",
+            "model = \"gpt-5\"\n",
+            "\n",
+            "[profiles.work]\n",
+            "prompt = \"\"\"\n",
+            "[model_providers.fake]\n",
+            "not a real header\n",
+            "\"\"\"\n",
+            "model = \"gpt-5-mini\"\n",
+            "\n",
+            "[model_providers.custom]\n",
+            "name = \"custom\"\n",
+            "note = \"\"\"\n",
+            "[profiles.fake]\n",
+            "still inside note\n",
+            "\"\"\"\n",
+            "base_url = \"https://relay.example/v1\"\n",
+            "\n",
+            "[model_providers.custom.http_headers]\n",
+            "x-custom = \"1\"\n",
+            "\n",
+            "[model_providers.codex_plus_managed]\n",
+            "name = \"managed\"\n",
+            "\n",
+            "[features]\n",
+            "goals = true\n",
+        );
+        let reordered = move_model_providers_before_profiles(input);
+        let doc = parse_toml_document(&reordered).expect("重排后仍必须是合法 TOML");
+        assert_eq!(
+            doc["profiles"]["work"]["prompt"].as_str().unwrap(),
+            "[model_providers.fake]\nnot a real header\n"
+        );
+        assert_eq!(
+            doc["model_providers"]["custom"]["note"].as_str().unwrap(),
+            "[profiles.fake]\nstill inside note\n"
+        );
+        assert_eq!(
+            doc["model_providers"]["custom"]["http_headers"]["x-custom"]
+                .as_str()
+                .unwrap(),
+            "1"
+        );
+        let custom_pos = reordered.find("[model_providers.custom]").unwrap();
+        let headers_pos = reordered
+            .find("[model_providers.custom.http_headers]")
+            .unwrap();
+        let managed_pos = reordered
+            .find("[model_providers.codex_plus_managed]")
+            .unwrap();
+        let profile_pos = reordered.find("[profiles.work]").unwrap();
+        let features_pos = reordered.find("[features]").unwrap();
+        assert!(custom_pos < profile_pos, "{reordered}");
+        assert!(headers_pos < profile_pos, "{reordered}");
+        assert!(managed_pos < profile_pos, "{reordered}");
+        assert!(profile_pos < features_pos, "{reordered}");
+        assert!(reordered.contains("# top comment"), "{reordered}");
     }
 }

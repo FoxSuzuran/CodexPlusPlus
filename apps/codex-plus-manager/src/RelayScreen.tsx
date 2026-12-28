@@ -40,7 +40,7 @@ import { Button } from "@/components/ui/button";
 import { Avatar, Switch, makeRun, type Run } from "./gateway-ui";
 import { useGatewayPayload } from "./hub-shared";
 import { publishGatewayPayload, refreshGateway } from "./gateway-store";
-import { importCandidates, isDirectProxy, type GatewayResult, type ProviderDraft } from "./gateway-model";
+import { importCandidates, isDirectProxy, parseMaxOutputTokens, providerRelayOptions, type GatewayResult, type ProviderDraft } from "./gateway-model";
 import { entriesForPage } from "./provider-owner";
 import { useShowOtherAgents } from "./ProviderOwner";
 import { Menu, MenuItem, PageHeader } from "./ManagementPages";
@@ -489,7 +489,7 @@ export function RelayScreen({
   /** Codex 经本地服务时在直连列表点了某家供应商的「使用」：直接静默断开并切到该直连供应商。 */
   onSwitchDirectFromGateway?: (profileId: string) => void;
   /** 直连模式下点击某个 ChatGPT 账号的「使用」：把该账号写入 Codex 登录态并切到官方直连。 */
-  onSwitchChatgptDirect?: (accountRef: string, accountName: string) => void;
+  onSwitchChatgptDirect?: (accountRef: string, accountName: string, accountRevision?: string) => void;
   /** 从 Claude 等页点「在 Codex 里编辑」跳过来时直接打开对应供应商的编辑页。 */
   initialEditRelayId?: string | null;
   onConsumedEditRelay?: () => void;
@@ -498,7 +498,7 @@ export function RelayScreen({
   const normalized = useMemo(() => normalizeSettings(form), [form]);
   const takenOverByGateway = normalized.activeRelayId === CODEX_GATEWAY_RELAY_ID;
   const actualMode: CodexConnectionMode = takenOverByGateway ? "aggregate" : "direct";
-  // 顶部「聚合 / 直连」先切展示视图（聚合时点直连直接看直连列表，不立刻断开），真正点某家「使用」才切走。
+  // 顶部「聚合 / 直连」只切展示视图，不立刻改实际连接方式：聚合态点直连先看列表再点「使用」，直连态点聚合先看列表再点「切换到聚合」。
   const [viewMode, setViewMode] = useState<CodexConnectionMode>(actualMode);
   useEffect(() => {
     setViewMode(actualMode);
@@ -509,18 +509,18 @@ export function RelayScreen({
   const [showOtherAgents, setShowOtherAgents] = useShowOtherAgents("codex");
   const [detailProfileId, setDetailProfileId] = useState<string | null>(null);
   const [newProfileDraft, setNewProfileDraft] = useState<RelayProfile | null>(null);
-  // 新版「添加供应商」目录与表单弹窗（和 Claude 页共用 ProviderAdder，支持订阅登录、预设与自定义）。
-  const [poolAdding, setPoolAdding] = useState(false);
+  // 新版「添加供应商」目录与表单弹窗（和 Claude 页共用 ProviderAdder，支持订阅登录、粘贴 auth.json、预设与自定义）。
+  const [poolAdderStart, setPoolAdderStart] = useState<"catalog" | "paste-auth" | null>(null);
   useEffect(() => {
     if (!addDirectProviderRequested) return;
     setNewProfileDraft(null);
     setDetailProfileId(null);
-    setPoolAdding(true);
+    setPoolAdderStart("catalog");
     onRequestedProviderOpened();
   }, [addDirectProviderRequested, onRequestedProviderOpened]);
   useEffect(() => {
     if (!initialEditRelayId) return;
-    setPoolAdding(false);
+    setPoolAdderStart(null);
     setNewProfileDraft(null);
     setDetailProfileId(initialEditRelayId);
     onConsumedEditRelay?.();
@@ -539,8 +539,8 @@ export function RelayScreen({
   const detailPoolEntry = !isNewProfile && detailProfile
     ? (gatewayPayload?.pool ?? []).find((entry) => entry.linkedCodexRelay === detailProfile.id || entry.source === `codex:${detailProfile.id}`) ?? null
     : null;
-  const saveRelaySettings = async (next: BackendSettings) => {
-    return actions.saveSettingsValue(next, true);
+  const saveRelaySettings = async (next: BackendSettings, expectedRevision?: string) => {
+    return actions.saveSettingsValue(next, true, expectedRevision);
   };
   const [catalogBusy, setCatalogBusy] = useState(false);
   const checkManagedCatalog = async () => {
@@ -654,7 +654,8 @@ export function RelayScreen({
       void actions.refreshRelayFiles();
     }
   }, [detailProfileId, newProfileDraft, normalized.activeRelayId]);
-  const openCatalog = () => { setNewProfileDraft(null); setDetailProfileId(null); setPoolAdding(true); };
+  const openCatalog = () => { setNewProfileDraft(null); setDetailProfileId(null); setPoolAdderStart("catalog"); };
+  const openPasteAuthJson = () => { setNewProfileDraft(null); setDetailProfileId(null); setPoolAdderStart("paste-auth"); };
   const mode: CodexConnectionMode = viewMode;
   /** Codex 原生支持的协议（Responses / Chat）在直连模式下写进直连列表（后端会以引用同步给聚合模式，直连和聚合两边都立即可用）；
    *  聚合模式下则回退到共享池创建（#3409）：落点由当前「聚合 / 直连」模式决定，聚合模式里添加不再悄悄变成直连供应商。
@@ -684,14 +685,9 @@ export function RelayScreen({
         customHeaders: (draft.customHeaders ?? [])
           .filter((row) => row.key.trim())
           .map((row) => ({ key: row.key.trim(), value: row.value })),
-        stripImageGenerationTool: draft.stripImageGenerationTool,
-        stripResponsesImageDetail: draft.stripResponsesImageDetail,
-        stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent,
-        imageCompress: draft.imageCompress,
-        zstdRequestCompression: draft.zstdRequestCompression,
-        disableToolSearch: draft.disableToolSearch,
-        multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
-        compactionModel: draft.compactionModel?.trim() || "",
+        ...providerRelayOptions(draft),
+        // 直连引用由 GatewayProvider.adopt_relay_windows 读取这个兼容字段。
+        anthropicMaxTokens: parseMaxOutputTokens(draft.maxOutputTokens ?? "") ?? 0,
       },
       { allowGenerateFiles: true },
     );
@@ -784,19 +780,19 @@ export function RelayScreen({
           />
         </Suspense>
       ) : null}
-      {poolAdding ? (
+      {poolAdderStart ? (
         <Suspense fallback={null}>
           <PoolProviderAdder
             busy={poolBusy}
             directOnly={mode === "direct"}
             includeAgents={["codex"]}
             notify={actions.showMessage}
-            onClose={() => setPoolAdding(false)}
+            onClose={() => setPoolAdderStart(null)}
             onSubmitDraft={submitCodexFromAdder}
             payload={gatewayPayload}
             run={runGateway}
             scope="codex"
-            startWith="catalog"
+            startWith={poolAdderStart}
           />
         </Suspense>
       ) : null}
@@ -850,11 +846,7 @@ export function RelayScreen({
                   hiddenProviders={hiddenProviders}
                   mode={mode}
                   notify={actions.showMessage}
-                  onAggregate={() => {
-                    // 即使共享供应商池还是空的，也先切到聚合视图，让用户能直接在这里添加共享供应商（#3414）。
-                    setViewMode("aggregate");
-                    if (!takenOverByGateway) onConnectGateway?.();
-                  }}
+                  onAggregate={() => setViewMode("aggregate")}
                   onDirect={() => setViewMode("direct")}
                   payload={gatewayPayload}
                   run={runGateway}
@@ -911,6 +903,7 @@ export function RelayScreen({
             onFormChange={saveRelaySettings}
             onShowOtherAgents={() => setShowOtherAgents(true)}
             onSwitchChatgptDirect={onSwitchChatgptDirect}
+            onConnectGateway={onConnectGateway}
             onDisconnectGateway={onDisconnectGateway}
             onSwitchProfile={switchRelayProfileFromList}
             payload={gatewayPayload}
@@ -930,7 +923,7 @@ export function RelayScreen({
           run={runGateway}
         />
       ) : null}
-      {/* Codex 登录身份（ChatGPT 账号 / 本地账号 / 不登录）不常改，放在供应商列表后面。
+      {/* Codex 登录身份（ChatGPT 账号 / 纯 API）不常改，放在供应商列表后面。
           直连纯官方账号时，上方供应商列表已经直接选定了官方账号，不再重复放一层身份选择。 */}
       {shouldShowCodexLoginIdentity({
         relayProfilesEnabled: normalized.relayProfilesEnabled,
@@ -938,7 +931,7 @@ export function RelayScreen({
         activeOfficialDirect,
         localLoginEnabled: normalized.chatgptCompatEnabled === true,
       }) ? (
-        <NativeAuthControl form={normalized} onSave={(next) => void saveRelaySettings(next)} />
+        <NativeAuthControl form={normalized} onImportAuthJson={openPasteAuthJson} onSave={saveRelaySettings} />
       ) : null}
       <SkydiveControl
         chatgptCompatEnabled={normalized.chatgptCompatEnabled === true}
@@ -1321,7 +1314,7 @@ function SortableRelayProfileCard({
               <span title={isAggregateRelayProfile(profile) ? t("聚合供应商会在真实对话中轮转成员，请测试成员供应商") : t("发送 hi 测试")}>{t("测试")}</span>
             </MenuItem>
             <MenuItem
-              disabled={!multiLaunchSupported(profile) || actions.multiLaunchPending === profile.id}
+              disabled={!multiLaunchSupported(profile) || !!actions.multiLaunchPending}
               onClick={() => { if (multiLaunchSupported(profile)) void actions.launchMultiInstance(profile); }}
             >
               <span title={isAggregateRelayProfile(profile)

@@ -2,6 +2,33 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { action, find, gatewayUI, nodes, text } from "./gateway-ui.test-helper.ts";
 
+test("完全访问开关表示管理器托管，手写策略另行展示并可接管", async () => {
+  for (const [managed, locked, defaultPermissions] of [
+    [false, false, ":workspace-write"],
+    [false, true, ":danger-full-access"],
+    [true, true, ":danger-full-access"],
+  ] as const) {
+    let mounted = false;
+    const ui = gatewayUI(async command => {
+      assert.equal(command, "get_full_access_lock_status");
+      return { status: "ok", managed, locked, defaultPermissions };
+    }, {
+      useEffect(effect) {
+        if (mounted) return;
+        mounted = true;
+        effect();
+      },
+    });
+    const render = ui.mount(ui.EnhanceScreen, { form: ui.defaultSettings, settings: null, dirty: false, actions: {} });
+    const toggle = () => find(render(), p => p.title === "锁定完全访问权限").props;
+    assert.equal(toggle().disabled, true);
+    await Promise.resolve();
+    assert.equal(toggle().disabled, false);
+    assert.equal(toggle().checked, managed);
+    assert.equal(toggle().detail.includes(defaultPermissions), !managed);
+  }
+});
+
 test("从设置分类实际打开配置备份和外观，操作不出现在 Agent 启动参数里", () => {
   const ui = gatewayUI();
   const entries = ui.settingsNavEntries(true);
@@ -42,13 +69,13 @@ test("齿轮中的 Codex 分类随可用性切换，Agent 标签和全局管理�
   assert.ok(!ui.settingsModeRoutes.has("computerUse"));
   assert.ok(ui.globalNavigationRoutes.includes("settings") && !ui.globalNavigationRoutes.includes("agentSettings"));
   assert.ok(ui.managementNavigationRoutes.includes("computerUse"));
-  assert.deepEqual(ui.gatewayNavigationRoutes, ["gateway", "gatewayRouting"]);
+  assert.deepEqual(ui.gatewayNavigationRoutes, ["hub", "gateway", "gatewayRouting"]);
   for (const tool of ["codex", "claude", "claude-desktop", "grok"]) {
     assert.ok(ui.agentRoutes(tool).every((id: string) => !ui.settingsModeRoutes.has(id) && !ui.globalNavigationRoutes.includes(id)), tool);
   }
 });
 
-test("Computer Use 只在 macOS 主侧栏出现，位于 MCP 与会话之间，点击能到达对应页面", () => {
+test("Computer Use 只在 macOS 主侧栏出现，紧跟在「工具与提示词」后面，点击能到达对应页面", () => {
   for (const userAgent of ["Macintosh; Intel Mac OS X", "Windows NT 10.0", "X11; Linux x86_64"]) {
     const ui = gatewayUI(undefined, { userAgent });
     const navigated: string[] = [];
@@ -61,8 +88,7 @@ test("Computer Use 只在 macOS 主侧栏出现，位于 MCP 与会话之间，�
       assert.ok(!labels.includes("Computer Use"), userAgent);
       continue;
     }
-    const i = labels.indexOf("Computer Use");
-    assert.deepEqual(labels.slice(i - 1, i + 2), ["工具与提示词", "Computer Use", "会话"]);
+    assert.equal(labels.indexOf("Computer Use"), labels.indexOf("工具与提示词") + 1);
     action(tree, "Computer Use").onClick();
     assert.deepEqual(navigated, ["computerUse"]);
   }

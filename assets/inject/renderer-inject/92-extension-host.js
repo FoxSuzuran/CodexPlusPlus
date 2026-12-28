@@ -26,17 +26,30 @@
   function codexPlusExtensionIconMarkup(definition) {
     const icon = definition?.icon;
     if (typeof icon !== "string" || !icon.trim()) return `<span aria-hidden="true">◇</span>`;
-    // 只接受安全的单一 <svg>…</svg> 或转义后的文本字形：拒绝脚本、事件属性、危险协议及尾部杂物。
+    // 只接受安全的单一 <svg>…</svg> 或转义后的文本字形：拒绝脚本、样式、外链、动画、事件属性、实体编码协议及尾部杂物。
     const safeSvg = typeof isSafeCodexPlusSvgMarkup === "function"
       ? isSafeCodexPlusSvgMarkup(icon)
       : (() => {
         const text = icon.trim();
-        return /^<svg[\s>]/i.test(text)
-          && /<\/svg>$/i.test(text)
-          && text.toLowerCase().indexOf("</svg>") === text.length - 6
-          && !/<(?:script|foreignobject|iframe|object|embed)\b/i.test(text)
-          && !/\bon[a-z]+\s*=/i.test(text)
-          && !/(?:javascript|vbscript|data\s*:\s*text\/html)\s*:/i.test(text);
+        if (!/^<svg[\s>]/i.test(text) || !/<\/svg>$/i.test(text)) return false;
+        if (text.toLowerCase().indexOf("</svg>") !== text.length - 6) return false;
+        if (/<!(?:doctype|entity|\[cdata\[)/i.test(text) || /<\?/.test(text)) return false;
+        if (/<(?:script|foreignobject|iframe|object|embed|style|use|image|feimage|animate|animatemotion|animatetransform|set|a|handler|listener|link|meta|base)\b/i.test(text)) return false;
+        if (/\bon[a-z]+\s*=/i.test(text)) return false;
+        if (/\b(?:href|xlink:href|src|action|formaction|style)\s*=/i.test(text)) return false;
+        const decoded = text
+          .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+            const code = parseInt(hex, 16);
+            return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+          })
+          .replace(/&#([0-9]+);?/g, (_, dec) => {
+            const code = parseInt(dec, 10);
+            return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+          })
+          .replace(/&colon;/gi, ":")
+          .replace(/[\u0000-\u0020]+/g, "")
+          .toLowerCase();
+        return !/(?:javascript|vbscript|data:text\/html|data:image\/svg)/.test(decoded);
       })();
     if (safeSvg) return `<span class="codex-plus-ext-icon" aria-hidden="true">${icon.trim()}</span>`;
     return `<span class="codex-plus-ext-icon" aria-hidden="true">${escapeHtml(icon)}</span>`;
@@ -92,15 +105,30 @@
       : String(id).replace(/["\\]/g, "\\$&");
     const panel = overlay.querySelector(`[data-codex-plus-extension-panel="${escapedId}"]`);
     if (!panel) return;
+    let closed = false;
+    let release;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (release) runCodexPlusExtensionCallback(definition.scriptKey, "page.cleanup", release);
+      if (definition.onCleanup && definition.onCleanup !== release) {
+        runCodexPlusExtensionCallback(definition.scriptKey, "page.onCleanup", definition.onCleanup);
+      }
+    };
+    cleanup.page = definition;
+    window.__codexPlusExtensionPageCleanup = cleanup;
     // 拓展的 render 每次打开都重新调用，禁止缓存 DOM——见 91 顶部的生命周期约定。
     const outcome = runCodexPlusExtensionCallback(definition.scriptKey, "page.render", () =>
       definition.render({ container: panel, close: returnFromCodexPlusPage, script: definition.scriptKey }));
+    if (outcome.ok && typeof outcome.value === "function") {
+      release = outcome.value;
+      // render 里也可以同步关闭或切换页面。
+      if (closed && release !== definition.onCleanup) runCodexPlusExtensionCallback(definition.scriptKey, "page.cleanup", release);
+    }
     if (!outcome.ok) {
       panel.innerHTML = `<div class="codex-plus-row"><div><div class="codex-plus-row-title">拓展页面加载失败</div><div class="codex-plus-row-description">${escapeHtml(definition.scriptKey || "")}：${escapeHtml(outcome.error)}</div></div></div>`;
       panel.dataset.extensionError = "true";
     }
-    if (definition.onCleanup) window.__codexPlusExtensionPageCleanup = () =>
-      runCodexPlusExtensionCallback(definition.scriptKey, "page.onCleanup", definition.onCleanup);
   }
 
   /**
@@ -360,6 +388,46 @@
     return normalizedCodexThreadUuid(marked?.getAttribute("data-above-composer-conversation-id")) || "";
   }
 
+  /** 键盘操作只认事件所在的输入框。侧栏可以补充同一会话的主机，不能替它选择会话。 */
+  function codexPlusComposerTarget(editor) {
+    const root = editor?.closest?.("[data-codex-composer-root]");
+    if (!root || !editor.isConnected || !visibleElement(root)
+      || editor.closest('[inert], [aria-hidden="true"], [data-app-shell-active-page="false"], [data-codex-inactive-chat-pane]')) return null;
+    const markers = [...root.querySelectorAll("[data-above-composer-conversation-id]")]
+      .filter(node => node.closest("[data-codex-composer-root]") === root && !isExtensionUiNode(node));
+    if (!markers.length && root.getAttribute("data-composer-placement") === "home") {
+      return { root, threadId: "", hostId: "" };
+    }
+    if (markers.length !== 1) return null;
+    const marker = markers[0];
+    const raw = marker.getAttribute("data-above-composer-conversation-id")?.trim() || "";
+    const separator = raw.lastIndexOf(":");
+    const threadId = normalizedCodexThreadUuid(raw.slice(separator + 1));
+    if (!threadId || isClientNewThreadId(raw)) return null;
+    const hosts = new Set();
+    if (separator > 0) hosts.add(raw.slice(0, separator));
+    for (const node of [marker, root]) {
+      for (const attr of ["data-above-composer-host-id", "data-composer-host-id", "data-host-id"]) {
+        const host = node.getAttribute(attr)?.trim();
+        if (host) hosts.add(host);
+      }
+    }
+    const mounted = sessionHostEvidenceFromRow(marker, threadId);
+    if (mounted.reason === "conflicting") return null;
+    if (mounted.hostId) hosts.add(mounted.hostId);
+    for (const row of sessionRows(true)) {
+      const rowId = row.getAttribute("data-app-action-sidebar-thread-id") || "";
+      if (rowId !== threadId && !rowId.endsWith(`:${threadId}`)
+        && row.getAttribute("data-sidebar-archive-thread-id") !== threadId) continue;
+      const evidence = sessionHostEvidenceFromRow(row, threadId);
+      if (evidence.reason === "conflicting") return null;
+      if (evidence.hostId) hosts.add(evidence.hostId);
+    }
+    if (!hosts.size && window.location.pathname === `/local/${threadId}`) hosts.add("local");
+    if (hosts.size > 1) return null;
+    return { root, threadId, hostId: [...hosts][0] || "" };
+  }
+
   function codexPlusFindExtensionCommand(name) {
     return codexPlusExtensionItems(codexPlusRegistry.commands).find((item) => item.name === name) || null;
   }
@@ -460,7 +528,7 @@
       event.stopImmediatePropagation();
       hideCodexPlusCommandHints();
       codexPlusClearComposer(editor);
-      const result = runCodexPlusExtensionCallback(command.scriptKey, `command./${command.name}`, () => command.run(match[2] || "", {
+      runCodexPlusExtensionCallback(command.scriptKey, `command./${command.name}`, () => command.run(match[2] || "", {
         editor,
         insertText: (value) => codexPlusInsertComposerText(editor, value),
         setText: (value) => {
@@ -470,9 +538,6 @@
         toast: (message, toastOptions) => showToast(String(message ?? ""), toastOptions || {}),
         sessionId: codexPlusCurrentSessionId(),
       }));
-      if (result.ok && result.value && typeof result.value.then === "function") {
-        result.value.catch((error) => codexPlusMarkExtensionFailure(command.scriptKey, `command./${command.name}: ${String(error?.stack || error?.message || error)}`));
-      }
     };
     const onInput = (event) => {
       const editor = codexPlusComposerEditorFrom(event.target);
@@ -558,8 +623,8 @@
    * 由 attachButton 在构建 moreMenu 时调用。返回的节点直接 append 进菜单，
    * 所以样式与内置项一致；点击后关闭菜单再执行回调。
    */
-  function appendCodexPlusExtensionRowActions(moreMenu, row, moreButton) {
-    const items = sessionRowActionItems().filter((item) => item.placement !== "inline");
+  function appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, actions = sessionRowActionItems()) {
+    const items = actions.filter((item) => item.placement !== "inline");
     if (!items.length) return;
     items.forEach((definition) => {
       // 自绘项：render({ container, session_id, title, close }) 往菜单里的一个容器画（返回的清理函数在菜单拆掉时调用）。
@@ -574,6 +639,7 @@
           container: item,
           row,
           session_id: ref.session_id,
+          host_id: ref.host_id,
           title: ref.title || row.getAttribute("data-app-action-sidebar-thread-title") || "",
           close: () => closeSessionMoreMenus(),
         }));

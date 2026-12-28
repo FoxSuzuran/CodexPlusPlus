@@ -1,8 +1,8 @@
 use super::*;
 use crate::backup::{preflight_retention_disk_space, rollout_file_identity, sync_directory};
 use crate::provider_sync::{
-    preflight_restore_session_index_entries, remove_local_retention_sidebar,
-    remove_session_index_entry, retention_sidebar_paths, session_index_lines_for_thread,
+    known_session_index_candidate, preflight_restore_session_index_entries,
+    remove_backed_up_index_entries, remove_local_retention_sidebar, retention_sidebar_paths,
     snapshot_local_retention_sidebar, validate_thread_sidebar_snapshot,
 };
 use crate::retention_state::{
@@ -24,6 +24,8 @@ use codex_plus_core::session_sources::{SessionSourceRule, resolve_session_source
 use codex_plus_core::settings::SettingsStore;
 use rusqlite::{TransactionBehavior, params_from_iter};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -206,7 +208,11 @@ fn plan(
             skip(&mut result.skipped, "timestamp_unverified");
             continue;
         }
-        let updated = copies.iter().filter_map(|copy| copy.updated).max().unwrap();
+        let updated = copies
+            .iter()
+            .filter_map(|copy| copy.updated)
+            .max()
+            .context("missing verified thread timestamp")?;
         groups.entry(group.clone()).or_default().push(Candidate {
             id,
             group,
@@ -218,7 +224,7 @@ fn plan(
         let policy = policies
             .iter()
             .find(|policy| policy.enabled && policy.group_key == group)
-            .unwrap();
+            .context("missing enabled retention policy for group")?;
         if policy.keep_latest_count.is_some() && (unknown_schema || uncertain.contains(&group)) {
             *result
                 .skipped
@@ -316,6 +322,10 @@ fn run_sweep(
             return Ok(summary);
         }
     };
+    if crate::provider_sync::ensure_no_pending_recovery(home).is_err() {
+        defer(&mut summary, "provider_sync_recovery_pending");
+        return save_summary(store, summary);
+    }
     if idle().is_err() {
         defer(&mut summary, "codex_not_idle");
         return save_summary(store, summary);
@@ -723,7 +733,9 @@ fn prepare(
     for copy in &candidate.copies {
         let db = open_read(&copy.db)?;
         let tables = codex_thread_backup_rows(&db, &candidate.id, DeleteIntent::Retention)?;
-        let rows = tables["threads"].as_array().unwrap();
+        let rows = tables["threads"]
+            .as_array()
+            .context("missing backed-up threads array")?;
         if rows.is_empty() {
             return Err(SkipCandidate::Vanished.into());
         }
@@ -772,37 +784,45 @@ fn prepare(
         }
         parts.push((copy.db.clone(), Value::Object(tables), owned));
     }
-    // A reference can be registered in a different physical database.
+    // 原生分页库和独立的派生关系库也参与复核。分页正文不在自动清理可备份、
+    // 可写入的范围内，即使最后一轮已完成，也不能只删除主表和 rollout。
+    let local_id = format!("local:{}", candidate.id);
     for path in databases {
         let db = open_read(path)?;
-        ensure!(
-            find_history_base_dependent(
-                &db,
-                Some(home),
-                &candidate.id,
-                &rollouts,
-                DeleteIntent::Retention
-            )?
-            .is_none(),
-            "another rollout depends on this thread"
-        );
-        if has_table(&db, "thread_spawn_edges")? {
-            let has_child: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id = ?1)",
-                [&candidate.id],
-                |row| row.get(0),
-            )?;
-            ensure!(!has_child, "another thread depends on this thread");
-        }
-        for table in ["automation_runs", "inbox_items"] {
+        for (table, column) in [
+            ("thread_spawn_edges", "parent_thread_id"),
+            ("thread_spawn_edges", "child_thread_id"),
+            ("thread_turns", "thread_id"),
+            ("thread_items", "thread_id"),
+            ("automation_runs", "thread_id"),
+            ("inbox_items", "thread_id"),
+        ] {
+            // 主库自身的子边随会话一起备份、删除。独立关系库是只读的，不能留下孤边。
+            if column == "child_thread_id" && candidate.copies.iter().any(|copy| copy.db == *path) {
+                continue;
+            }
             if has_table(&db, table)? {
                 let associated: bool = db.query_row(
-                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE thread_id = ?1)"),
-                    [&candidate.id],
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} IN (?1, ?2))"),
+                    [&candidate.id, &local_id],
                     |row| row.get(0),
                 )?;
-                ensure!(!associated, "thread belongs to an automation");
+                ensure!(!associated, "thread is referenced by {table}");
             }
+        }
+        if has_table(&db, "threads")? {
+            ensure!(
+                find_history_base_dependent(
+                    Some(&db),
+                    Some(home),
+                    &candidate.id,
+                    &rollouts,
+                    DeleteIntent::Retention,
+                    Vec::new(),
+                )?
+                .is_none(),
+                "another rollout depends on this thread"
+            );
         }
     }
     let sidebar =
@@ -815,10 +835,15 @@ fn prepare(
         })?;
     let catalog_dbs: Vec<_> = sidebar["catalog"]
         .as_array()
-        .unwrap()
+        .context("missing sidebar catalog array")?
         .iter()
-        .map(|entry| PathBuf::from(entry["db_path"].as_str().unwrap()))
-        .collect();
+        .map(|entry| {
+            entry["db_path"]
+                .as_str()
+                .context("missing sidebar catalog db_path")
+                .map(PathBuf::from)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let writable = retention_writable_db_paths(home)?;
     ensure!(
         catalog_dbs.iter().all(|path| writable.contains(path)),
@@ -997,8 +1022,7 @@ fn strict_index_lines(home: &Path, id: &str) -> anyhow::Result<Vec<String>> {
     if checked_entry(&path, false)?.is_none() {
         return Ok(Vec::new());
     }
-    let lines = session_index_lines_for_thread(home, id)?;
-    let mut matched = 0;
+    let mut lines = Vec::new();
     for line in BufReader::new(File::open(path)?).lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -1009,20 +1033,20 @@ fn strict_index_lines(home: &Path, id: &str) -> anyhow::Result<Vec<String>> {
             .as_str()
             .context("session index entry has no ID")?;
         if entry.trim() == id {
-            matched += 1;
+            ensure!(
+                known_session_index_candidate(&line).is_some(),
+                "unverified session index entry shape"
+            );
+            lines.push(line);
         } else {
             ensure!(
-                !entry
+                !entry.trim()
                     .strip_suffix(id)
                     .is_some_and(|prefix| prefix.ends_with(':')),
                 "unverified session index host"
             );
         }
     }
-    ensure!(
-        matched == lines.len(),
-        "unverified session index entry shape"
-    );
     Ok(lines)
 }
 
@@ -1060,7 +1084,9 @@ fn commit_delete(
     }
     let mut dbs = Vec::new();
     for manifest in manifests {
-        let path = manifest["source_db"].as_str().unwrap();
+        let path = manifest["source_db"]
+            .as_str()
+            .context("missing manifest source_db")?;
         let db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -1074,8 +1100,14 @@ fn commit_delete(
     for (db, manifest) in dbs.iter_mut().zip(manifests) {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let actual = codex_thread_backup_rows(&tx, id, DeleteIntent::Retention)?;
-        let expected = manifest["tables"].as_object().unwrap();
-        if actual["threads"].as_array().unwrap().is_empty() {
+        let expected = manifest["tables"]
+            .as_object()
+            .context("missing manifest tables object")?;
+        if actual["threads"]
+            .as_array()
+            .context("missing actual threads array")?
+            .is_empty()
+        {
             return Err(SkipCandidate::Vanished.into());
         }
         if !actual.iter().eq(expected
@@ -1084,7 +1116,11 @@ fn commit_delete(
         {
             return Err(SkipCandidate::Changed.into());
         }
-        let row = expected["threads"][0].as_object().unwrap();
+        let row = expected["threads"]
+            .as_array()
+            .and_then(|rows| rows.first())
+            .and_then(Value::as_object)
+            .context("missing expected thread row")?;
         let conditions = row
             .keys()
             .map(|column| format!("\"{}\" COLLATE BINARY IS ?", column.replace('"', "\"\"")))
@@ -1105,10 +1141,13 @@ fn commit_delete(
             }
             .into());
         }
-        let expected_changes: u64 = actual
-            .values()
-            .map(|rows| rows.as_array().unwrap().len() as u64)
-            .sum();
+        let mut expected_changes = 0_u64;
+        for rows in actual.values() {
+            expected_changes += rows
+                .as_array()
+                .context("invalid actual backup rows")?
+                .len() as u64;
+        }
         let changes: u64 = tx.query_row("SELECT total_changes()", [], |row| row.get(0))?;
         ensure!(
             changes - old_changes == expected_changes,
@@ -1125,16 +1164,18 @@ fn commit_delete(
         "sidebars changed after database commit"
     );
     for file in &targets.files {
-        let path = checked_rollout_path(home, file["path"].as_str().unwrap())?;
+        let path = checked_rollout_path(
+            home,
+            file["path"].as_str().context("missing backup file path")?,
+        )?;
         backups.source_file_unchanged(file)?;
         fs::remove_file(&path)?;
-        sync_directory(path.parent().unwrap())?;
+        sync_directory(
+            path.parent()
+                .context("rollout path has no parent directory")?,
+        )?;
     }
-    let removed = remove_session_index_entry(home, id)?;
-    ensure!(
-        removed == targets.index.len(),
-        "session index cleanup conflict"
-    );
+    remove_backed_up_index_entries(home, id, Some(&json!(targets.index)))?;
     remove_local_retention_sidebar(home, sidebar_paths, id, targets.sidebar)?;
     ensure!(
         record_presence(home, databases, sidebar_paths, record, backups, manifests)?
@@ -1346,10 +1387,24 @@ fn retention_db_rows(
     Ok(tables)
 }
 
-// 按完整行逐条抵扣，保留重复次数。SQLite 未指定 ORDER BY，补回缺失行后顺序可能不同。
-fn missing_rows(expected: &[Value], present: &[Value]) -> Option<Vec<Value>> {
+// 逐条核对备份的全部字段和重复次数。迁移新增的列由 SQLite 在 INSERT 时补默认值，
+// 重试及写后复核只投影到旧列，缺列、旧值变化或多出的行仍算冲突。
+pub(crate) fn missing_rows(expected: &[Value], present: &[Value]) -> Option<Vec<Value>> {
+    use std::borrow::Cow;
+
+    let columns = expected.first().and_then(Value::as_object);
     let mut counts = std::collections::HashMap::new();
     for row in present {
+        let row = match (columns, row.as_object()) {
+            (Some(columns), Some(current)) if current.len() > columns.len() => {
+                let mut projected = Map::new();
+                for key in columns.keys() {
+                    projected.insert(key.clone(), current.get(key)?.clone());
+                }
+                Cow::Owned(Value::Object(projected))
+            }
+            _ => Cow::Borrowed(row),
+        };
         *counts.entry(row).or_insert(0usize) += 1;
     }
     let mut missing = Vec::new();
@@ -1372,7 +1427,9 @@ fn missing_db_rows(
         .context("missing session ID")?;
     let mut missing = Map::new();
     for (table, rows) in retention_db_rows(db, id, Some(manifest))? {
-        let present = rows.as_array().unwrap();
+        let present = rows
+            .as_array()
+            .context("invalid present retention table rows")?;
         let expected = manifest["tables"][&table]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
@@ -1435,7 +1492,9 @@ fn record_presence(
             .iter()
             .find(|manifest| manifest["source_db"].as_str() == Some(path_str));
         for (table, rows) in retention_db_rows(&db, id, manifest)? {
-            let rows = rows.as_array().unwrap();
+            let rows = rows
+                .as_array()
+                .context("invalid database retention table rows")?;
             let expected = manifest.and_then(|m| m["tables"][&table].as_array());
             removed &= rows.is_empty();
             original &= expected.map_or(rows.is_empty(), |expected| {
@@ -1444,7 +1503,7 @@ fn record_presence(
         }
     }
     for file in &targets.files {
-        let path = Path::new(file["path"].as_str().unwrap());
+        let path = Path::new(file["path"].as_str().context("missing backup file path")?);
         let present = checked_entry(path, false)?.is_some();
         removed &= !present;
         original &= present && original_rollout(backups, path, file)?;
@@ -1457,8 +1516,14 @@ fn record_presence(
         && remaining["catalog"].as_array().is_some_and(Vec::is_empty)
         && remaining["global_state"].as_object().is_some_and(Map::is_empty);
     removed &= index.is_empty()
-        && sidebar["catalog"].as_array().unwrap().is_empty()
-        && sidebar["global_state"].as_object().unwrap().is_empty();
+        && sidebar["catalog"]
+            .as_array()
+            .context("invalid sidebar catalog snapshot")?
+            .is_empty()
+        && sidebar["global_state"]
+            .as_object()
+            .context("invalid sidebar global_state snapshot")?
+            .is_empty();
     Ok(match (original, removed) {
         (true, false) => Presence::Original,
         (false, true) => Presence::Removed,
@@ -1587,9 +1652,9 @@ fn inspect_record(
     for token in &record.tokens {
         let (mut part, backup) = backups.inspect_manifest(token, discovery.unwrap_or(&[]));
         if let Some(backup) = backup {
-            let delta = missing.as_mut().map(|plans| {
+            let delta = missing.as_mut().and_then(|plans| {
                 plans.push(Map::new());
-                plans.last_mut().unwrap()
+                plans.last_mut()
             });
             match inspect_manifest_conflicts(home, record, &backup, &backups, delta) {
                 Ok(true) => {
@@ -1632,26 +1697,47 @@ fn inspect_record(
             let index = strict_index_lines(home, &record.thread_id)?;
             if let Some(plans) = &mut missing {
                 for path in discovery.map_err(|error| anyhow::anyhow!("{error}"))? {
-                    if !manifests.iter().any(|m| m["source_db"].as_str() == path.to_str())
-                        && retention_db_rows(&open_read(path)?, &record.thread_id, None)?
-                            .values()
-                            .any(|rows| !rows.as_array().unwrap().is_empty())
+                    if !manifests
+                        .iter()
+                        .any(|m| m["source_db"].as_str() == path.to_str())
                     {
-                        return Ok(true);
+                        for rows in retention_db_rows(&open_read(path)?, &record.thread_id, None)?
+                            .values()
+                        {
+                            if !rows
+                                .as_array()
+                                .context("invalid retention db rows")?
+                                .is_empty()
+                            {
+                                return Ok(true);
+                            }
+                        }
                     }
                 }
-                let owner = plans.iter_mut().find(|p| p.contains_key("__sidebar")).unwrap();
+                let owner = plans
+                    .iter_mut()
+                    .find(|p| p.contains_key("__sidebar"))
+                    .context("missing sidebar plan owner")?;
                 if !index.is_empty() {
                     if index != targets.index {
                         return Ok(true);
                     }
                     owner.remove("__session_index");
                 }
-                return Ok(!subtract_sidebar(owner.get_mut("__sidebar").unwrap(), &sidebar));
+                let owner_sidebar = owner
+                    .get_mut("__sidebar")
+                    .context("missing sidebar snapshot in plan")?;
+                return Ok(!subtract_sidebar(owner_sidebar, &sidebar));
             }
             Ok(!index.is_empty()
-                || !sidebar["catalog"].as_array().unwrap().is_empty()
-                || !sidebar["global_state"].as_object().unwrap().is_empty())
+                || !sidebar["catalog"]
+                    .as_array()
+                    .context("invalid sidebar catalog snapshot")?
+                    .is_empty()
+                || !sidebar["global_state"]
+                    .as_object()
+                    .context("invalid sidebar global_state snapshot")?
+                    .is_empty())
         })();
         match verification {
             Ok(false) => {}
@@ -1699,7 +1785,10 @@ fn inspect_record(
 
 // 全局状态按文件原子更新，侧栏数据库按库提交。保留快照外壳以便恢复后清除墓碑。
 fn subtract_sidebar(expected: &mut Value, present: &Value) -> bool {
-    if !present["global_state"].as_object().unwrap().is_empty() {
+    let Some(present_global) = present["global_state"].as_object() else {
+        return false;
+    };
+    if !present_global.is_empty() {
         if expected["global_state"] != present["global_state"] {
             return false;
         }
@@ -1708,21 +1797,34 @@ fn subtract_sidebar(expected: &mut Value, present: &Value) -> bool {
     let Some(entries) = expected["catalog"].as_array_mut() else {
         return false;
     };
-    for current in present["catalog"].as_array().unwrap() {
+    let Some(present_catalog) = present["catalog"].as_array() else {
+        return false;
+    };
+    for current in present_catalog {
         let Some(entry) = entries.iter_mut().find(|entry| {
             entry["db_path"] == current["db_path"] && entry["table"] == current["table"]
         }) else {
             return false;
         };
-        let Some(rows) = missing_rows(
-            entry["rows"].as_array().unwrap(),
-            current["rows"].as_array().unwrap(),
+        let (Some(expected_rows), Some(current_rows)) = (
+            entry["rows"].as_array(),
+            current["rows"].as_array(),
         ) else {
+            return false;
+        };
+        let Some(rows) = missing_rows(expected_rows, current_rows) else {
             return false;
         };
         entry["rows"] = Value::Array(rows);
     }
-    entries.retain(|entry| !entry["rows"].as_array().unwrap().is_empty());
+    if entries.iter().any(|entry| entry["rows"].as_array().is_none()) {
+        return false;
+    }
+    entries.retain(|entry| {
+        entry["rows"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    });
     true
 }
 
@@ -1742,7 +1844,10 @@ fn inspect_manifest_conflicts(
             .as_str()
             .context("source DB missing")?,
     ))?;
-    for (table, rows) in manifest["tables"].as_object().unwrap() {
+    for (table, rows) in manifest["tables"]
+        .as_object()
+        .context("missing manifest tables object")?
+    {
         if table.starts_with("__") {
             continue;
         }
@@ -1751,11 +1856,15 @@ fn inspect_manifest_conflicts(
             !columns.is_empty(),
             "restore table no longer exists: {table}"
         );
-        for row in rows.as_array().unwrap() {
-            let row = row.as_object().unwrap();
+        for row in rows
+            .as_array()
+            .with_context(|| format!("invalid manifest rows for table {table}"))?
+        {
+            let row = row
+                .as_object()
+                .with_context(|| format!("invalid manifest row object for table {table}"))?;
             ensure!(
-                (missing.is_none() || row.len() == columns.len())
-                    && row.keys().all(|key| columns.contains(key)),
+                row.keys().all(|key| columns.contains(key)),
                 "restore columns changed: {table}"
             );
             ensure!(
@@ -1773,7 +1882,12 @@ fn inspect_manifest_conflicts(
         .into_iter()
         .flatten()
     {
-        let path = checked_rollout_path(home, file["path"].as_str().unwrap())?;
+        let path = checked_rollout_path(
+            home,
+            file["path"]
+                .as_str()
+                .context("missing manifest file path")?,
+        )?;
         if checked_entry(&path, false)?.is_none() {
             files.push(file.clone());
         } else if missing.is_none() || !original_rollout(backups, &path, file)? {
@@ -2177,6 +2291,118 @@ mod tests {
     }
 
     #[test]
+    fn standalone_history_and_spawn_references_veto_auto_delete() {
+        for (table, column, value) in [
+            ("thread_turns", "thread_id", "inProgress"),
+            ("thread_turns", "thread_id", "completed"),
+            ("thread_items", "thread_id", "follow-up"),
+            ("thread_spawn_edges", "parent_thread_id", "child"),
+            ("thread_spawn_edges", "child_thread_id", "parent"),
+        ] {
+            let fx = Fixture::new();
+            let path = if table == "thread_spawn_edges" {
+                fs::create_dir(fx.home.join("sqlite")).unwrap();
+                fx.home.join("sqlite/extra.db")
+            } else {
+                fx.home.join("thread_history_1.sqlite")
+            };
+            let db = Connection::open(&path).unwrap();
+            let other_column = match column {
+                "parent_thread_id" => "child_thread_id",
+                "child_thread_id" => "parent_thread_id",
+                _ => "status",
+            };
+            db.execute_batch(&format!(
+                "CREATE TABLE {table}({column} TEXT, {other_column} TEXT)"
+            ))
+            .unwrap();
+            db.execute(&format!("INSERT INTO {table} VALUES (?1,?2)"), [ID, value])
+                .unwrap();
+            let original = fs::read(&path).unwrap();
+            let sweep = fx.sweep();
+            assert_eq!(sweep.skipped["candidate_unverified"], 1, "{table} {value}");
+            assert_eq!(sweep.deleted, 0);
+            assert_eq!(fx.rows(), 1);
+            assert!(fx.rollout.is_file());
+            assert!(fx.store.load().unwrap().records.is_empty());
+            assert_eq!(fs::read(&path).unwrap(), original);
+
+            db.execute(&format!("UPDATE {table} SET {column} = 'other'"), []).unwrap();
+            assert_eq!(fx.sweep().deleted, 1, "{table} {value}");
+        }
+    }
+
+    #[test]
+    fn interrupted_sync_protects_rollouts_from_sweep_delete_and_relocation() {
+        let fx = Fixture::new();
+        let original = fs::read(&fx.rollout).unwrap();
+        fs::write(fx.home.join("config.toml"), "model_provider = \"openai\"\n").unwrap();
+        let interrupted = std::panic::catch_unwind(|| {
+            crate::run_provider_sync_with_target_and_progress(Some(&fx.home), None, |progress| {
+                if progress.phase == crate::ProviderSyncProgressPhase::UpdatingIndexes
+                    && progress.applied_rewrite_files == 1
+                {
+                    panic!("simulated interruption");
+                }
+            })
+        });
+        assert!(interrupted.is_err());
+        let pending = crate::pending_recovery_journal(&fx.home).unwrap();
+        let written = fs::read(&fx.rollout).unwrap();
+        assert_ne!(written, original);
+        let sweep = fx.sweep();
+        assert_eq!(sweep.status, SweepStatus::Deferred);
+        assert_eq!(
+            sweep.deferred_reason.as_deref(),
+            Some("provider_sync_recovery_pending")
+        );
+        let session = SessionRef {
+            session_id: ID.into(),
+            title: "test".into(),
+            host_id: Some("local".into()),
+        };
+        let adapter =
+            crate::SQLiteStorageAdapter::new(&fx.db, BackupStore::new(fx.home.join("backups")));
+        let guard = crate::try_acquire_provider_sync_lifecycle_guard(Some(&fx.home)).unwrap();
+        let busy = adapter.delete_local(&session);
+        assert_eq!(busy.status, DeleteStatus::Failed);
+        assert!(busy.message.contains("mutation busy"));
+        drop(guard);
+        let direct = adapter.delete_local(&session);
+        assert_eq!(direct.status, DeleteStatus::Failed);
+        assert!(direct.message.contains("recovery is pending"));
+        let deleted = crate::delete_local_from_paths(
+            [fx.db.clone()],
+            BackupStore::new(fx.home.join("backups")),
+            &session,
+            Some(&fx.home),
+        );
+        assert_eq!(deleted.status, DeleteStatus::Failed);
+        assert!(deleted.message.contains("recovery is pending"));
+        let moved = crate::apply_session_relocation(
+            &fx.home,
+            &crate::SessionRelocationRequest::Move {
+                thread_ids: vec![ID.into()],
+                to: fx.home.to_string_lossy().into_owned(),
+            },
+            &fx.home.join("backups"),
+        );
+        assert!(
+            moved
+                .unwrap_err()
+                .to_string()
+                .contains("recovery is pending")
+        );
+        assert_eq!(fx.rows(), 1);
+        assert_eq!(fs::read(&fx.rollout).unwrap(), written);
+        let report =
+            crate::recover_provider_sync_from_backup(&fx.home, pending.parent().unwrap()).unwrap();
+        assert!(report.completed, "{report:?}");
+        assert_eq!(fs::read(&fx.rollout).unwrap(), original);
+        assert_eq!(fx.sweep().deleted, 1);
+    }
+
+    #[test]
     fn thread_writer_lock_alone_blocks_auto_delete() {
         let fx = Fixture::new();
         let file = File::create(fx.home.join(format!("thread-writer-locks/{ID}.lock"))).unwrap();
@@ -2430,6 +2656,12 @@ mod tests {
         let record = prepare_pending(&fx);
         db.execute("DELETE FROM thread_dynamic_tools WHERE position = 1", [])
             .unwrap();
+        db.execute_batch(
+            "ALTER TABLE threads ADD COLUMN recency_at INTEGER;
+             ALTER TABLE thread_dynamic_tools ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;
+             UPDATE thread_dynamic_tools SET enabled = 0 WHERE position = 2;",
+        )
+        .unwrap();
         fs::rename(&fx.rollout, fx.home.join("saved-rollout")).unwrap();
         reconcile_pending_retention_records(&fx.home, &fx.store).unwrap();
         assert_partial_undo(&fx, &record.operation_id);
@@ -2443,7 +2675,9 @@ mod tests {
         .unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["name"], "first");
+        assert_eq!(rows[0]["enabled"], 1);
         assert_eq!(rows[1]["name"], "second");
+        assert_eq!(rows[1]["enabled"], 0);
     }
 
     #[test]
@@ -2534,6 +2768,34 @@ mod tests {
             CREATE TABLE local_thread_catalog_hosts (host_id TEXT PRIMARY KEY, host_kind TEXT);
             INSERT INTO local_thread_catalog_hosts VALUES ('local','local'), ('remote','remote');").unwrap();
         catalog
+    }
+
+    #[test]
+    fn retention_preserves_remote_project_maps_and_restores_local_owner_hints() {
+        let fx = Fixture::new();
+        let path = fx.home.join(".codex-global-state.json");
+        let owner_key = "electron-owner-value:thread-workspace-root-hints:account";
+        let mut state = json!({
+            (owner_key): {(ID): "/project", "other": "/other"},
+            "thread-project-assignments": {(ID): {"projectKind": "local", "projectId": "p"}},
+            "thread-project-membership-host-ids": {(ID): "remote"},
+        });
+        let read = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+        fs::write(&path, state.to_string()).unwrap();
+        assert_eq!(fx.sweep().skipped["sidebar_host_unverified"], 1);
+        assert_eq!(fx.rows(), 1);
+        assert_eq!(read(), state);
+
+        state["thread-project-membership-host-ids"][ID] = json!("local");
+        fs::write(&path, state.to_string()).unwrap();
+        let summary = fx.sweep();
+        assert_eq!(summary.deleted, 1, "{summary:?}");
+        let after = read();
+        assert_eq!(after[owner_key], json!({"other": "/other"}));
+        assert_eq!(after["thread-project-assignments"], json!({}));
+        assert_eq!(after["thread-project-membership-host-ids"], json!({}));
+        undo_retention_record(&fx.home, &fx.store, &summary.operation_ids[0]).unwrap();
+        assert_eq!(read(), state);
     }
 
     #[test]

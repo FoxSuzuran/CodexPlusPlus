@@ -425,14 +425,69 @@
       .filter((item) => (Array.isArray(item.surfaces) && item.surfaces.length ? item.surfaces : ["sidebar"]).includes(surface));
   }
 
-  /** 校验拓展传入的 SVG 图标：只允许完整单一 <svg>…</svg>，拒绝脚本、事件属性、危险协议及尾部拼接杂物。 */
+  /** 校验拓展传入的 SVG 图标：只允许完整单一 <svg>…</svg>，优先用 DOMParser 做 XML 白名单校验，拒绝脚本、外链、样式、动画、事件属性、实体编码协议及尾部拼接杂物。 */
   function isSafeCodexPlusSvgMarkup(raw) {
     const text = String(raw ?? "").trim();
     if (!/^<svg[\s>]/i.test(text) || !/<\/svg>$/i.test(text)) return false;
     if (text.toLowerCase().indexOf("</svg>") !== text.length - 6) return false;
-    if (/<(?:script|foreignobject|iframe|object|embed)\b/i.test(text)) return false;
+    if (/<!(?:doctype|entity|\[cdata\[)/i.test(text) || /<\?/.test(text)) return false;
+    const decodeEntities = (value) => String(value ?? "")
+      .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+        const code = parseInt(hex, 16);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+      })
+      .replace(/&#([0-9]+);?/g, (_, dec) => {
+        const code = parseInt(dec, 10);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+      })
+      .replace(/&colon;/gi, ":")
+      .replace(/&tab;|&newline;/gi, "");
+    const hasDangerousValue = (value) => {
+      const decoded = decodeEntities(value);
+      const compact = decoded.replace(/[\u0000-\u0020]+/g, "").toLowerCase();
+      if (/(?:javascript|vbscript|data|file|http|https):/.test(compact)) return true;
+      for (const match of decoded.matchAll(/url\s*\(\s*([^)]*)\)/gi)) {
+        const inner = match[1].trim().replace(/^['"]|['"]$/g, "");
+        if (!/^#[a-zA-Z0-9_-]+$/.test(inner)) return true;
+      }
+      return false;
+    };
+    if (/<(?:script|foreignobject|iframe|object|embed|style|use|image|feimage|animate|animatemotion|animatetransform|set|a|handler|listener|link|meta|base)\b/i.test(text)) return false;
     if (/\bon[a-z]+\s*=/i.test(text)) return false;
-    if (/(?:javascript|vbscript|data\s*:\s*text\/html)\s*:/i.test(text)) return false;
+    if (/\b(?:href|xlink:href|src|action|formaction|style)\s*=/i.test(text)) return false;
+    const decodedCompact = decodeEntities(text).replace(/[\u0000-\u0020]+/g, "").toLowerCase();
+    if (/(?:javascript|vbscript|data:text\/html|data:image\/svg)/.test(decodedCompact)) return false;
+    if (typeof DOMParser === "function") {
+      try {
+        const doc = new DOMParser().parseFromString(text, "image/svg+xml");
+        const root = doc?.documentElement;
+        if (!root || (root.localName || root.tagName || "").toLowerCase() !== "svg") return false;
+        if (doc.querySelector("parsererror")) return false;
+        const allowedTags = new Set([
+          "svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon",
+          "defs", "lineargradient", "radialgradient", "stop", "clippath", "mask", "title", "desc",
+          "symbol", "pattern", "filter", "fegaussianblur", "feoffset", "feblend", "fecolormatrix",
+          "fecomponenttransfer", "fefunca", "fefuncr", "fefuncg", "fefuncb", "fecomposite", "femerge", "femergenode",
+          "text", "tspan",
+        ]);
+        for (const node of [root, ...root.querySelectorAll("*")]) {
+          const tag = (node.localName || node.tagName || "").toLowerCase();
+          if (!allowedTags.has(tag)) return false;
+          for (const attr of Array.from(node.attributes || [])) {
+            const name = (attr.name || "").toLowerCase();
+            const val = attr.value || "";
+            if (name.startsWith("on") || name === "style" || name === "href" || name === "xlink:href" || name === "src") return false;
+            if (name === "xmlns" || name.startsWith("xmlns:")) {
+              if (!/^https?:\/\/www\.w3\.org\/(?:2000\/svg|1999\/xlink)$/i.test(val.trim())) return false;
+              continue;
+            }
+            if (hasDangerousValue(val)) return false;
+          }
+        }
+      } catch {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -451,6 +506,7 @@
     return {
       row,
       session_id: ref.session_id,
+      host_id: ref.host_id,
       title: ref.title || row.getAttribute?.("data-app-action-sidebar-thread-title") || "",
       archived,
       resolve: () => (archived ? resolveArchivedThread(row) : Promise.resolve(sessionRefFromRow(row))),
@@ -468,10 +524,14 @@
     }
     const ref = sessionRefFromRow(row, { idOnly: true });
     const uncreated = !ref.session_id && isClientNewThreadId(row.getAttribute("data-app-action-sidebar-thread-id"));
-    const items = ref.session_id ? actions : actions.filter((item) => uncreated && item.scriptKey === "builtin:session-delete");
+    const items = actions.filter((item) => (ref.session_id && (!item.localOnly || ref.host_id === "local"))
+      || (uncreated && item.scriptKey === "builtin:session-delete"));
     const inlineItems = items.filter((item) => item.placement === "inline");
     // 菜单指纹：项变了（拓展注册 / 注销）就整组重建；空串表示没有菜单项，不渲染「…」按钮。
-    const moreMenuKey = items.filter((item) => item.placement !== "inline").map((item) => `ext:${item.id}`).join("|");
+    // 原生侧栏会复用同一个行节点，自绘项的闭包必须随归属一起重建。
+    const moreMenuKey = items.filter((item) => item.placement !== "inline")
+      .map((item) => typeof item.render === "function"
+        ? JSON.stringify([item.id, ref.host_id, ref.session_id]) : `ext:${item.id}`).join("|");
     const inlineKey = inlineItems.map((item) => item.id).join("|");
     const needsMoreMenu = !!moreMenuKey;
     if (!inlineItems.length && !needsMoreMenu) {
@@ -513,7 +573,7 @@
       moreMenu.hidden = true;
       // 会话行操作按注册顺序（order）追加。注册 / 注销会改变 moreMenuKey，
       // 触发整组重建并重新走一遍这里，所以拓展项不会因为重建而丢失。
-      appendCodexPlusExtensionRowActions(moreMenu, row, moreButton);
+      appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, items);
       const openMoreMenu = (event, { keyboard = false } = {}) => {
         event.preventDefault();
         event.stopPropagation();
@@ -579,9 +639,8 @@
     let fiber = reactKey ? node[reactKey] : null;
     for (let depth = 0; fiber && depth < 20; depth += 1, fiber = fiber.return) {
       const props = fiber.memoizedProps || fiber.pendingProps || {};
-      if (props.archivedThread?.id) return props.archivedThread;
-      const childThread = props.children?.props?.archivedThread;
-      if (childThread?.id) return childThread;
+      const thread = props.archivedThread || props.children?.props?.archivedThread;
+      if (thread?.id || thread?.sessionId || thread?.hostId || thread?.host_id) return thread;
     }
     return null;
   }
@@ -589,34 +648,46 @@
   function archivedThreadFromRow(row) {
     for (const node of [row, ...row.querySelectorAll("*")]) {
       const thread = reactArchivedThreadFromNode(node);
-      if (thread?.id || thread?.sessionId) return thread;
+      if (thread) return thread;
     }
     return null;
   }
 
   function archivedRefFromRow(row) {
     const archivedThread = archivedThreadFromRow(row);
-    if (archivedThread?.id || archivedThread?.sessionId) {
-      return { session_id: archivedThread.id || archivedThread.sessionId, title: archivedThread.title || row.querySelector(".truncate.text-base")?.textContent?.trim() || "Untitled session" };
+    // 归档行的测试标识和操作按钮链接都不是会话 ID。主机线索即使缺少 ID 也要保留。
+    const sidebar = row.getAttribute("data-app-action-sidebar-thread-id") ? sessionRefFromRow(row) : null;
+    const hosts = new Set([
+      archivedThread?.hostId, archivedThread?.host_id, sidebar?.host_id,
+      row.getAttribute("data-app-action-sidebar-thread-host-id"),
+    ].filter(Boolean));
+    const ids = [
+      archivedThread?.sessionId, archivedThread?.id, sidebar?.session_id,
+      row.getAttribute("data-session-id"), row.getAttribute("data-sidebar-archive-thread-id"),
+    ].filter(Boolean);
+    if (hosts.size > 1 || new Set(ids.map((id) => String(id).replace(/^local:/, ""))).size > 1) {
+      return { session_id: "", title: "" };
     }
-    const sidebarRef = sessionRefFromRow(row);
-    if (sidebarRef.session_id) return sidebarRef;
-    const titleNode = row.querySelector(".truncate.text-base, [data-thread-title], a, div");
-    const title = ((titleNode || row).textContent || "Untitled session")
-      .replace("取消归档", "")
-      .replace("删除", "")
-      .replace(/\d{4}年\d{1,2}月\d{1,2}日.*$/, "")
-      .replace(/\s+·\s+.*$/, "")
-      .trim()
-      .slice(0, 160);
-    return { session_id: "", title };
+    const [host] = hosts;
+    if (ids.length) {
+      return {
+        session_id: ids[0],
+        title: archivedThread?.title || sidebar?.title || row.querySelector(".truncate.text-base")?.textContent?.trim() || "Untitled session",
+        ...(host ? { host_id: host } : {}),
+      };
+    }
+    const titleNode = row.querySelector(".truncate.text-base, [data-thread-title]");
+    const title = (titleNode?.getAttribute("data-thread-title") || titleNode?.textContent || "").trim();
+    return { session_id: "", title, host_id: host };
   }
 
   async function resolveArchivedThread(row) {
     const ref = archivedRefFromRow(row);
-    if (ref.session_id) return ref;
+    if (ref.session_id || !ref.title || (ref.host_id && ref.host_id !== "local")) return ref;
     const resolved = await postJson("/archived-thread", { title: ref.title });
-    return resolved?.session_id ? resolved : ref;
+    const current = archivedRefFromRow(row);
+    if (!row.isConnected || current.session_id || current.title !== ref.title || current.host_id !== ref.host_id) return ref;
+    return resolved?.session_id && resolved.title === ref.title ? resolved : ref;
   }
 
   function stopArchivedButtonEvent(event) {

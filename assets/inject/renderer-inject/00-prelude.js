@@ -543,7 +543,7 @@
   const codexPlusSettingsKey = "codexPlusSettings";
   const codexThreadScrollKey = "codexThreadScroll";
   const codexServiceTierRequestOverrideVersion = "10";
-  const codexAppServerModelRequestPatchVersion = "51";
+  const codexAppServerModelRequestPatchVersion = "53";
   const codexAppServerClientCaptureMarker = "AppServerRequestClient is missing a message dispatcher";
   const codexAppServerClientCaptureAnchor = "async sendRequest(";
   const codexRemoteSessionRecoveryVersion = "8";
@@ -959,6 +959,7 @@
       typeof codexPlusRailWeixinId === "string" ? `#${codexPlusRailWeixinId}` : null,
       typeof codexPlusRailTasksId === "string" ? `#${codexPlusRailTasksId}` : null,
       typeof capacityAutoRetryChipId === "string" ? `#${capacityAutoRetryChipId}` : null,
+      typeof quotaAutoContinueChipId === "string" ? `#${quotaAutoContinueChipId}` : null,
     ].filter(Boolean).join(", ");
     document.querySelectorAll(selector).forEach((node) => {
       codexPlusTranslateInjectedSubtree(node);

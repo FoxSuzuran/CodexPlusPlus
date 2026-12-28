@@ -10,7 +10,7 @@ use codex_plus_core::app_paths::{
 use codex_plus_core::launcher::{
     CodexLaunch, DefaultLaunchHooks, LaunchHooks, LaunchOptions, MacosCleanupPolicy,
     MacosDebugLaunchAction, browser_identity_changed, build_codex_arguments,
-    build_codex_arguments_for_settings, build_codex_command, build_macos_cleanup_command,
+    build_codex_arguments_for_settings, build_codex_command,
     build_macos_open_command, build_packaged_activation, launch_and_inject_with_hooks,
     select_macos_debug_launch_action,
 };
@@ -121,9 +121,38 @@ fn app_paths_find_latest_windows_package_prefers_highest_version_app_dir() {
 }
 
 #[test]
-fn app_paths_find_latest_windows_package_accepts_chatgpt_desktop_migration() {
+fn app_paths_find_latest_windows_package_prefers_codex_over_chatgpt_desktop() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(temp.path().join("OpenAI.Codex_26.707.3748.0_x64__abc/app")).unwrap();
+    std::fs::create_dir_all(
+        temp.path()
+            .join("OpenAI.ChatGPT-Desktop_1.2026.133.0_x64__abc/app"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(
+        temp.path()
+            .join("OpenAI.ChatGPT-Desktop_2026.514.421.0_neutral_~_abc/app"),
+    )
+    .unwrap();
+
+    let latest = find_latest_codex_app_dir(temp.path()).unwrap();
+
+    assert_eq!(
+        latest,
+        temp.path()
+            .join("OpenAI.Codex_26.707.3748.0_x64__abc")
+            .join("app")
+    );
+    assert_eq!(codex_app_version(&latest).as_deref(), Some("26.707.3748.0"));
+    assert_eq!(
+        derive_packaged_app_user_model_id(&latest).as_deref(),
+        Some("OpenAI.Codex_abc!App")
+    );
+}
+
+#[test]
+fn app_paths_find_latest_windows_package_keeps_non_classic_chatgpt_desktop_fallback() {
+    let temp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(
         temp.path()
             .join("OpenAI.ChatGPT-Desktop_1.2026.133.0_x64__abc/app"),
@@ -214,7 +243,7 @@ fn app_paths_keep_explicit_store_path_override_without_re_resolving() {
 }
 
 #[test]
-fn app_paths_find_latest_windows_package_accepts_chatgpt_migration_across_roots() {
+fn app_paths_find_latest_windows_package_prefers_codex_over_chatgpt_desktop_across_roots() {
     let temp = tempfile::tempdir().unwrap();
     let root_a = temp.path().join("WindowsAppsA");
     let root_b = temp.path().join("WindowsAppsB");
@@ -224,7 +253,7 @@ fn app_paths_find_latest_windows_package_accepts_chatgpt_migration_across_roots(
 
     let latest = find_latest_codex_app_dir_from_roots(&[root_a, root_b]).unwrap();
 
-    assert!(latest.ends_with("OpenAI.ChatGPT-Desktop_1.2026.133.0_x64__abc/app"));
+    assert!(latest.ends_with("OpenAI.Codex_26.999.0.0_x64__abc/app"));
 }
 
 #[test]
@@ -1014,25 +1043,33 @@ fn launcher_keeps_packaged_codex_taskbar_identity_and_icons() {
 }
 
 #[test]
-fn local_relaunch_process_pattern_matches_literal_bundle_paths_only() {
+fn local_relaunch_only_targets_the_fixed_manager() {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/relaunch-local.mjs");
+        .join("../../scripts/local-build-processes.mjs");
     let fixture = r#"
-const fs = require('node:fs');
-const assert = require('node:assert/strict');
-const source = fs.readFileSync(process.argv[1], 'utf8');
-const fn = source.match(/^function localBundleProcessPattern\(bundle\) \{[^]*?^\}/m);
-assert.ok(fn);
-const pattern = new Function(fn[0] + '; return localBundleProcessPattern;')();
-const bundle = '/tmp/work+[fixture]/Codex++.app';
-const re = new RegExp(pattern(bundle));
-assert.ok(re.test(bundle + '/Contents/MacOS/CodexPlusPlus'));
-assert.ok(!re.test('/Applications/Codex++.app/Contents/MacOS/CodexPlusPlus'));
-assert.ok(!re.test('/tmp/work+[fixture]/Codexxx.app/Contents/MacOS/CodexPlusPlus'));
-assert.ok(!re.test(bundle + '.other/Contents/MacOS/CodexPlusPlus'));
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+const { isManagerCommand } = await import(pathToFileURL(process.argv[1]));
+const binary = '/tmp/work +[fixture]/Codex++.app/Contents/MacOS/CodexPlusPlus';
+for (const args of ['', ' --autostart', ' --show-update', ' -psn_0_42']) {
+    assert.ok(isManagerCommand(binary, binary + args));
+}
+for (const command of [
+    '/Applications/Codex++.app/Contents/MacOS/CodexPlusPlus',
+    binary.replace('Codex++.', 'Codexxx.'),
+    binary + '.other',
+    '/usr/bin/file ' + binary,
+    binary + ' --codex-plus-image-mcp --agent fixture',
+    binary + ' --codex-plus-deepseek-mcp',
+    binary + ' --codex-plus-jiajia-mcp',
+    binary + ' --codex-plus-hook',
+    binary + ' --unknown-role',
+]) {
+    assert.ok(!isManagerCommand(binary, command), command);
+}
 "#;
     let output = std::process::Command::new("node")
-        .args(["-e", fixture]).arg(script).output().unwrap();
+        .args(["--input-type=module", "-e", fixture]).arg(script).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
@@ -1109,6 +1146,7 @@ fn launcher_macos_open_command_waits_for_app_exit() {
     let command = build_macos_open_command(Path::new("/Applications/Codex.app"), 9229, &[]);
 
     assert_eq!(command[0], "open");
+    assert!(command.contains(&"-n".to_string()));
     assert!(command.contains(&"-W".to_string()));
     assert!(command.contains(&"-a".to_string()));
     assert!(command.contains(&"--args".to_string()));
@@ -1749,6 +1787,53 @@ async fn a_transient_forbidden_protocol_proxy_port_retries_until_it_can_bind() {
     );
 }
 
+#[tokio::test]
+async fn helper_bind_failure_rolls_back_migrated_sessions_and_preserves_the_retry() {
+    use codex_plus_core::codex_sqlite::{
+        apply_pending_thread_model_migration, peek_pending_thread_model_migration_to,
+        record_pending_thread_model_migration,
+    };
+
+    let _state = crate::common::IsolatedTestState::new();
+    let mut settings = official_mix_responses_settings();
+    settings.thread_model_follow_switch_enabled = true;
+    let hooks = FakeHooks::new(Arc::new(Mutex::new(Vec::new())))
+        .with_settings(settings)
+        .with_helper_bind_other_error("fixture bind failure");
+    let home = hooks.codex_home_dir();
+    let app = home.join("Codex.app");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::write(home.join("config.toml"), "model = 'new'\n").unwrap();
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE threads(id TEXT PRIMARY KEY, model TEXT);
+         INSERT INTO threads VALUES ('one','old'), ('two','new');
+         CREATE TABLE changes(id TEXT, model TEXT);
+         CREATE TRIGGER track_changes AFTER UPDATE OF model ON threads
+         BEGIN INSERT INTO changes VALUES (NEW.id, NEW.model); END;",
+    ).unwrap();
+    record_pending_thread_model_migration(&home, "old", "new").unwrap();
+    let error = launch_and_inject_with_hooks(
+        LaunchOptions {
+            app_dir: Some(app),
+            status_store: StatusStore::new(home.join("status.json")),
+            ..Default::default()
+        },
+        &hooks,
+    ).await.unwrap_err();
+    assert!(format!("{error:#}").contains("fixture bind failure"), "{error:#}");
+    let changes = db.prepare("SELECT id, model FROM changes ORDER BY rowid").unwrap()
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(changes, [
+        ("one".to_string(), "new".to_string()),
+        ("one".to_string(), "old".to_string()),
+    ]);
+    assert_eq!(peek_pending_thread_model_migration_to(&home).as_deref(), Some("new"));
+    assert_eq!(apply_pending_thread_model_migration(&home, true).unwrap(), 1);
+    assert!(peek_pending_thread_model_migration_to(&home).is_none());
+}
+
 /// 与占用/保留都无关的其他 bind 失败：错误原样冒泡，不误贴「被占用」「被保留」的标签。
 #[tokio::test]
 async fn an_unrelated_helper_bind_error_is_reported_as_is() {
@@ -2213,6 +2298,9 @@ async fn launch_starts_helper_when_chat_protocol_proxy_is_enabled() {
             vlm_api_key: String::new(),
             vlm_model: String::new(),
             vlm_base_url: String::new(),
+            vlm_provider_id: String::new(),
+            vlm_protocol: String::new(),
+            vlm_image_encoding: String::new(),
             user_agent: String::new(),
             sub2api_enabled: false,
             sub2api_multiplier: String::new(),
@@ -2221,6 +2309,7 @@ async fn launch_starts_helper_when_chat_protocol_proxy_is_enabled() {
             standard_openai_protocol: false,
             web_search_history_compat: false,
             local_compaction_prompt_at_end: false,
+            text_compaction: false,
             trust_upstream_catalog_lite: false,
             strict_responses_reasoning: false,
             strip_image_generation_tool: false,
@@ -2744,26 +2833,19 @@ async fn default_provider_sync_enabled_fails_instead_of_silently_skipping() {
 }
 
 #[test]
-fn launcher_macos_cleanup_command_targets_specific_app_bundle() {
-    let command = build_macos_cleanup_command(
-        Path::new("/Applications/OpenAI Codex.app"),
-        MacosCleanupPolicy::QuitIfNotPreviouslyRunning,
-    )
-    .expect("cleanup command should be allowed");
-
-    assert_eq!(command[0], "osascript");
-    assert!(command.iter().any(|part| part.contains("OpenAI Codex")));
-    assert!(!command.iter().any(|part| part == "Codex"));
+fn launcher_macos_cleanup_requires_the_captured_process_generation() {
+    let policy = MacosCleanupPolicy::QuitIfNotPreviouslyRunning;
+    assert!(policy.permits_quit(Some((15, 100)), (15, 100)));
+    assert!(!policy.permits_quit(Some((15, 100)), (16, 100)));
+    assert!(!policy.permits_quit(Some((15, 100)), (15, 101)));
+    assert!(!policy.permits_quit(None, (15, 100)));
+    assert!(!policy.permits_quit(Some((15, 0)), (15, 0)));
 }
 
 #[test]
 fn launcher_macos_cleanup_is_skipped_when_app_was_already_running() {
-    let command = build_macos_cleanup_command(
-        Path::new("/Applications/OpenAI Codex.app"),
-        MacosCleanupPolicy::SkipQuitBecauseAlreadyRunning,
-    );
-
-    assert_eq!(command, None);
+    let policy = MacosCleanupPolicy::SkipQuitBecauseAlreadyRunning;
+    assert!(!policy.permits_quit(Some((15, 100)), (15, 100)));
 }
 
 #[test]
@@ -2908,6 +2990,50 @@ async fn native_browser_lifecycle_uses_one_settings_snapshot_and_stops_on_succes
 }
 
 #[tokio::test]
+async fn confirmed_exit_runs_extension_after_once_across_monitor_cancellation_and_clones() {
+    if codex_plus_core::dsh_plugins::locate_node().is_none() {
+        eprintln!("跳过：本机没有 Node");
+        return;
+    }
+    let _state = crate::common::IsolatedTestState::new();
+    let mut hooks = FakeHooks::new(Arc::new(Mutex::new(Vec::new())));
+    let root = hooks.directory.path();
+    let app = root.join("Codex.app");
+    std::fs::create_dir(&app).unwrap();
+    let script = root.join("after.mjs");
+    std::fs::write(&script, r#"
+        import { appendFileSync } from "node:fs";
+        import { join } from "node:path";
+        export default ({ event, codexHome }) => appendFileSync(join(codexHome, "ran"), event + "\n");
+    "#).unwrap();
+    hooks.extension_after = Some(script);
+    hooks.settings.enhancements_enabled = true;
+    let exit = Arc::new(tokio::sync::Notify::new());
+    hooks.wait_until_exit = Some(exit.clone());
+    let handle = launch_and_inject_with_hooks(
+        LaunchOptions {
+            app_dir: Some(app),
+            status_store: StatusStore::new(root.join("latest-status.json")),
+            ..Default::default()
+        },
+        &hooks,
+    ).await.unwrap();
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(10), handle.monitor_codex_exit()).await.is_err());
+    assert!(!root.join("ran").exists());
+    handle.finish_codex_exit(Err(anyhow::anyhow!("monitor error"))).await.unwrap_err();
+    assert!(!root.join("ran").exists());
+    let clone = handle.clone();
+    exit.notify_one();
+    let (confirmed, natural) = tokio::join!(
+        handle.finish_codex_exit(Ok(codex_plus_core::launcher::CodexExitKind::Stopped)),
+        clone.wait_for_codex_exit()
+    );
+    confirmed.unwrap();
+    natural.unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("ran")).unwrap(), "after\n");
+}
+
+#[tokio::test]
 async fn launch_exit_saves_failed_terminal_state_with_complete_error_chain() {
     let _state = crate::common::IsolatedTestState::new();
     let temp = tempfile::tempdir().unwrap();
@@ -2989,6 +3115,7 @@ struct FakeHooks {
     record_identity_capture: bool,
     record_cua_proxy: bool,
     wait_until_exit: Option<Arc<tokio::sync::Notify>>,
+    extension_after: Option<PathBuf>,
 }
 
 impl FakeHooks {
@@ -3015,6 +3142,7 @@ impl FakeHooks {
             record_identity_capture: false,
             record_cua_proxy: false,
             wait_until_exit: None,
+            extension_after: None,
         }
     }
 
@@ -3080,6 +3208,18 @@ impl LaunchHooks for FakeHooks {
 
     fn state_dir(&self) -> PathBuf {
         self.directory.path().join("state")
+    }
+
+    fn extension_launches(&self) -> Vec<(String, serde_json::Value, codex_plus_core::extension_launch::ExtensionLaunch)> {
+        self.extension_after.iter().map(|script| (
+            "test".to_owned(),
+            serde_json::json!({}),
+            codex_plus_core::extension_launch::ExtensionLaunch {
+                after: Some(script.clone()),
+                timeout_secs: 5,
+                ..Default::default()
+            },
+        )).collect()
     }
 
     fn select_protocol_proxy_port(&self) -> u16 {

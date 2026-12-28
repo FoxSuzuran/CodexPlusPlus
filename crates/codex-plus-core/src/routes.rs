@@ -120,7 +120,7 @@ pub trait BridgeSettingsService: Send + Sync {
 
     /// 虚拟账号（本地 ChatGPT 兼容后端）当前是否实际生效；测试可覆盖。
     fn chatgpt_compat_active(&self) -> bool {
-        crate::chatgpt_compat_apply::enabled()
+        crate::chatgpt_compat_apply::enabled_for(&self.codex_home_dir())
     }
 
     /// 虚拟账号的账号级设置存储；测试可覆盖到临时目录。
@@ -181,9 +181,25 @@ fn finish_script_change(
     result: anyhow::Result<crate::user_scripts::UserScriptConfig>,
     sync: impl FnOnce(&UserScriptManager) -> Value,
 ) -> anyhow::Result<Value> {
-    sync(manager);
+    let report = sync(manager);
     result?;
-    manager.inventory()
+    crate::user_scripts::notify_user_scripts_changed(false);
+    Ok(script_sync_response(manager.inventory()?, &report, "拓展变更已保存"))
+}
+
+fn script_sync_response(mut result: Value, report: &Value, action: &str) -> Value {
+    if let Some(error) = report["error"].as_str() {
+        result["status"] = json!("warning");
+        result["sync_error"] = json!(error);
+        result["error"] = json!(error);
+        result["message"] = json!(format!("{action}，资源同步未完成：{error}。修复后请热重载拓展重试。"));
+    }
+    result
+}
+
+fn saved_extension_config(manager: &UserScriptManager, config: Value) -> Value {
+    let report = crate::extension_hooks::sync_default(manager);
+    script_sync_response(json!({"status": "ok", "config": config}), &report, "拓展配置已保存")
 }
 
 #[async_trait]
@@ -200,8 +216,8 @@ pub trait BridgeRuntimeService: Send + Sync {
     }
     async fn set_user_scripts_enabled(&self, enabled: bool) -> anyhow::Result<Value> {
         let manager = self.user_script_manager()?;
-        manager.set_global_enabled(enabled)?;
-        manager.inventory()
+        let result = manager.set_global_enabled(enabled);
+        finish_script_change(manager, result, crate::extension_hooks::sync_default)
     }
     async fn set_user_script_enabled(&self, key: String, enabled: bool) -> anyhow::Result<Value> {
         let manager = self.user_script_manager()?;
@@ -215,14 +231,16 @@ pub trait BridgeRuntimeService: Send + Sync {
     }
     /// 保存一个拓展包的配置（Codex 里「拓展」详情页的设置面板用），回 `{status, config}`，config 是生效配置。
     async fn set_extension_config(&self, key: String, values: serde_json::Map<String, Value>) -> anyhow::Result<Value> {
-        let config = self.user_script_manager()?.set_extension_config(&key, &values)?;
-        Ok(json!({ "status": "ok", "config": config }))
+        let manager = self.user_script_manager()?;
+        let config = manager.set_extension_config(&key, &values)?;
+        Ok(saved_extension_config(manager, config))
     }
     /// 同上，但只覆盖给出的项、其余已存的值保留。拓展自己调的 `saveConfig(values)` 走这个：
     /// 拓展常常只传改动的那一项，整份替换会把别的项（含密钥）悄悄打回默认值。
     async fn merge_extension_config(&self, key: String, values: serde_json::Map<String, Value>) -> anyhow::Result<Value> {
-        let config = self.user_script_manager()?.update_extension_config(&key, &values)?;
-        Ok(json!({ "status": "ok", "config": config }))
+        let manager = self.user_script_manager()?;
+        let config = manager.update_extension_config(&key, &values)?;
+        Ok(saved_extension_config(manager, config))
     }
     /// 拓展的 README（Codex 里「拓展」详情页的「细节」页签用），见 [`crate::user_scripts::UserScriptManager::extension_readme`]。
     async fn extension_readme(&self, key: String) -> anyhow::Result<Value> {
@@ -540,11 +558,43 @@ pub async fn handle_bridge_request(
             }
             Err(error) => Err(error),
         },
+        // 只读：额度恢复后自动继续用的额度可用性查询，不开放给第三方拓展白名单，不泄露凭据或地址。
+        "/quota/availability" => match ctx.settings.get_settings().await {
+            Ok(settings) => {
+                let model = payload
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                let availability = crate::gateway::quota::check_codex_quota_availability(
+                    &settings,
+                    &ctx.settings.gateway_store(),
+                    ctx.settings.chatgpt_compat_active(),
+                    model,
+                )
+                .await;
+                Ok(json!({
+                    "status": "ok",
+                    "source": availability.source,
+                    "state": availability.state,
+                    "observedAtMs": availability.observed_at_ms,
+                    "resetAtMs": availability.reset_at_ms,
+                }))
+            }
+            Err(_) => Ok(json!({
+                "status": "ok",
+                "source": "relay",
+                "state": "unknown",
+                "observedAtMs": null,
+                "resetAtMs": null,
+            })),
+        },
         "/dictation/status" => ctx.settings.get_settings().await.map(|settings| {
             let effective = crate::dictation::effective_settings(&settings);
             let mut status = crate::dictation::public_status(&effective);
             if effective.enabled {
                 status["helperToken"] = json!(crate::dictation::helper_token());
+                status["serviceRevision"] = json!(crate::dictation::service_revision(&effective));
             }
             status
         }),
@@ -623,7 +673,7 @@ pub async fn handle_bridge_request(
             Ok(settings) => {
                 let active = settings.chatgpt_compat_enabled && ctx.settings.chatgpt_compat_active();
                 if !active {
-                    Err(anyhow::anyhow!("当前未启用虚拟账号，无法写入兼容账号推理偏好"))
+                    Err(anyhow::anyhow!("当前未开启「解锁更多入口」，无法写入账号推理偏好"))
                 } else {
                     let store = ctx.settings.chatgpt_account_settings_store();
                     let baseline = crate::chatgpt_compat::settings_user_baseline_body();
@@ -673,7 +723,7 @@ pub async fn handle_bridge_request(
         "/hooks/test-run" => {
             crate::hooks_editor::test_run(&crate::codex_home::default_codex_home_dir(), &payload).await
         }
-        // Codex++ 设置页「上下文与压缩」（96-context-tuning.js）：把压缩 / 精简系统提示等键同步进通用配置。
+        // Codex++ 设置页「上下文与子代理」（96-context-tuning.js）：把压缩 / 精简系统提示等键同步进通用配置。
         // 不在拓展路由白名单里：会改 Codex++ 设置。
         "/session-tuning/read" => tokio::task::spawn_blocking(|| {
             crate::session_tuning::read(&crate::settings::SettingsStore::default())
@@ -948,30 +998,30 @@ pub async fn handle_bridge_request(
         "/session-index/report" => ctx.data.session_index_repair_report().await,
         "/export-markdown" => {
             let session = session_from_payload(&payload);
-            // 旧调用方不传主机。显式归属不明或远端的请求不能按同名 ID 查本机库。
-            if (payload.get("host_id").is_some() || payload.get("hostId").is_some())
-                && session.host_id.as_deref() != Some("local")
-            {
+            if !local_session_scope(&payload, &session) {
                 Err(anyhow::anyhow!("本地导出仅支持本机会话"))
             } else {
                 result_value(ctx.data.export_markdown(session).await)
             }
         }
-        "/thread-usage-history" if payload["daily"] == true => {
-            ctx.data.thread_usage_daily(session_from_payload(&payload)).await
-        }
-        "/thread-usage-history" if payload["finalPerTurn"] == true => {
-            ctx.data.thread_usage_badges(session_from_payload(&payload)).await
-        }
-        "/thread-usage-history" => {
-            ctx.data
-                .thread_usage_history(session_from_payload(&payload))
-                .await
-        }
-        "/thread-usage-live" => {
-            ctx.data
-                .thread_usage_live(session_from_payload(&payload))
-                .await
+        "/thread-usage-history" | "/thread-usage-live" => {
+            let session = session_from_payload(&payload);
+            let live = path == "/thread-usage-live";
+            if !local_session_scope(&payload, &session) {
+                let field = if live { "events" } else { "history" };
+                Ok(json!({
+                    "status": "failed", "session_id": session.session_id,
+                    "message": "本地用量仅支持本机会话", (field): []
+                }))
+            } else if live {
+                ctx.data.thread_usage_live(session).await
+            } else if payload["daily"] == true {
+                ctx.data.thread_usage_daily(session).await
+            } else if payload["finalPerTurn"] == true {
+                ctx.data.thread_usage_badges(session).await
+            } else {
+                ctx.data.thread_usage_history(session).await
+            }
         }
         "/usage/archive" => match ctx.settings.get_settings().await {
             Ok(settings) if settings.usage_history_enabled => {
@@ -1078,7 +1128,16 @@ pub async fn handle_bridge_request(
                 if ctx.settings.extension_route_declared(path)
                     && crate::whale_full::history_enabled(&ctx.settings.whale_ledger_path()) =>
             {
-                ctx.data.whale_session(session_from_payload(&payload)).await
+                let session = session_from_payload(&payload);
+                if local_session_scope(&payload, &session) {
+                    ctx.data.whale_session(session).await
+                } else {
+                    Ok(json!({
+                        "status":"unavailable", "complete":false, "sessionId":session.session_id,
+                        "message":"本地用量仅支持本机会话", "total":null, "today":null,
+                        "lastTurn":null, "model":null, "rateLimits":[]
+                    }))
+                }
             }
             Ok(_) => Ok(json!({"status": "disabled"})),
             Err(_) => Ok(json!({"status": "unavailable", "message": "无法读取挂件设置"})),
@@ -1249,8 +1308,7 @@ impl CoreSettingsService {
 #[async_trait]
 impl BridgeSettingsService for CoreSettingsService {
     async fn get_settings(&self) -> anyhow::Result<BackendSettings> {
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.load()).await?
+        self.store.clone().load_for_proxy().await
     }
 
     async fn usage_history_enabled(&self) -> anyhow::Result<bool> {
@@ -1346,8 +1404,7 @@ impl BridgeRuntimeService for CoreRuntimeService {
         let user_scripts = self.user_script_manager()?;
         let websocket_url = self.websocket_url.as_deref().context("Codex 页面尚未连接")?;
         if let Some(evaluator) = &self.user_script_evaluator {
-            evaluator(websocket_url, &user_scripts.build_initial_bundle()?)?;
-            return user_scripts.inventory();
+            return user_scripts.load_initial_with(|bundle| evaluator(websocket_url, bundle));
         }
         crate::user_scripts::load_scripts_at(websocket_url, user_scripts).await
     }
@@ -1383,13 +1440,16 @@ impl BridgeRuntimeService for CoreRuntimeService {
 
     async fn reload_user_scripts(&self) -> anyhow::Result<Value> {
         let user_scripts = self.user_script_manager()?;
+        let report = crate::extension_hooks::sync_default(user_scripts);
         let websocket_url = self.websocket_url.as_deref().context("Codex 页面尚未连接")?;
-        if let Some(evaluator) = &self.user_script_evaluator {
+        let result = if let Some(evaluator) = &self.user_script_evaluator {
             let bundle = user_scripts.build_reload_bundle()?;
             evaluator(websocket_url, &bundle)?;
-            return user_scripts.inventory();
-        }
-        crate::user_scripts::reload_scripts_at(websocket_url, user_scripts).await
+            user_scripts.inventory()?
+        } else {
+            crate::user_scripts::reload_scripts_at(websocket_url, user_scripts).await?
+        };
+        Ok(script_sync_response(result, &report, "拓展页面已重载"))
     }
 
     async fn cdp_targets(&self) -> anyhow::Result<Value> {
@@ -1545,7 +1605,8 @@ fn settings_payload_value(
         &settings.active_relay_profile(),
     );
     settings.dictation = crate::dictation::effective_settings(&settings);
-    let native_fast = crate::native_fast::runtime_settings(&settings);
+    let local_api =
+        crate::native_fast::local_api_modes(&crate::codex_home::default_codex_home_dir());
     // 页面心跳比较这两项，发拓展事件 relayProfile/switched、modelCatalog/changed（见 40-backend-settings.js）。
     let active_relay_profile_public = public_active_relay_profile(&settings);
     let catalog_fingerprint = model_catalog_fingerprint(&settings);
@@ -1624,12 +1685,15 @@ fn settings_payload_value(
         object.insert("codexMultiInstance".to_string(), Value::Bool(is_multi_instance));
         object.insert(
             "nativeFastLocalApiConfigured".to_string(),
-            Value::Bool(native_fast.native_fast_local_api_configured),
+            Value::Bool(local_api.fast),
         );
-        // 原生输入预测与 Fast 共用同一份本机自定义 API 判定，只读一次 config.toml。
         object.insert(
             "nativePredictionsLocalApiConfigured".to_string(),
-            Value::Bool(native_fast.native_fast_local_api_configured),
+            Value::Bool(local_api.predictions_provider.is_some()),
+        );
+        object.insert(
+            "nativePredictionsProvider".to_string(),
+            json!(local_api.predictions_provider),
         );
     }
     Ok(value)
@@ -2174,6 +2238,37 @@ fn parse_skill_frontmatter_brief(text: &str, fallback_id: &str) -> (String, Stri
     (name, description)
 }
 
+const MAX_LLM_PROXY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_capped_llm_proxy_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(length) = response.content_length()
+        && length > max_bytes as u64
+    {
+        anyhow::bail!("LLM Bridge 响应体过大");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+            anyhow::bail!("LLM Bridge 响应体过大");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn llm_proxy_has_env_proxy() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .into_iter()
+        .any(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty())
+        })
+}
+
 async fn llm_proxy_value(payload: Value) -> anyhow::Result<Value> {
     let url = validate_llm_proxy_url(
         payload
@@ -2205,10 +2300,41 @@ async fn llm_proxy_value(payload: Value) -> anyhow::Result<Value> {
         anyhow::bail!("LLM Bridge 请求体过大");
     }
 
-    let client = reqwest::Client::builder()
+    let mut client_builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_millis(timeout_ms))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+        .redirect(reqwest::redirect::Policy::none());
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("Base URL 缺少主机名"))?;
+    let trimmed_host = host.trim_start_matches('[').trim_end_matches(']');
+    if std::net::IpAddr::from_str(trimmed_host).is_err() {
+        let port = url.port_or_known_default().unwrap_or(443);
+        let has_proxy_env = llm_proxy_has_env_proxy();
+        match tokio::net::lookup_host((trimmed_host, port)).await {
+            Ok(addrs) => {
+                let resolved: Vec<std::net::SocketAddr> = addrs.collect();
+                if resolved
+                    .iter()
+                    .any(|addr| is_blocked_llm_proxy_ip(addr.ip()))
+                {
+                    anyhow::bail!("Base URL 不得指向本机或私有网络");
+                }
+                if resolved.is_empty() && !has_proxy_env {
+                    anyhow::bail!("Base URL 域名解析为空");
+                }
+                if !resolved.is_empty() && !has_proxy_env {
+                    client_builder = client_builder.resolve_to_addrs(trimmed_host, &resolved);
+                }
+            }
+            Err(err) => {
+                if !has_proxy_env {
+                    anyhow::bail!("Base URL 域名解析失败：{err}");
+                }
+            }
+        }
+    }
+
+    let client = client_builder.build()?;
     let response = client
         .post(url)
         .headers(llm_proxy_headers(&payload)?)
@@ -2223,15 +2349,7 @@ async fn llm_proxy_value(payload: Value) -> anyhow::Result<Value> {
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    if let Some(length) = response.content_length() {
-        if length > 4 * 1024 * 1024 {
-            anyhow::bail!("LLM Bridge 响应体过大");
-        }
-    }
-    let bytes = response.bytes().await?;
-    if bytes.len() > 4 * 1024 * 1024 {
-        anyhow::bail!("LLM Bridge 响应体过大");
-    }
+    let bytes = read_capped_llm_proxy_body(response, MAX_LLM_PROXY_RESPONSE_BYTES).await?;
     let body_text = String::from_utf8_lossy(&bytes).to_string();
     let body_json = if content_type
         .split(';')
@@ -2270,39 +2388,46 @@ fn validate_llm_proxy_url(raw: &str) -> anyhow::Result<reqwest::Url> {
     Ok(url)
 }
 
+fn is_blocked_llm_proxy_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.is_unspecified()
+                || ip.octets()[0] == 0
+                || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 fn is_blocked_llm_proxy_host(host: &str) -> bool {
     let host = host
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_lowercase();
     if host.is_empty()
         || host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
+        || host.ends_with(".internal")
     {
         return true;
     }
     if let Ok(ip) = std::net::IpAddr::from_str(&host) {
-        return match ip {
-            std::net::IpAddr::V4(ip) => {
-                ip.is_loopback()
-                    || ip.is_private()
-                    || ip.is_link_local()
-                    || ip.is_multicast()
-                    || ip.is_broadcast()
-                    || ip.is_documentation()
-                    || ip.octets()[0] == 0
-                    || ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1])
-            }
-            std::net::IpAddr::V6(ip) => {
-                ip.is_loopback()
-                    || ip.is_unspecified()
-                    || ip.is_multicast()
-                    || (ip.segments()[0] & 0xfe00) == 0xfc00
-                    || (ip.segments()[0] & 0xffc0) == 0xfe80
-            }
-        };
+        return is_blocked_llm_proxy_ip(ip);
     }
     false
 }
@@ -2398,6 +2523,12 @@ fn thread_goal_result_value(result: anyhow::Result<Value>) -> Value {
     }
 }
 
+// 旧调用方不传主机。显式归属不明或远端的请求不能按同名 ID 查本机库。
+fn local_session_scope(payload: &Value, session: &SessionRef) -> bool {
+    session.host_id.as_deref() == Some("local")
+        || (payload.get("host_id").is_none() && payload.get("hostId").is_none())
+}
+
 fn session_from_payload(payload: &Value) -> SessionRef {
     let parse_host = |value: &Value| {
         value
@@ -2438,7 +2569,7 @@ pub fn devtools_url(debug_port: u16, target_id: &str) -> String {
 }
 
 #[test]
-fn failed_config_save_after_removal_still_clears_owned_hooks() {
+fn unreadable_config_preserves_package_until_removal_can_clear_owned_hooks() {
     use std::fs;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -2458,9 +2589,17 @@ fn failed_config_save_after_removal_still_clears_owned_hooks() {
     assert!(text().contains(crate::extension_hooks::HOOK_FLAG));
     fs::create_dir(&config).unwrap(); // 目录不能作为配置文件读写。
     let result = manager.delete_user_script_with_trash("user:demo", &root.join("trash"));
-    assert!(!package.exists());
+    assert!(package.join("codexpp.json").is_file());
+    assert!(!root.join("trash/demo").exists());
+    fs::remove_dir(&config).unwrap();
     let err = finish_script_change(&manager, result, sync).unwrap_err();
     assert!(err.to_string().contains("读取拓展配置"), "{err}");
+    assert!(text().contains(crate::extension_hooks::HOOK_FLAG));
+
+    let result = manager.delete_user_script_with_trash("user:demo", &root.join("trash"));
+    finish_script_change(&manager, result, sync).unwrap();
+    assert!(!package.exists());
+    assert!(root.join("trash/demo/codexpp.json").is_file());
     assert!(!text().contains(crate::extension_hooks::HOOK_FLAG));
 }
 
@@ -2573,6 +2712,70 @@ mod dictation_bridge_route_tests {
             assert!(result["message"].as_str().unwrap().contains("未授权"));
         }
     }
+
+    #[tokio::test]
+    async fn switching_services_discards_old_credentials_and_rejects_in_flight_audio() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        let first = MockServer::start().await;
+        let next = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "text": "local" })))
+            .mount(&next)
+            .await;
+        store
+            .update(json!({
+                "enhancementsEnabled": true,
+                "dictation": { "enabled": true, "baseUrl": first.uri(), "apiKey": "fixture-voice" },
+                "codexAppStepwiseEnabled": true,
+                "codexAppStepwiseBaseUrl": first.uri(),
+                "codexAppStepwiseModel": "fixture",
+                "codexAppStepwiseApiKey": "fixture-suggestions"
+            }))
+            .unwrap();
+        let ctx = BridgeContext::with_test_settings(store, dir.path().to_owned());
+        let before = handle_bridge_request(ctx.clone(), "/dictation/status", json!({})).await;
+        assert!(before["serviceRevision"].is_string());
+        let settings = handle_bridge_request(
+            ctx.clone(),
+            "/settings/set",
+            json!({ "dictation": { "provider": "api", "baseUrl": next.uri() } }),
+        )
+        .await;
+        assert_eq!(settings["dictation"]["apiKeyConfigured"], false);
+        let settings = handle_bridge_request(
+            ctx.clone(),
+            "/settings/set",
+            json!({ "codexAppStepwiseBaseUrl": next.uri() }),
+        )
+        .await;
+        assert_eq!(settings["codexAppStepwiseApiKeyConfigured"], false);
+        assert_eq!(settings["codexAppStepwiseApiKeyEnv"], "");
+
+        let payload = |status: &Value| {
+            json!({
+                "helperToken": status["helperToken"], "serviceRevision": status["serviceRevision"],
+                "requestId": uuid::Uuid::new_v4().to_string(), "audioBase64": "AA==",
+                "mimeType": "audio/webm"
+            })
+        };
+        let stale =
+            handle_bridge_request(ctx.clone(), "/dictation/transcribe", payload(&before)).await;
+        assert_eq!(stale["status"], "failed");
+        assert!(stale["message"].as_str().unwrap().contains("重录"));
+        let test = handle_bridge_request(ctx.clone(), "/stepwise/test", json!({})).await;
+        assert_eq!(test["status"], "failed");
+        assert!(next.received_requests().await.unwrap().is_empty());
+        let after = handle_bridge_request(ctx.clone(), "/dictation/status", json!({})).await;
+        assert_ne!(before["serviceRevision"], after["serviceRevision"]);
+        let result = handle_bridge_request(ctx, "/dictation/transcribe", payload(&after)).await;
+        assert_eq!(result["text"], "local");
+        let calls = next.received_requests().await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].headers.contains_key("authorization"));
+    }
 }
 
 #[cfg(test)]
@@ -2609,6 +2812,7 @@ mod dictation_disabled_route_tests {
         let status = handle_bridge_request(ctx.clone(), "/dictation/status", json!({})).await;
         assert_eq!(status["enabled"], false);
         assert!(status.get("helperToken").is_none());
+        assert!(status.get("serviceRevision").is_none());
         let response = handle_bridge_request(ctx, "/dictation/transcribe", json!({
             "requestId": uuid::Uuid::new_v4().to_string(), "helperToken": crate::dictation::helper_token(), "audioBase64": "AA==", "mimeType": "audio/wav"
         })).await;
@@ -2735,6 +2939,73 @@ mod chatgpt_compat_visibility_route_tests {
         )
         .await;
         assert_eq!(res["status"], "failed");
-        assert!(res["message"].as_str().unwrap().contains("虚拟账号"));
+        assert!(res["message"].as_str().unwrap().contains("解锁更多入口"));
+        assert!(!res["message"].as_str().unwrap().contains("虚拟账号"));
+    }
+}
+
+#[cfg(test)]
+mod llm_proxy_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn llm_proxy_blocks_ipv4_mapped_cgnat_private_link_local_and_ula() {
+        for blocked in [
+            "https://[::ffff:127.0.0.1]/v1/chat/completions",
+            "https://[::ffff:169.254.169.254]/latest/meta-data",
+            "https://[::ffff:10.0.0.1]/v1",
+            "https://[::ffff:100.64.0.1]/v1",
+            "https://100.64.0.1/v1",
+            "https://169.254.169.254/v1",
+            "https://[fe80::1]/v1",
+            "https://[fc00::1]/v1",
+            "https://localhost./v1",
+            "https://metadata.google.internal/v1",
+        ] {
+            assert!(
+                validate_llm_proxy_url(blocked).is_err(),
+                "expected blocked URL: {blocked}"
+            );
+        }
+        assert!(validate_llm_proxy_url("https://api.openai.com/v1/chat/completions").is_ok());
+    }
+
+    #[tokio::test]
+    async fn llm_proxy_streaming_body_read_enforces_byte_cap_on_chunked_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /ok ") {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\ntest\r\n0\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let client = reqwest::Client::new();
+        let ok_resp = client.get(format!("http://{addr}/ok")).send().await.unwrap();
+        assert_eq!(read_capped_llm_proxy_body(ok_resp, 8).await.unwrap(), b"test");
+
+        let big_resp = client.get(format!("http://{addr}/big")).send().await.unwrap();
+        let err = read_capped_llm_proxy_body(big_resp, 8).await.unwrap_err();
+        assert!(err.to_string().contains("响应体过大"), "{err}");
+
+        server.await.unwrap();
     }
 }

@@ -156,6 +156,14 @@
       if (codexPlusBackendSettings.providerSyncEnabled) {
         const prepared = await prepareCodexThreadProviderWithTimeout(method, params, hostId, sendRequest, internalResume);
         if (prepared === false) return params;
+        if (prepared?.staleOfficial) {
+          params = { ...params, modelProvider: prepared.targetProvider };
+          delete params.model_provider;
+          if (params.config?.model_provider === "openai") {
+            params.config = { ...params.config };
+            delete params.config.model_provider;
+          }
+        }
       }
       if (!params.threadId) return params;
       const specified = (value) => typeof value === "string" && !!value.trim();
@@ -218,6 +226,11 @@
         } else if (status === "active") {
           if (read.thread.modelProvider !== target) warnCodexActiveOldProvider();
           return params;
+        } else if (!codexPlusBackendSettings.providerSyncEnabled && codexGatewayRecoveryEnabled()
+            && target === "custom" && read.thread.modelProvider === "openai"
+            && !read.thread.ephemeral && params.intent !== "view") {
+          // app-server 不允许只靠 resume 参数改变已保存的归属（#3975）。
+          throw new Error("此会话属于官方供应商。如需迁移历史会话，请在「会话 → Codex → 修复与维护」开启「切换供应商时同步会话归属」，然后重启 Codex。");
         } else if (status === "idle" && read.thread.modelProvider === target) {
           return params;
         } else if (status !== "notLoaded" && read.thread.modelProvider !== target) {
@@ -422,7 +435,12 @@
       if (signature() !== before) throw new Error("供应商配置已变化，请重新打开会话");
       const sourceProvider = read.thread.modelProvider;
       const requestedProvider = params.modelProvider ?? params.model_provider ?? params.config?.model_provider;
-      const targetProvider = managed?.provider ?? (requestedProvider === "codex_plus_managed"
+      // 旧会话的恢复参数可能仍带 openai。仅在开启同步且网关与内核均确认使用 custom 时迁移。
+      const staleOfficial = codexPlusBackendSettings.providerSyncEnabled && !managed && codexGatewayRecoveryEnabled()
+        && (requestedProvider === "openai" || (requestedProvider === "custom" && params.config?.model_provider === "openai"))
+        && ["openai", "custom"].includes(sourceProvider)
+        && config.config.model_provider === "custom" && codexRemoteSessionTargetProvider() === "custom";
+      const targetProvider = managed?.provider ?? (requestedProvider === "codex_plus_managed" || staleOfficial
         ? codexRemoteSessionTargetProvider() || config.config.model_provider || "openai"
         : requestedProvider ?? config.config.model_provider ?? "openai");
       if (targetProvider === "codex_plus_managed" && !managed) return null;
@@ -438,7 +456,9 @@
         && sourceProvider !== "codex_plus_managed" && targetProvider !== "codex_plus_managed";
       if (!codexPlusBackendSettings.providerSyncEnabled && !managed
           && sourceProvider !== "codex_plus_managed" && runtimeProvider !== "codex_plus_managed") return null;
-      if (!needsIndex && runtimeProvider === targetProvider && !state.pending) return null;
+      if (!needsIndex && runtimeProvider === targetProvider && !state.pending) {
+        return staleOfficial ? { sourceProvider, targetProvider, staleOfficial } : null;
+      }
       if (window.__codexPlusContextRefreshPending?.has(threadId)
           || window.__codexPlusConnectionRecoveryPending?.has(threadId)) {
         throw new Error("此会话正在检查连接，请稍后重新发送");
@@ -493,16 +513,19 @@
           if (runtimeProvider !== targetProvider) warnCodexActiveOldProvider();
           return null;
         }
+        let rawUnsubscribed = false;
         if (client) {
           if (cached?.resumeState !== "needs_resume") {
             await client.unsubscribeInactiveConversation(threadId);
             signal?.throwIfAborted();
           } else if (current.thread.status.type !== "notLoaded") {
             // 恢复期间再次接入时，宿主缓存仍是 needs_resume，但服务端已重新加载。
+            rawUnsubscribed = true;
             await sendRequest("thread/unsubscribe", { threadId }, options);
             signal?.throwIfAborted();
           }
         } else {
+          rawUnsubscribed = true;
           await sendRequest("thread/unsubscribe", { threadId }, options);
           signal?.throwIfAborted();
         }
@@ -514,7 +537,19 @@
             : await sendRequest("thread/read", { threadId, includeTurns: false }, options);
           signal?.throwIfAborted();
           if (client ? after?.resumeState === "needs_resume" : after.thread.status.type === "notLoaded") break;
-          if (Date.now() >= unloadDeadline) throw new Error("旧供应商会话尚未卸载，请稍后重试");
+          if (Date.now() >= unloadDeadline) {
+            if (rawUnsubscribed && resumeBeforeTurn) {
+              // 卸载超时仍中止发送（绝不沿用旧供应商），但先恢复原订阅，防止界面卡在「正在发送」。
+              state.resuming = ++codexThreadProviderResumeSequence;
+              try {
+                await sendRequest("thread/resume", { threadId, excludeTurns: true },
+                  { ...options, __codexPlusProviderResume: state.resuming });
+              } catch {} finally {
+                state.resuming = null;
+              }
+            }
+            throw new Error("旧供应商会话尚未卸载，请稍后重试");
+          }
           await new Promise((resolve) => setTimeout(resolve, unloadWaitOptions().pollMs));
           signal?.throwIfAborted();
         }
@@ -581,7 +616,7 @@
       const prepared = state.pending;
       state.pending = null;
       // 宿主使用原来的 resume 候选恢复；旧客户端也保留原始 model/effort 参数。
-      return prepared;
+      return staleOfficial ? { ...prepared, staleOfficial } : prepared;
     } finally {
       unlock();
     }
@@ -815,15 +850,27 @@
               resumed = null;
             }
           }
-          const deadline = Date.now() + 70000;
+          const gatewayUnloadTimeoutMs = window.__codexPlusGatewayUnloadTimeoutMs ?? 70000;
+          const gatewayUnloadPollMs = window.__codexPlusGatewayUnloadPollMs ?? 500;
+          const deadline = Date.now() + gatewayUnloadTimeoutMs;
           while (!unloaded && Date.now() < deadline) {
             const current = await sendRequest("thread/read", { threadId, includeTurns: false }, options);
             signal.throwIfAborted();
             unloaded = current.thread.status.type === "notLoaded";
-            if (!unloaded) await new Promise((resolve) => setTimeout(resolve, 500));
+            if (!unloaded) await new Promise((resolve) => setTimeout(resolve, gatewayUnloadPollMs));
             signal.throwIfAborted();
           }
-          if (!unloaded) throw new Error("会话仍被占用，无法重新连接本地服务，请稍后重新发送");
+          if (!unloaded) {
+            // 卸载超时仍中止发送（绝不沿用旧连接），但先恢复订阅，防止界面卡在「正在发送」。
+            state.resuming = --codexGatewayResumeSequence;
+            try {
+              await sendRequest("thread/resume", { threadId, excludeTurns: true },
+                { ...options, __codexPlusProviderResume: state.resuming });
+            } catch {} finally {
+              state.resuming = null;
+            }
+            throw new Error("会话仍被占用，无法重新连接本地服务，请稍后重新发送");
+          }
           if (!resumed) {
             mayContinueNatively = false;
             state.resuming = --codexGatewayResumeSequence;
@@ -1669,6 +1716,7 @@
   }
 
   async function loadBackendSettingsState(timeoutMs = 0) {
+    if (typeof codexPlusBackendWrites !== "undefined" && codexPlusBackendWrites.size) return false;
     const seq = codexPlusBackendSettingsSeq;
     try {
       const settings = await (timeoutMs > 0
@@ -1694,11 +1742,12 @@
         codexAppNativeFastUnlock: codexPlusBackendSettings.codexAppNativeFastUnlock === true,
         nativeFastLocalApiConfigured: codexPlusBackendSettings.nativeFastLocalApiConfigured === true,
       });
-      // 原生输入预测只接收自己的开关和本机 API 布尔投影。
+      // 预测用供应商 ID 核对实际会话，不能转发完整的供应商配置。
       globalThis.window?.__codexPlusNativePredictions?.runtime?.update?.({
         enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
         codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
         nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
+        nativePredictionsProvider: codexPlusBackendSettings.nativePredictionsProvider ?? null,
       });
     } catch (_) {
       return false;

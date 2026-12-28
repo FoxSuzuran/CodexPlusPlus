@@ -11,6 +11,7 @@ import { onTabListKeyDown } from "./tablist-keys";
 import { formatTokens } from "./gateway-model";
 import { Switch } from "./gateway-ui";
 import { announceBackendSettingsChanged } from "./settings-events";
+import { isWindowVisible, subscribeWindowVisibility } from "./window-visibility";
 import { appConfirm } from "./app-dialog";
 import { Menu, MenuItem } from "./ManagementPages";
 import { t, tf } from "@/i18n";
@@ -92,7 +93,8 @@ export function ClaudeLocalizationScreen(
     finally { if (mounted.current) setDeliveryBusy(false); }
   };
   const [status, setStatus] = useState<CommandResult<ClaudeLocalizationStatus> | null>(claudeLocalizationMemo.status);
-  const [busy, setBusy] = useState<string | null>(null);
+  const resumedPreparation = useRef(claudeLocalizationMemo.preparing).current;
+  const [busy, setBusy] = useState<string | null>(resumedPreparation ? "prepare" : null);
   const [error, setError] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<ClaudeSettingsTab>("providers");
@@ -103,12 +105,13 @@ export function ClaudeLocalizationScreen(
   const [localBusy, setLocalBusy] = useState<string | null>(claudeLocalMemo.autoDetected ? null : "detect");
   const [localError, setLocalError] = useState<string | null>(null);
   const [dictationModelStatus, setDictationModelStatus] = useState<DictationLocalModelStatus | null>(null);
+  const dictationPollTimer = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
   const localPending = useRef(false);
   const localGeneration = useRef(0);
   /** 制作增强版时宿主推送的阶段进度（0-100）。 */
   const [progress, setProgress] = useState<{ percent: number; message: string } | null>(null);
   const mounted = useRef(true);
-  const pending = useRef(false);
+  const pending = useRef(Boolean(resumedPreparation));
   const statusGeneration = useRef(0);
   const [bashTimeoutDraft, setBashTimeoutDraft] = useState<ClaudeBashTimeoutSettings | null>(
     claudeLocalizationMemo.status?.status === "ok"
@@ -130,7 +133,13 @@ export function ClaudeLocalizationScreen(
   }, []);
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+      if (dictationPollTimer.current) {
+        clearInterval(dictationPollTimer.current);
+        dictationPollTimer.current = undefined;
+      }
+    };
   }, []);
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -151,6 +160,21 @@ export function ClaudeLocalizationScreen(
     }
     else setError(result.message);
   };
+  // 同一次制作可能跨越多次换页。重新挂载时继续等待原请求，让新页面也收到最终的重建判断。
+  useEffect(() => {
+    if (!resumedPreparation) return;
+    let cancelled = false;
+    void resumedPreparation.then(
+      (result) => { if (!cancelled) accept(result); },
+      (cause) => { if (!cancelled) setError(stringifyError(cause)); },
+    ).finally(() => {
+      if (cancelled) return;
+      pending.current = false;
+      setBusy(null);
+      setProgress(null);
+    });
+    return () => { cancelled = true; };
+  }, [resumedPreparation]);
   const acceptLocal = (result: CommandResult<ClaudeLocalStatus>) => {
     if (result.status === "ok") {
       claudeLocalMemo.status = result;
@@ -212,7 +236,6 @@ export function ClaudeLocalizationScreen(
     pending.current = true;
     setLocalBusy("dictation");
     setLocalError(null);
-    let pollTimer: ReturnType<typeof setInterval> | undefined;
     const refreshModelStatus = async () => {
       try {
         const model = await invoke<DictationLocalModelStatus>("dictation_local_model_status");
@@ -246,37 +269,64 @@ export function ClaudeLocalizationScreen(
       }
       announceBackendSettingsChanged();
       await refreshModelStatus();
-      pollTimer = setInterval(() => void refreshModelStatus(), 750);
+      if (mounted.current) {
+        if (dictationPollTimer.current) clearInterval(dictationPollTimer.current);
+        dictationPollTimer.current = setInterval(() => void refreshModelStatus(), 750);
+      }
       const downloaded = await invoke<CommandResult<DictationLocalModelStatus>>("download_dictation_local_model");
       if (downloaded.status !== "ok") throw new Error(downloaded.message);
-      setDictationModelStatus(downloaded);
+      if (mounted.current) setDictationModelStatus(downloaded);
       acceptLocal(await invoke<CommandResult<ClaudeLocalStatus>>("claude_local_status"));
     } catch (cause) {
       if (mounted.current) setLocalError(stringifyError(cause));
     } finally {
-      if (pollTimer) clearInterval(pollTimer);
+      if (dictationPollTimer.current) {
+        clearInterval(dictationPollTimer.current);
+        dictationPollTimer.current = undefined;
+      }
       localPending.current = false;
       pending.current = false;
       if (mounted.current) setLocalBusy(null);
     }
   };
   useEffect(() => {
-    if ((!localStatus?.running && !localStatus?.claudeRunning) || localBusy !== null) return;
+    if (!(localStatus?.running || localStatus?.claudeRunning) || localBusy !== null) return;
     let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const generation = localGeneration.current;
-    const poll = async () => {
-      try {
-        const result = await invoke<CommandResult<ClaudeLocalStatus>>("claude_local_status");
-        if (cancelled || !mounted.current || localPending.current || generation !== localGeneration.current) return;
-        if (result.status === "ok") acceptLocal(result);
-      } catch { /* 状态探测失败保留上次结果，手动检测仍可显示具体错误。 */ }
-      if (!cancelled && mounted.current && generation === localGeneration.current) {
-        timer = setTimeout(() => void poll(), 3000);
-      }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const windowVisible = () => (typeof isWindowVisible === "function" ? isWindowVisible() : true);
+    const schedule = () => {
+      if (cancelled || !windowVisible()) return;
+      timer = setTimeout(async () => {
+        if (cancelled || localPending.current || !windowVisible()) return;
+        const generation = localGeneration.current;
+        try {
+          const result = await invoke<CommandResult<ClaudeLocalStatus>>("claude_local_status");
+          if (!cancelled && mounted.current && !localPending.current && generation === localGeneration.current && result.status === "ok") {
+            acceptLocal(result);
+          }
+        } catch {
+          // 轮询失败留到下一轮，避免刷屏打断操作。
+        } finally {
+          schedule();
+        }
+      }, 3000);
     };
-    timer = setTimeout(() => void poll(), 3000);
-    return () => { cancelled = true; clearTimeout(timer); };
+    const unsubscribeVisibility = typeof subscribeWindowVisibility === "function"
+      ? subscribeWindowVisibility((visible) => {
+          if (cancelled) return;
+          if (!visible) {
+            if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+          } else if (timer === undefined) {
+            schedule();
+          }
+        })
+      : undefined;
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      unsubscribeVisibility?.();
+    };
   }, [localStatus?.running, localStatus?.claudeRunning, localBusy]);
   const refresh = async () => {
     if (pending.current) return;
@@ -311,7 +361,7 @@ export function ClaudeLocalizationScreen(
       .catch(() => undefined);
   }, []);
   const act = async (action: "prepare" | "launch" | "restore" | "check") => {
-    if (pending.current || localPending.current) return false;
+    if (pending.current || localPending.current || claudeLocalizationMemo.preparing) return false;
     pending.current = true;
     statusGeneration.current++;
     setBusy(action); setError(null);
@@ -332,17 +382,22 @@ export function ClaudeLocalizationScreen(
     if (action === "prepare") setProgress({ percent: 0, message: t("准备开始…") });
     let succeeded = false;
     try {
-      const result = await invoke<CommandResult<ClaudeLocalizationStatus>>("claude_localization_action", { action });
+      const request = invoke<CommandResult<ClaudeLocalizationStatus>>("claude_localization_action", { action });
+      if (action === "prepare") claudeLocalizationMemo.preparing = request;
+      const result = await request;
       // 失败响应里的 data 是空对象：直接覆盖状态会让下面的渲染读到不存在的字段
       // （曾经就是这样整页白屏的），所以只有成功时才更新状态。
       if (launching && result.status !== "ok") clearLaunchNotice();
       accept(result);
-      succeeded = result.status === "ok";
+      succeeded = result.status === "ok" && (action !== "prepare" || (result.prepared && !result.needsRebuild));
     } catch (cause) { if (mounted.current) { if (launching) clearLaunchNotice(); setError(stringifyError(cause)); } }
     finally {
       pending.current = false;
       if (mounted.current) setBusy(null);
-      if (action === "prepare") setTimeout(() => { if (mounted.current) setProgress(null); }, 1500);
+      if (action === "prepare") {
+        delete claudeLocalizationMemo.preparing;
+        if (mounted.current) setTimeout(() => { if (mounted.current) setProgress(null); }, 1500);
+      }
     }
     return succeeded;
   };

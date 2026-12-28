@@ -154,31 +154,73 @@
   }
 
   async function setBackendSetting(key, value) {
-    const seq = ++codexPlusBackendSettingsSeq;
     const previous = typeof codexPlusBackendSettingsSnapshot === "function" ? codexPlusBackendSettingsSnapshot() : null;
-    codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: value };
-    codexPlusBackendSettingsLoaded = true;
+    const saving = writeCodexPlusBackendSetting(key, value, { [key]: value });
     if (typeof emitCodexPlusSettingsChanged === "function") emitCodexPlusSettingsChanged(key, value, false);
     refreshCodexPlusBackendToggles();
     try {
-      const settings = await postJson("/settings/set", { [key]: value });
-      if (seq === codexPlusBackendSettingsSeq) {
-        codexPlusBackendSettings = { ...codexPlusBackendSettings, ...settings };
-        globalThis.window?.__codexPlusNativeFastUnlock?.runtime?.update?.({
-          enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
-          codexAppNativeFastUnlock: codexPlusBackendSettings.codexAppNativeFastUnlock === true,
-          nativeFastLocalApiConfigured: codexPlusBackendSettings.nativeFastLocalApiConfigured === true,
-        });
-        globalThis.window?.__codexPlusNativePredictions?.runtime?.update?.({
-          enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
-          codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
-          nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
-        });
-        if (typeof emitCodexPlusSettingsChanged === "function") emitCodexPlusSettingsChanged(key, value, true);
-        if (previous && typeof emitCodexPlusRelaySettingsEvents === "function") emitCodexPlusRelaySettingsEvents(previous, codexPlusBackendSettings);
+      const saved = await saving;
+      if (typeof emitCodexPlusSettingsChanged === "function") {
+        emitCodexPlusSettingsChanged(key, saved ? saved[key] : codexPlusBackendSettings[key], !!saved);
       }
+      if (!saved) return false;
+      globalThis.window?.__codexPlusNativeFastUnlock?.runtime?.update?.({
+        enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
+        codexAppNativeFastUnlock: codexPlusBackendSettings.codexAppNativeFastUnlock === true,
+        nativeFastLocalApiConfigured: codexPlusBackendSettings.nativeFastLocalApiConfigured === true,
+      });
+      globalThis.window?.__codexPlusNativePredictions?.runtime?.update?.({
+        enhancementsEnabled: codexPlusBackendSettings.enhancementsEnabled !== false,
+        codexAppNativePredictions: codexPlusBackendSettings.codexAppNativePredictions === true,
+        nativePredictionsLocalApiConfigured: codexPlusBackendSettings.nativePredictionsLocalApiConfigured === true,
+        nativePredictionsProvider: codexPlusBackendSettings.nativePredictionsProvider ?? null,
+      });
+      if (previous && typeof emitCodexPlusRelaySettingsEvents === "function") emitCodexPlusRelaySettingsEvents(previous, codexPlusBackendSettings);
+      return true;
     } finally {
       refreshCodexPlusBackendToggles();
+    }
+  }
+
+  // 同字段串行提交，失败时从最后一次确认值重放后续修改。不同字段可以并发，
+  // 只有没有交叠的请求才可采用整份回执，避免把其他字段回退到旧快照。
+  const codexPlusBackendWrites = new Map();
+  async function writeCodexPlusBackendSetting(key, value, remotePatch) {
+    const seq = ++codexPlusBackendSettingsSeq;
+    const isolated = !codexPlusBackendWrites.size;
+    const field = codexPlusBackendWrites.get(key) || { saved: codexPlusBackendSettings[key], pending: [] };
+    const previous = field.tail;
+    let finish;
+    field.tail = new Promise((resolve) => { finish = resolve; });
+    const apply = key === "dictation" ? (base) => ({ ...base, ...value }) : () => value;
+    field.pending.push(apply);
+    codexPlusBackendWrites.set(key, field);
+    codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: apply(codexPlusBackendSettings[key]) };
+    if (previous) await previous;
+    let result;
+    try {
+      result = await postJson("/settings/set", remotePatch);
+      if (!result || typeof result !== "object" || (result.status && result.status !== "ok")
+          || !Object.prototype.hasOwnProperty.call(result, key)) {
+        throw new Error(result?.message || "未收到保存结果");
+      }
+      field.saved = result[key];
+      if (isolated && seq === codexPlusBackendSettingsSeq) {
+        codexPlusBackendSettings = { ...codexPlusBackendSettings, ...result };
+      }
+      codexPlusBackendSettingsLoaded = true;
+      return result;
+    } catch (error) {
+      if (typeof showToast === "function") showToast(`保存失败：${error?.message || "未连接"}`, { type: "error" });
+      return null;
+    } finally {
+      field.pending.shift();
+      const current = field.pending.reduce((base, update) => update(base), field.saved);
+      codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: current };
+      if (current === undefined) delete codexPlusBackendSettings[key];
+      if (!field.pending.length) codexPlusBackendWrites.delete(key);
+      codexPlusBackendSettingsSeq += 1;
+      finish();
     }
   }
 
@@ -676,6 +718,28 @@
     return `<button type="button" class="codex-plus-toggle" data-codex-user-script-key="${escapeHtml(local.key)}" data-enabled="${String(!!local.enabled)}" role="switch" aria-checked="${String(!!local.enabled)}" aria-label="启用 ${escapeHtml(name)}"><span></span></button>`;
   }
 
+  function codexPlusExtensionUpdateAvailable(local, item) {
+    if (!local || !item) return false;
+    const installed = local.package?.version || local.version;
+    const stable = /^v?\d+(?:\.\d+)*$/i;
+    if (stable.test(installed) && stable.test(item.version)) {
+      const order = compareCodexVersions(item.version, installed);
+      if (order !== 0) return order > 0;
+    }
+    return local.package?.channel !== "local" && !!item.updateAvailable;
+  }
+
+  function codexPlusDetailReinstall(local, item) {
+    if (!item || item.kind === "mine") return '<span hidden data-codex-detail-reinstall></span>';
+    const community = item.kind === "community";
+    const key = community ? item.repo : item.id;
+    const source = community ? "community" : item.kind === "package" ? "package" : "market";
+    const preparing = codexPlusPackageInstalling || codexPlusExtensionSources.community.preparing;
+    const disabled = preparing || !codexPlusUserScriptsLoaded || item.compatible === false;
+    const update = codexPlusExtensionUpdateAvailable(local, item);
+    return `<button type="button" class="codex-plus-extensions-detail-button${update ? " codex-plus-extensions-detail-primary" : ""}" data-codex-detail-reinstall data-codex-${source}-install="${escapeHtml(key)}"${disabled ? " disabled" : ""}>${preparing === key ? "正在准备…" : update ? "更新" : "重新安装"}</button>`;
+  }
+
   /** 同一底栏，操作分别绑定本地 key、清单 id 和远程 repo，不能混用。 */
   function codexPlusExtensionCardActions(entry, item, market) {
     const { script: local, name, kind } = entry;
@@ -687,7 +751,7 @@
     const actions = [];
     const menu = [];
     const option = (label, attrs, danger = false) => menu.push(`<button type="button" class="codex-plus-menu-item" role="menuitem" ${attrs}${danger ? ' data-danger="true"' : ""}>${label}</button>`);
-    const community = kind === "community";
+    const community = kind === "community" || item?.kind === "community";
     const isPackage = item?.kind === "package";
     const key = community ? repo : item?.id;
     const installAttr = community ? "data-codex-community-install" : isPackage ? "data-codex-package-install" : "data-codex-market-install";
@@ -722,8 +786,8 @@
       else actions.push(`<button type="button" class="codex-plus-extensions-detail-button" ${action}>${label}</button>`);
       option("删除 GitHub 仓库", `data-codex-published-action="deleteRepo" ${attrs}`, true);
     }
-    if (market && local) {
-      option(item.updateAvailable && pkg?.channel !== "local" ? "更新" : "重新安装", `${installAttr}="${escapeHtml(key)}"${disabled}`);
+    if (local?.source === "user" && item && kind !== "mine") {
+      option(codexPlusExtensionUpdateAvailable(local, item) ? "更新" : "重新安装", `${installAttr}="${escapeHtml(key)}"${disabled}`);
     }
     if (local?.source === "user") option("删除本地拓展", `data-codex-extensions-uninstall="${escapeHtml(local.key)}"`, true);
     if (menu.length) {
@@ -946,10 +1010,7 @@
     const author = codexPlusExtensionAuthor(local, marketItem);
     const description = locale?.description || local?.package?.description || local?.description || marketItem?.description || "";
     const isInstalled = !!local;
-    // 拓展包按锁定提交比对（后端算好，本机源码不算有更新）；单文件脚本按版本号比对。
-    const updateAvailable = marketItem?.kind === "package"
-      ? isInstalled && local.package?.channel !== "local" && !!marketItem.updateAvailable
-      : local?.market_id && marketItem?.version && local.version !== marketItem.version;
+    const updateAvailable = codexPlusExtensionUpdateAvailable(local, marketItem);
 
     // 详情沿用列表的内容宽度，管理操作保持独立。
     const sourceLabel = codexPlusScriptSourceLabel(local, marketItem);
@@ -964,11 +1025,8 @@
     if (isInstalled) {
       actions.push(codexPlusExtensionToggle(local, name));
       // 内置脚本在只读目录里，删不掉；只给用户目录的脚本提供卸载。
-      // 精选拓展包有审核过的新提交：和管理器一样直接给「更新」，走同一条确认安装流程。
-      if (updateAvailable && marketItem?.kind === "package") {
-        actions.push(`<button type="button" class="codex-plus-extensions-detail-button codex-plus-extensions-detail-primary" data-codex-package-install="${escapeHtml(marketItem.id)}"${pending ? " disabled" : ""}>${codexPlusPackageInstalling === marketItem.id ? "正在准备…" : "更新"}</button>`);
-      }
       if (local?.source === "user") {
+        actions.push(codexPlusDetailReinstall(local, marketItem));
         actions.push(`<button type="button" class="codex-plus-extensions-detail-button" data-codex-extensions-uninstall="${escapeHtml(local.key)}">卸载</button>`);
       }
       // 和 VS Code 一样，头部的齿轮直达「设置」页签。
@@ -1063,13 +1121,16 @@
   /** merge 为 true：只覆盖给出的项，其余已存的值保留。 */
   async function saveCodexPlusExtensionConfig(key, values, merge = false) {
     const result = await postJson("/user-scripts/set-config", { key, values: values && typeof values === "object" ? values : {}, merge });
-    if (!result || result.status !== "ok") throw new Error(result?.message || "拓展配置没有保存");
+    if (!result || (result.status !== "ok" && !(result.status === "warning" && result.sync_error))) {
+      throw new Error(result?.message || "拓展配置没有保存");
+    }
     codexPlusInventoryRequest = null;
     const config = result.config && typeof result.config === "object" ? result.config : {};
     const local = (codexPlusUserScripts.scripts || []).find((script) => script.key === key);
     if (local?.package) local.package.config = config;
     const applied = window.__codexPlusUserScripts?.updateConfig?.(key, config);
-    if (applied !== "applied") await reloadUserScriptsAfterChange();
+    if (applied !== "applied") await reloadUserScriptsAfterChange(result);
+    else if (result.sync_error) showToast(result.message, { type: "warn" });
     return config;
   }
 
@@ -1091,7 +1152,7 @@
     if (codexPlusExtensionsSelected?.kind === "installed" && codexPlusExtensionsSelected.key === key) {
       codexPlusExtensionsSelected = null;
     }
-    await reloadUserScriptsAfterChange();
+    await reloadUserScriptsAfterChange(result);
   }
 
   /** 启停用户脚本：写开关后热重载，页面里的实例才会真的卸下 / 装上。 */
@@ -1105,7 +1166,7 @@
         showToast(result?.message || "拓展开关没有保存", { type: "error" });
         return;
       }
-      await reloadUserScriptsAfterChange();
+      await reloadUserScriptsAfterChange(result);
     } finally {
       codexPlusPendingScriptToggles.delete(key);
     }
@@ -1118,7 +1179,7 @@
    * 打开的拓展也要等下次启动才装上。重载失败时仍刷新清单，开关状态至少准确。
    */
   let codexPlusPendingScriptReloads = 0;
-  async function reloadUserScriptsAfterChange() {
+  async function reloadUserScriptsAfterChange(change) {
     codexPlusPendingScriptReloads++;
     let result;
     try {
@@ -1129,10 +1190,12 @@
     codexPlusInventoryRequest = null;
     if (result?.scripts) {
       applyCodexPlusUserScripts(result);
+      if (result.sync_error) showToast(change?.sync_error ? change.message : result.message, { type: "warn" });
       return;
     }
-    if (result?.status === "unknown") showToast(result.message, { type: "warn" });
-    else showToast(`拓展重载失败：${result?.message || "未知错误"}，重启 Codex 后生效`, { type: "error" });
+    const warning = change?.sync_error ? change.message + "\n" : "";
+    if (result?.status === "unknown") showToast(warning + result.message, { type: "warn" });
+    else showToast(warning + `拓展重载失败：${result?.message || "未知错误"}，重启 Codex 后生效`, { type: "error" });
     await loadUserScripts("/user-scripts/list", {}, result?.status === "unknown");
   }
 
@@ -1317,11 +1380,21 @@
       : { ...previous, loaded: true, message: result?.message || "拓展加载失败" };
     if (JSON.stringify(previous) === JSON.stringify(next)) return;
     codexPlusScriptMarket = next;
+    if (codexPlusExtensionsSelected?.kind === "installed") refreshCodexPlusExtensionAside();
     if (!codexPlusExtensionsSelected && codexPlusExtensionsFilter !== "dsh") refreshCodexPlusExtensionsView();
   }
 
   async function installScriptFromMarket(id) {
     if (!id || codexPlusPackageInstalling || codexPlusExtensionSources.community.preparing) return;
+    const current = codexPlusUserScripts.scripts.find((script) => script.market_id === id);
+    if (current) {
+      const answer = await codexPlusAsk({
+        title: `替换 ${current.name}？`,
+        message: "安装会覆盖本地脚本，包括你对文件的修改。原文件会先备份。",
+        options: [{ value: "replace", label: "覆盖并安装" }, { value: "keep", label: "保留本地" }],
+      });
+      if (answer?.value !== "replace") return;
+    }
     codexPlusPackageInstalling = id;
     refreshCodexPlusExtensionsView();
     let result;
@@ -1383,7 +1456,13 @@
     if (permissions.managerData?.length) lines.push(`读取管理器数据：${list(permissions.managerData)}`);
     for (const route of permissions.routes || []) lines.push(`本地路由 ${route}`);
     if (permissions.preload?.length) lines.push(`页面最早期脚本 ${list(permissions.preload)}：在 Codex 自己的脚本之前运行`);
+    if (permissions.claudeButtons?.length) lines.push(codexPlusTf("Claude Code 按钮：{0}", [list(permissions.claudeButtons)]));
+    if (permissions.claudeTools?.length) lines.push(codexPlusTf("Claude Code 工具：{0}", [list(permissions.claudeTools)]));
+    if (permissions.claudeEvents?.length) lines.push(codexPlusTf("Claude Code 事件：{0}", [list(permissions.claudeEvents)]));
+    if (permissions.claudeMethods?.length) lines.push(codexPlusTf("Claude Desktop 页面可调用后台方法：{0}", [list(permissions.claudeMethods)]));
     if (permissions.renderer?.length) lines.push(`在 Codex 页面里运行脚本：${permissions.renderer.join("、")}`);
+    if (permissions.claudeRenderer?.length) lines.push(codexPlusTf("在 Claude Desktop 页面里运行脚本：{0}", [list(permissions.claudeRenderer)]));
+    if (permissions.claudeStyles?.length) lines.push(codexPlusTf("在 Claude Desktop 页面里加载样式：{0}", [list(permissions.claudeStyles)]));
     return lines;
   }
 
@@ -1410,7 +1489,7 @@
         ? `本机已装 ${prepared.conflict.repo || ""} 的${prepared.conflict.channel === "official" ? "官方" : "精选"}版本 ${prepared.id}，社区里的同 id 拓展不能替换它。`
         : prepared.conflict.source === "github"
         ? `本机已有来自 ${prepared.conflict.repo || ""} 的同名拓展 ${prepared.id}，安装会替换它（旧版本移到备份目录）。`
-        : `本机已有手动或对话生成的同名拓展 ${prepared.id}，安装会替换它（旧版本移到备份目录）。`
+        : `本地拓展 ${prepared.id} 可能含有未发布的改动。安装会替换本地文件，原目录将移到备份目录。`
       : "";
     const message = [
       trust,
@@ -1425,11 +1504,12 @@
     const options = [{ value: "install", label: `${verb}（暂不启用）` }, { value: "enable", label: `${verb}并启用` }];
     // codexPlusAsk 将最后一个选项设为回车默认项，重装时保持原开关。
     if (codexPlusLocalForRepo(prepared)?.enabled === false) options.reverse();
+    if (prepared.conflict) options.push({ value: "keep", label: "保留本地" });
     return codexPlusAsk({
       title: `安装 ${prepared.name || fallbackName}`,
       message,
       options,
-    });
+    }).then((answer) => answer?.value === "keep" ? null : answer);
   }
 
   /**
@@ -1465,7 +1545,7 @@
       codexPlusScriptMarket = codexPlusScriptMarketFromPayload(result);
       const installed = result.installed || {};
       const tips = [answer.value === "enable" ? `${name} 已安装并启用` : `${name} 已安装，尚未启用`];
-      if (installed.hooksError) tips.push(`Codex 钩子配置未能同步：${installed.hooksError}`);
+      if (installed.hooksError) tips.push(codexPlusTf("拓展资源同步未完成：{0}。修复后请热重载拓展重试。", [installed.hooksError]));
       else if (installed.hooksAdded) tips.push("Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效");
       showToast(tips.join("。"), installed.hooksError ? { type: "warn" } : null);
       // 装好后热重载，拓展立刻跑起来（与启停流程一致）；重载会顺带刷新本地清单。
@@ -2164,7 +2244,7 @@
     };
     // 这一页自己的分组：右边只显示选中的一组（页面整块重画后，MutationObserver 在绘制前补回 data-active），
     // 选中的组记在同一个 localStorage 键里。
-    const section = sectionNav ? { entry: codexPlusActiveEntry(), nav: sectionNav, active: codexPlusSectionNavActive(sectionNav) } : null;
+    const section = sectionNav ? { entry: codexPlusActiveEntry(), nav: sectionNav, active: codexPlusSectionNavActive(sectionNav), collapsed: false } : null;
     codexPlusEmbeddedSection = section;
     const syncSection = () => {
       if (section && pageBody) {
@@ -2204,6 +2284,13 @@
         return;
       }
       const link = button.getAttribute("data-codex-plus-page-link");
+      // 点的就是开着的这一页：收起 / 展开它下面的分组，右边的内容不动（#3957）。
+      if (section && link === section.entry) {
+        section.collapsed = !section.collapsed;
+        render();
+        nav.querySelector(`[data-codex-plus-page-link="${section.entry}"]`)?.focus?.({ preventScroll: true });
+        return;
+      }
       if (link) return openCodexPlusFoldedPage(link);
       const group = button.getAttribute("data-codex-plus-settings-nav");
       if (!group) return;
@@ -2515,7 +2602,7 @@
     // 拓展注册的设置分区（registerSettingsSection）：内置分组各自配独立线性图标，其余第三方分区用「模块」图标兜底。
     "dream-skin": ['0 0 16 16', '<path d="M8 2a6 6 0 1 0 1.4 11.83c.6-.15.92-.82.68-1.39-.24-.56.16-1.19.77-1.19h1.15a2.5 2.5 0 0 0 2.5-2.5C14.5 4.95 11.6 2 8 2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"></path><circle cx="5.4" cy="7.2" r=".85" fill="currentColor"></circle><circle cx="7.9" cy="5.2" r=".85" fill="currentColor"></circle><circle cx="10.7" cy="6.6" r=".85" fill="currentColor"></circle>'], // 皮肤（调色板）
     "daily-ui": ['0 0 16 16', '<rect x="2" y="2.5" width="12" height="11" rx="2" stroke="currentColor" stroke-width="1.35"></rect><path d="M6 2.5v11" stroke="currentColor" stroke-width="1.35"></path><path d="M8.5 6h3M8.5 9.5h2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"></path>'], // 界面与日常操作（侧栏布局）
-    "context-tuning": ['0 0 16 16', '<path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"></path><circle cx="5.5" cy="4.5" r="1.4" fill="var(--codex-plus-bg-primary, #171717)" stroke="currentColor" stroke-width="1.35"></circle><circle cx="10.5" cy="8" r="1.4" fill="var(--codex-plus-bg-primary, #171717)" stroke="currentColor" stroke-width="1.35"></circle><circle cx="6.5" cy="11.5" r="1.4" fill="var(--codex-plus-bg-primary, #171717)" stroke="currentColor" stroke-width="1.35"></circle>'], // 上下文与压缩（调节滑块）
+    "context-tuning": ['0 0 16 16', '<path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"></path><circle cx="5.5" cy="4.5" r="1.4" fill="var(--codex-plus-bg-primary, #171717)" stroke="currentColor" stroke-width="1.35"></circle><circle cx="10.5" cy="8" r="1.4" fill="var(--codex-plus-bg-primary, #171717)" stroke="currentColor" stroke-width="1.35"></circle><circle cx="6.5" cy="11.5" r="1.4" fill="var(--codex-plus-bg-primary, #171717)" stroke="currentColor" stroke-width="1.35"></circle>'], // 上下文与子代理（调节滑块）
     "hooks-editor": ['0 0 16 16', '<path fill-rule="evenodd" clip-rule="evenodd" d="M8 1.59766C9.39452 1.59766 10.5254 2.72853 10.5254 4.12305C10.5254 5.33728 9.66764 6.34981 8.52539 6.5918V11.0342C8.52556 12.2139 9.47942 13.1717 10.6592 13.1758C11.8447 13.1798 12.8084 12.2197 12.8086 11.0342V9.95215L11.8086 10.6797C11.5742 10.8498 11.2457 10.7977 11.0752 10.5635C10.9049 10.329 10.9571 10.0006 11.1914 9.83008L12.7324 8.70898C13.2008 8.36838 13.8581 8.70314 13.8584 9.28223V11.0342C13.8582 12.801 12.4221 14.2316 10.6553 14.2256C9.5416 14.2216 8.56418 13.6464 7.99609 12.7793C7.42476 13.6433 6.44623 14.2148 5.33301 14.2148C3.57068 14.2147 2.14197 12.7857 2.1416 11.0234V9.28223C2.1416 8.70306 2.79918 8.36833 3.26758 8.70898L4.80859 9.83008C5.04289 10.0006 5.09511 10.329 4.9248 10.5635C4.75431 10.7977 4.42581 10.8498 4.19141 10.6797L3.19141 9.95215V11.0234C3.19178 12.2058 4.15058 13.1649 5.33301 13.165C6.51559 13.165 7.47424 12.2059 7.47461 11.0234V6.5918C6.33236 6.34981 5.47461 5.33728 5.47461 4.12305C5.47461 2.72853 6.60548 1.59766 8 1.59766ZM8 2.64844C7.18538 2.64844 6.52539 3.30843 6.52539 4.12305C6.52539 4.93767 7.18538 5.59766 8 5.59766C8.81462 5.59766 9.47461 4.93767 9.47461 4.12305C9.47461 3.30843 8.81462 2.64844 8 2.64844Z" fill="currentColor"></path>'], // 原生「钩子」
     "feature-lab": ['0 0 16 16', '<path d="M10.7639 7.975C11.0539 7.975 11.2893 8.21044 11.2893 8.50039C11.2891 8.79017 11.0537 9.02578 10.7639 9.02578H8.69751C8.40779 9.02565 8.17232 8.79009 8.17212 8.50039C8.17212 8.21052 8.40767 7.97513 8.69751 7.975H10.7639Z" fill="currentColor"></path><path d="M5.02661 5.46231C5.23163 5.25729 5.56377 5.2573 5.7688 5.46231L6.98462 6.67813C7.25433 6.94821 7.25444 7.38565 6.98462 7.65567L5.7688 8.87149C5.56381 9.07623 5.23158 9.07627 5.02661 8.87149C4.82168 8.66653 4.82182 8.33433 5.02661 8.1293L5.98853 7.16641L5.02661 6.20449C4.82163 5.99949 4.82165 5.66733 5.02661 5.46231Z" fill="currentColor"></path><path fill-rule="evenodd" clip-rule="evenodd" d="M7.2561 1.13418C7.73078 0.92667 8.2717 0.926585 8.74634 1.13418L12.7405 2.88125C13.4166 3.17717 13.8536 3.84633 13.8538 4.58438V8.38125C13.8538 10.1831 13.2191 11.5903 12.2014 12.6684C11.1953 13.7339 9.83514 14.4574 8.40356 14.9564L8.39966 14.9574C8.14413 15.044 7.86712 15.041 7.61353 14.9496C6.17841 14.454 4.81353 13.7338 3.80396 12.6693C2.78265 11.5924 2.14575 10.1849 2.14575 8.38125V4.58438C2.14594 3.84613 2.58358 3.17705 3.26001 2.88125L7.2561 1.13418ZM8.32544 2.0961C8.11904 2.00585 7.88342 2.00589 7.677 2.0961L3.68091 3.84414C3.38676 3.97277 3.19672 4.26336 3.19653 4.58438V8.38125C3.19653 9.91061 3.72656 11.0608 4.56665 11.9467C5.31218 12.7326 6.31853 13.3274 7.45923 13.7748L7.9563 13.9574L7.96802 13.9613C7.99845 13.9726 8.03201 13.9737 8.06274 13.9633C9.40244 13.4958 10.5895 12.8452 11.4377 11.9467C12.2751 11.0596 12.804 9.90981 12.804 8.38125V4.58438C12.8038 4.26348 12.6136 3.97187 12.3196 3.84317L8.32544 2.0961Z" fill="currentColor"></path>'], // 原生「配置」
     "ext-permissions": ['0 0 20 20', '<path fill-rule="evenodd" clip-rule="evenodd" d="M6.99512 2.7002C7.44919 2.7002 7.89367 2.83504 8.27148 3.08691L9.93164 4.19336C10.1014 4.30652 10.3009 4.36719 10.5049 4.36719H15.2998C16.8645 4.36719 18.1335 5.6356 18.1338 7.2002V14.334C18.1338 15.9723 16.8053 17.3006 15.167 17.3008H4.83301C3.19471 17.3006 1.86621 15.9723 1.86621 14.334V5.66699C1.86639 4.0288 3.19482 2.70037 4.83301 2.7002H6.99512ZM16.8662 9.80078H3.13379V14.334C3.13379 15.2728 3.89427 16.034 4.83301 16.0342H15.167C16.1057 16.034 16.8662 15.2728 16.8662 14.334V9.80078ZM3.13379 8.5332H16.8662V7.2002C16.866 6.33516 16.1649 5.63379 15.2998 5.63379H10.5049C10.0508 5.63379 9.60633 5.49992 9.22852 5.24805L7.56836 4.14062C7.39867 4.02757 7.19902 3.96777 6.99512 3.96777H4.83301C3.89438 3.96795 3.13396 4.72837 3.13379 5.66699V8.5332Z" fill="currentColor"></path>'], // 原生「存储」
@@ -2543,23 +2630,25 @@
   }
 
   /**
-   * 开着的那一页自己的分组（远程控制、微信连接，installCodexPlusEmbeddedNav 设置）：{ entry, nav, active }。
-   * 分组挂在左栏那一项下面，右边只显示选中的一组。
+   * 开着的那一页自己的分组（远程控制、微信连接，installCodexPlusEmbeddedNav 设置）：{ entry, nav, active, collapsed }。
+   * 分组挂在左栏那一项下面，右边只显示选中的一组；再点那一项收起分组，重新打开页面时恢复展开。
    */
   let codexPlusEmbeddedSection = null;
 
   /**
    * 左栏最上面的「页面」一节：收进 Codex++ 入口的页面，点一项打开那一页。
    * 设置页和图标栏悬浮卡片共用；当前开着的那一页标成选中（设置页本身开着时一项都不选）。
-   * 开着的那一页有自己的分组时，分组缩进列在它下面，选中的是分组，页面那一项不再整行高亮。
+   * 开着的那一页有自己的分组时，分组缩进列在它下面，选中的是分组，页面那一项不再整行高亮；
+   * 分组收起后看不到选中项，改回页面那一项高亮。
    */
   function codexPlusFoldedPagesNavHtml() {
     const current = codexPlusActiveEntry();
     return `
       <div class="codex-plus-page-nav-section-title" role="presentation">页面</div>${codexPlusFoldedPages().map((page) => {
       const section = page.entry === current && codexPlusEmbeddedSection?.entry === page.entry ? codexPlusEmbeddedSection : null;
-      const on = page.entry === current && !section;
-      const children = section
+      const expanded = Boolean(section) && !section.collapsed;
+      const on = page.entry === current && !expanded;
+      const children = expanded
         ? `
       <div class="codex-plus-page-nav-children" role="group" aria-label="${escapeHtml(page.label)}分组">${section.nav.groups.map((group) => {
           const active = group.id === section.active;
@@ -2567,7 +2656,7 @@
         }).join("")}</div>`
         : "";
       return `
-      <button type="button" class="codex-plus-page-nav-item" data-codex-plus-page-link="${escapeHtml(page.entry)}" data-active="${String(on)}"${on ? ' aria-current="page"' : ""}${section ? ' data-expanded="true"' : ""}><span class="codex-plus-page-nav-item-icon" aria-hidden="true">${page.icon}</span><span class="codex-plus-page-nav-item-name">${escapeHtml(page.label)}${page.tagHtml || ""}</span></button>${children}`;
+      <button type="button" class="codex-plus-page-nav-item" data-codex-plus-page-link="${escapeHtml(page.entry)}" data-active="${String(on)}"${on ? ' aria-current="page"' : ""}${section ? ` data-expanded="${expanded}" aria-expanded="${expanded}"` : ""}><span class="codex-plus-page-nav-item-icon" aria-hidden="true">${page.icon}</span><span class="codex-plus-page-nav-item-name">${escapeHtml(page.label)}${page.tagHtml || ""}</span></button>${children}`;
     }).join("")}`;
   }
 
@@ -3250,9 +3339,12 @@
         if (previous === value) return;
         policy.dataset.saving = "true";
         syncCodexPlusBackendToggleButtons();
-        void postJson("/settings/set", { [key]: value }).then((saved) => {
+        void writeCodexPlusBackendSetting(key, value, { [key]: value }).then((saved) => {
+          if (!saved) {
+            policy.value = usagePolicyDisplay(previous, scale);
+            return;
+          }
           if (saved[key] !== value) throw new Error(saved.message || _codexPlusSettingsL("设置未保存", "Setting was not saved"));
-          codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: value };
           emitCodexPlusSettingsChanged(key, value, true);
         }).catch((error) => {
           policy.value = usagePolicyDisplay(previous, scale);
@@ -3453,6 +3545,9 @@
       if (extensionsSelect) {
         const [kind, ...rest] = extensionsSelect.getAttribute("data-codex-extensions-select").split(":");
         codexPlusExtensionsSelected = { kind, key: rest.join(":") };
+        if (kind === "installed" && !codexPlusExtensionSources.community.loaded && codexPlusExtensionsSelectionDetail()?.local?.package?.repo) {
+          void loadCodexPlusCommunity();
+        }
         if (typeof resetCodexPlusExtensionsDetailTab === "function") resetCodexPlusExtensionsDetailTab();
         refreshCodexPlusExtensionsView();
         overlay.querySelector(".codex-plus-extensions-back")?.focus({ preventScroll: true });
@@ -3764,10 +3859,10 @@
     return button;
   }
 
-  // 原生只保存认识的 destination。只允许三个可选入口参与编辑，推荐内容始终留在主栏。
+  // 原生只保存认识的 destination，扩展入口单独保存。
   function syncCodexPlusSidebarCustomization(wrapper, primary) {
     const key = "codex-plus.sidebar.v1";
-    const specs = codexPlusNavEntrySpecs().filter(item => item.id !== codexPlusRailSponsorId);
+    const specs = codexPlusNavEntrySpecs();
     let saved;
     try { saved = JSON.parse(localStorage.getItem(key)); } catch {}
     const order = Array.isArray(saved?.order) ? saved.order : [];
@@ -3775,9 +3870,6 @@
     const hidden = new Set((Array.isArray(saved?.hidden) ? saved.hidden : []).filter(id => byId.has(id)));
     const entries = [...new Set([...order, ...byId.keys()])].map(id => byId.get(id)).filter(Boolean);
     const apply = () => {
-      const fixed = wrapper.querySelector(`[data-codex-plus-sidebar-entry="${codexPlusRailSponsorId}"]`);
-      if (fixed?.hidden) fixed.hidden = false;
-      if (fixed?.style.order) fixed.style.order = "";
       for (const [index, { id }] of entries.entries()) {
         const button = wrapper.querySelector(`[data-codex-plus-sidebar-entry="${id}"]`);
         if (!button) continue;

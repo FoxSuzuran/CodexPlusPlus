@@ -12,6 +12,37 @@ pub(super) fn owned(file: &str) -> bool {
         .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+pub(super) fn library_id(file: &str) -> Option<String> {
+    let suffix = file.strip_prefix("file_ni")?;
+    (suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| format!("libfile_{suffix}"))
+}
+
+pub(super) fn owned_library(file: &str) -> bool {
+    file.strip_prefix("libfile_").is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+pub(super) fn owned_library_favorite(favorite: &str) -> bool {
+    favorite.strip_prefix("libfav_").is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+/// 自己建的文件夹；资料库根目录不算。
+pub(super) fn owned_library_directory(directory: &str) -> bool {
+    directory.strip_prefix("libdir_local_").is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+pub(super) fn to_internal_file(file: &str) -> Option<String> {
+    let suffix = file.strip_prefix("libfile_")?;
+    (suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| format!("file_ni{suffix}"))
+}
+
 fn last(body: &Value) -> Option<&Value> {
     body.get("messages")?
         .as_array()?
@@ -42,7 +73,7 @@ pub(super) fn explicit(body: &Value) -> bool {
             .is_some_and(owned)
 }
 
-#[cfg(any(test, debug_assertions))]
+#[cfg(test)]
 pub(super) fn diagnostic_flags(body: &Value) -> Value {
     let message = last(body);
     let content_type = message

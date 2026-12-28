@@ -76,7 +76,7 @@ pub fn set_profile(profile: Profile) {
     *PROFILE.lock().unwrap_or_else(|error| error.into_inner()) = Some(profile);
 }
 
-fn profile() -> Profile {
+pub(crate) fn profile() -> Profile {
     PROFILE
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -142,7 +142,7 @@ fn personalize(path: &str, body: &'static str) -> String {
 }
 
 /// 假登录的套餐。入口的可见性按套餐判断，pro 能看到全部。
-const PLAN: &str = "pro";
+pub(crate) const PLAN: &str = "pro";
 
 /// 证书在状态目录里的文件名。
 const CERT_FILE: &str = "chatgpt-compat-cert.json";
@@ -221,6 +221,16 @@ fn reply_for_with_store(
     }
     // 账号级设置（强调色、可用推理级别 / 持续模式等）：改的时候存下来、原样回写（见 [`account_settings`]）。
     if path_only.ends_with("/settings/account_user_setting") {
+        if !method.eq_ignore_ascii_case("PATCH") && !method.eq_ignore_ascii_case("POST") {
+            return (
+                ReplySource::Synthetic,
+                Reply {
+                    status: 405,
+                    content_type: JSON,
+                    body: r#"{"error":"method_not_allowed"}"#.to_string(),
+                },
+            );
+        }
         let (status, body) = account_settings::account_user_setting_reply(
             path,
             settings_user_baseline_body(),
@@ -265,6 +275,8 @@ fn reply_for_with_store(
         if canonical_path == SETTINGS_USER_PATH {
             // 录制里的账号级设置（强调色、可用推理级别 / 持续模式等）换成本机记的值。
             body = account_settings::with_saved_settings(&body, &store());
+        } else if canonical_path == STATSIG_BOOTSTRAP_PATH {
+            body = statsig_bootstrap_body(recording.body);
         }
         return (
             ReplySource::Recorded,
@@ -315,6 +327,10 @@ fn synthetic_reply(method: &str, path: &str) -> Reply {
         r#"{"one_time":{"tiers":[]},"auto_reload":{"tiers":[]}}"#.to_string()
     } else if path.ends_with("/payments/payment_methods") {
         r#"{"payment_methods":[]}"#.to_string()
+    } else if path.ends_with("/wham/settings/user") {
+        // Codex 启动及设置页拉取自定义指令偏好（`GET /backend-api/wham/settings/user`）。
+        r#"{"custom_instructions":null,"communication_guide":"","communication_guide_enabled":false}"#
+            .to_string()
     } else if path.contains("/accounts/") && path.ends_with("/settings") {
         // 新版 Codex 桌面端启动时会调 `GET /backend-api/accounts/<id>/settings` 并用 Zod 校验
         // `beta_settings`（必填 bool map）；缺该字段会报「无法加载工作空间设置」并跳回登录页（#3546）。
@@ -440,6 +456,55 @@ const JSON: &str = "application/json";
 
 /// 账号设置（强调色等）的接口路径。
 const SETTINGS_USER_PATH: &str = "/backend-api/settings/user";
+/// Statsig 启动引导录制路径。
+const STATSIG_BOOTSTRAP_PATH: &str = "/backend-api/wham/statsig/bootstrap";
+/// 虚拟账号下必须保持关闭的云端 Work / 本地执行器开关（#3904）：
+/// - `1625797156`：个人付费套餐的云端 Work 开关（关闭后回退本地 Work 路径，走自定义供应商）；
+/// - `1315865107`：`desktop.local-executor` / `work.cloud-orchestration`（关闭后不再注册 `/flora/cca/executor`）。
+const VIRTUAL_ACCOUNT_FORCE_OFF_GATES: &[&str] = &["1625797156", "1315865107"];
+
+/// 规范化虚拟账号的 Statsig bootstrap 响应（缓存一次，避免每次请求重复解析 1.3MB JSON）：
+/// 1. 在 `user.custom` 补齐 `desktop_app_beta_enabled: false`，桌面端发现缺这个字段会立刻
+///    向远端重新拉开关，把本地录制覆盖掉；
+/// 2. 确保 `1625797156` / `1315865107` 保持 `false`（即使未来重新录制 Pro 账号快照也安全）。
+fn statsig_bootstrap_body(raw: &'static str) -> String {
+    static NORMALIZED: OnceLock<String> = OnceLock::new();
+    NORMALIZED
+        .get_or_init(|| normalize_statsig_bootstrap_body(raw))
+        .clone()
+}
+
+fn normalize_statsig_bootstrap_body(raw: &str) -> String {
+    let Ok(mut outer) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_string();
+    };
+    let Some(payload_str) = outer.get("statsigPayload").and_then(Value::as_str) else {
+        return raw.to_string();
+    };
+    let Ok(mut inner) = serde_json::from_str::<Value>(payload_str) else {
+        return raw.to_string();
+    };
+    if let Some(user) = inner.get_mut("user").and_then(Value::as_object_mut) {
+        let custom = user.entry("custom").or_insert_with(|| json!({}));
+        if let Some(custom_obj) = custom.as_object_mut() {
+            custom_obj
+                .entry("desktop_app_beta_enabled")
+                .or_insert_with(|| json!(false));
+        }
+    }
+    if let Some(gates) = inner.get_mut("feature_gates").and_then(Value::as_object_mut) {
+        for gate_id in VIRTUAL_ACCOUNT_FORCE_OFF_GATES {
+            if let Some(gate) = gates.get_mut(*gate_id).and_then(Value::as_object_mut) {
+                gate.insert("value".to_string(), json!(false));
+            }
+        }
+    }
+    let Ok(next_payload) = serde_json::to_string(&inner) else {
+        return raw.to_string();
+    };
+    outer["statsigPayload"] = Value::String(next_payload);
+    serde_json::to_string(&outer).unwrap_or_else(|_| raw.to_string())
+}
 
 /// 录制的 `GET /backend-api/settings/user` 基线响应正文，供兼容后端与本地桥接共读同一份基线。
 pub fn settings_user_baseline_body() -> &'static str {
@@ -476,6 +541,11 @@ fn token_reply() -> Reply {
         }))
         .unwrap_or_else(|_| "{}".to_string()),
     }
+}
+
+/// 内存登录用的 token。
+pub(crate) fn access_token() -> String {
+    signed_token(PLAN)
 }
 
 /// 无签名的 JWT：桌面只读 claims，签名段填固定占位。
@@ -534,7 +604,13 @@ fn b64(value: &Value) -> String {
 
 /// `auth.json` 的 `tokens` 是否是本地账号的假登录（[`fake_auth_json`] 写的那份）。
 pub fn is_local_login_tokens(tokens: &Value) -> bool {
-    tokens.get("account_id").and_then(Value::as_str) == Some(ACCOUNT_ID)
+    // Codex 刷新后可能省略 account_id，仍可从本地签发的任一 JWT 识别虚拟身份。
+    tokens.get("account_id").and_then(Value::as_str).map(str::trim) == Some(ACCOUNT_ID)
+        || ["access_token", "id_token"].iter().any(|name| {
+            tokens.get(*name).and_then(Value::as_str)
+                .and_then(crate::official_login::jwt_account_id)
+                .as_deref() == Some(ACCOUNT_ID)
+        })
 }
 
 /// 写入 `~/.codex/auth.json` 的假登录。保留文件里已有的字段（API Key 等），
@@ -542,8 +618,11 @@ pub fn is_local_login_tokens(tokens: &Value) -> bool {
 pub fn fake_auth_json(existing: Option<&str>) -> String {
     let mut value = existing
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
-    let object = value.as_object_mut().unwrap();
+    let Some(object) = value.as_object_mut() else {
+        return "{}\n".to_string();
+    };
     let token = signed_token(PLAN);
     object.insert(
         "tokens".to_string(),
@@ -586,12 +665,47 @@ fn rfc3339_now() -> String {
 
 /// 证书文件的路径。
 pub fn cert_path() -> PathBuf {
-    crate::paths::default_app_state_dir().join(CERT_FILE)
+    let state = crate::paths::default_app_state_dir();
+    let multi = std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").is_some_and(|value| value == "1");
+    compatibility_state_dir(&state, multi).join(CERT_FILE)
+}
+
+// 桌面只允许 localhost:8000。仅同一管理器的标准多开目录共享这个监听者和证书。
+fn compatibility_state_dir(state: &std::path::Path, multi: bool) -> &std::path::Path {
+    if multi
+        && state.is_absolute()
+        && state.ends_with("worker-home/.codex-session-delete")
+        && let Some(instances) = state.ancestors().nth(3)
+        && instances.ends_with("codex-multi")
+        && let Some(manager) = instances.parent()
+    {
+        return manager;
+    }
+    state
 }
 
 /// 确保证书存在并覆盖 `localhost`，返回 PEM。
 pub fn ensure_certificate() -> anyhow::Result<crate::remote_control::tls::StoredCertificate> {
-    crate::remote_control::tls::ensure_certificate_at(&cert_path(), &[])
+    ensure_compat_certificate_at(&cert_path())
+}
+
+fn ensure_compat_certificate_at(
+    path: &std::path::Path,
+) -> anyhow::Result<crate::remote_control::tls::StoredCertificate> {
+    let _lock = crate::settings::lock_json_file(path)?;
+    let now = time::OffsetDateTime::now_utc();
+    // 已运行的桌面仍信任这张证书。兼容服务仅使用 localhost，不能因为主机名、
+    // 接口地址或远控的提前续期窗口发生变化而换掉其它实例正在使用的证书。
+    if let Some(existing) = crate::remote_control::tls::load_from(path)
+        && existing.not_after > now.unix_timestamp()
+        && existing.names.iter().any(|name| name == "localhost")
+    {
+        return Ok(existing);
+    }
+    let names = ["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()];
+    let cert = crate::remote_control::tls::generate(&names, now)?;
+    crate::settings::atomic_write_secret(path, &serde_json::to_vec_pretty(&cert)?)?;
+    Ok(cert)
 }
 
 /// 证书公钥的 SHA-256（base64），给 Chromium 的 `--ignore-certificate-errors-spki-list`：
@@ -627,7 +741,7 @@ pub fn launch_env() -> anyhow::Result<Vec<(&'static str, String)>> {
 /// 证书 PEM 落到磁盘上的路径。
 fn cert_file_path() -> anyhow::Result<String> {
     let cert = ensure_certificate()?;
-    let path = crate::paths::default_app_state_dir().join("chatgpt-compat-cert.pem");
+    let path = std::path::absolute(cert_path().with_extension("pem"))?;
     crate::settings::atomic_write(&path, cert.cert_pem.as_bytes())
         .map_err(|error| anyhow::anyhow!("写证书失败：{error}"))?;
     Ok(path.to_string_lossy().into_owned())
@@ -635,7 +749,11 @@ fn cert_file_path() -> anyhow::Result<String> {
 
 /// 兼容服务是否在跑。
 pub fn running() -> bool {
-    SERVER.lock().expect("chatgpt compat server lock").is_some()
+    SERVER
+        .lock()
+        .expect("chatgpt compat server lock")
+        .as_ref()
+        .is_some_and(|handle| !handle.shutdown.is_closed())
 }
 
 struct ServerHandle {
@@ -646,7 +764,70 @@ struct ServerHandle {
 static SERVER: Mutex<Option<ServerHandle>> = Mutex::new(None);
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// 启动兼容服务。已经在跑时直接返回。端口被占用时返回错误，由调用方提示。
+/// 独立进程复用已有监听者前，用本管理器的证书验证 localhost，禁止信任任意端口占用者。
+async fn verify_shared_listener(
+    address: std::net::SocketAddr,
+    certificate: &crate::remote_control::tls::StoredCertificate,
+) -> anyhow::Result<()> {
+    use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+
+    let expected = CertificateDer::from_pem_slice(certificate.cert_pem.as_bytes())?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(expected.clone())?;
+    let server_config = crate::remote_control::tls::server_config(certificate)?;
+    let config = rustls::ClientConfig::builder_with_provider(server_config.crypto_provider().clone())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let stream = tokio::net::TcpStream::connect(address).await?;
+        let mut stream = connector.connect(ServerName::try_from("localhost")?, stream).await?;
+        anyhow::ensure!(
+            stream.get_ref().1.peer_certificates().and_then(|certs| certs.first()) == Some(&expected),
+            "兼容服务的证书与当前管理器不一致"
+        );
+        let _ = stream.shutdown().await;
+        Ok(())
+    }).await?
+}
+
+async fn bind_compat_listener(
+    address: std::net::SocketAddr,
+    certificate: &crate::remote_control::tls::StoredCertificate,
+) -> anyhow::Result<Option<tokio::net::TcpListener>> {
+    match tokio::net::TcpListener::bind(address).await {
+        Ok(listener) => Ok(Some(listener)),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            verify_shared_listener(address, certificate).await?;
+            Ok(None)
+        }
+        Err(error) if address.is_ipv6()
+            && (error.kind() == std::io::ErrorKind::AddrNotAvailable
+                || matches!(error.raw_os_error(), Some(47 | 49 | 97 | 10047 | 10049))) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// 原监听者退出后，由仍在使用虚拟登录的实例接手同一端口。
+async fn wait_for_compat_listener(
+    address: std::net::SocketAddr,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> Option<tokio::net::TcpListener> {
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return None,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        }
+        if let Ok(listener) = tokio::net::TcpListener::bind(address).await {
+            return Some(listener);
+        }
+    }
+}
+
+/// 启动兼容服务。复用本管理器的其它实例时保留待命任务。
 ///
 /// 不以句柄判断「已经在跑」：存着的句柄可能比监听者活得久（任务被提前结束），
 /// 只看句柄会让服务再也起不来——日志里就是 `started` 只出现过一次，之后端口早就没人听，
@@ -657,19 +838,16 @@ pub async fn start() -> anyhow::Result<()> {
     // 只说 HTTP/1.1：Chromium 默认先协商 h2，这里只会按 HTTP/1.1 应答。
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
-    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", PORT)).await {
-        Ok(listener) => listener,
-        // 绑不上但句柄还在：就是本进程在听，按已启动处理。
-        Err(_) if running() => return Ok(()),
-        Err(error) => {
-            anyhow::bail!("兼容服务绑定 127.0.0.1:{PORT} 失败：{error}（端口可能被占用）")
-        }
-    };
-    // macOS 等系统把 `localhost` 同时解析为 `127.0.0.1` 与 `::1`（#3618）：尽力同时监听 IPv6 回环，
-    // 避免客户端优先尝试 `[::1]:8000` 时直接被拒；禁用了 IPv6 的环境忽略失败即可。
-    let ipv6_listener = tokio::net::TcpListener::bind(("::1", PORT)).await.ok();
+    let ipv4 = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, PORT));
+    let ipv6 = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, PORT));
+    let listener = bind_compat_listener(ipv4, &cert).await?;
+    let ipv6_listener = bind_compat_listener(ipv6, &cert).await?;
+    let shared = listener.is_none();
+    if shared && running() {
+        return Ok(());
+    }
     let ipv6_bound = ipv6_listener.is_some();
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let previous = SERVER
         .lock()
@@ -678,12 +856,21 @@ pub async fn start() -> anyhow::Result<()> {
             shutdown: shutdown_tx,
             generation,
         });
-    // 上一个句柄对应的监听者已经不在（否则上面绑不上）：把它的任务收掉。
+    // 清理陈旧句柄对应的待命或监听任务。
     if let Some(previous) = previous {
         let _ = previous.shutdown.send(true);
     }
     tokio::spawn(async move {
-        serve(listener, ipv6_listener, acceptor, shutdown_rx).await;
+        if let Some(listener) = listener {
+            serve(listener, ipv6_listener, acceptor, shutdown_rx).await;
+        } else {
+            drop(ipv6_listener);
+            if let Some(listener) = wait_for_compat_listener(ipv4, &mut shutdown_rx).await
+                && let Ok(ipv6_listener) = bind_compat_listener(ipv6, &cert).await
+            {
+                serve(listener, ipv6_listener, acceptor, shutdown_rx).await;
+            }
+        }
         // 被 stop 或任务自己结束时只清自己这一代，别把后来启动的那个句柄清掉。
         let mut server = SERVER.lock().expect("chatgpt compat server lock");
         if server
@@ -695,7 +882,7 @@ pub async fn start() -> anyhow::Result<()> {
     });
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "chatgpt_compat.started",
-        json!({ "port": PORT, "ipv6": ipv6_bound, "recordings": recordings().len() }),
+        json!({ "port": PORT, "ipv6": ipv6_bound && !shared, "shared": shared, "recordings": recordings().len() }),
     );
     Ok(())
 }
@@ -794,7 +981,18 @@ async fn handle_connection(
     // 原生语音听写（`POST /backend-api/transcribe`）：复用 Codex++ 语音转写后端
     // （同时支持云端 OpenAI 兼容 ASR 与本地 SenseVoice 多格式解码）。音频与文本不落日志。
     if method.eq_ignore_ascii_case("POST") && path_only.ends_with("/transcribe") {
-        let (status, reply_body) = if req.body_too_large {
+        let (status, reply_body) = if !is_allowed_local_request(&request) {
+            (
+                403,
+                json!({
+                    "detail": {
+                        "code": "forbidden",
+                        "message": "拒绝非本机回环或跨源语音听写请求",
+                    }
+                })
+                .to_string(),
+            )
+        } else if req.body_too_large {
             (
                 413,
                 json!({
@@ -819,6 +1017,15 @@ async fn handle_connection(
                 "status": status,
             }),
         );
+        return Ok(());
+    }
+    // 账号级设置写入（PATCH/POST）同样校验回环 Host 与 Origin，防止跨站 CSRF / DNS 重绑定。
+    if path_only.ends_with("/settings/account_user_setting")
+        && (method.eq_ignore_ascii_case("PATCH") || method.eq_ignore_ascii_case("POST"))
+        && !is_allowed_local_request(&request)
+    {
+        write_json(&mut stream, 403, r#"{"error":"forbidden"}"#).await?;
+        stream.shutdown().await?;
         return Ok(());
     }
     // 插件目录和插件包用 Codex++ 的缓存现答（见 [`plugins`]），其余走录制 / 合成应答。
@@ -857,6 +1064,75 @@ fn request_header<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
         let (key, value) = line.split_once(':')?;
         key.trim().eq_ignore_ascii_case(name).then_some(value.trim())
     })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !addr.eq_ignore_ascii_case("::1") {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let (name, port_ok) = match trimmed.split_once(':') {
+        Some((name, port)) => (
+            name,
+            !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+        ),
+        None => (trimmed, true),
+    };
+    port_ok && (name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1")
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.eq_ignore_ascii_case("app://-") {
+        return true;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
+/// 敏感写接口 / 语音转写接口的本机来源校验：
+/// - 要求存在唯一且指向回环地址的 `Host` 头（防御 DNS 重绑定）；
+/// - 若携带 `Origin` 头，必须唯一且为 Electron `app://-` 或本机回环源（防御跨站 CSRF）。
+pub(super) fn is_allowed_local_request(headers: &str) -> bool {
+    for name in ["host", "origin"] {
+        if headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .count()
+            > 1
+        {
+            return false;
+        }
+    }
+    let Some(host) = request_header(headers, "host") else {
+        return false;
+    };
+    if !is_loopback_host(host) {
+        return false;
+    }
+    if let Some(origin) = request_header(headers, "origin") {
+        if !is_allowed_origin(origin) {
+            return false;
+        }
+    }
+    true
 }
 
 async fn transcribe_reply(headers: &str, body: &[u8]) -> (u16, String) {
@@ -995,8 +1271,19 @@ where
     }
 }
 
+/// 单个 HTTP 请求读取超时，避免慢速/挂起连接长期占用任务。
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// 读请求头（以空行分隔），再按 `transfer-encoding: chunked` 或 `content-length` 读正文。
 async fn read_request(
+    stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+) -> anyhow::Result<Option<IncomingRequest>> {
+    tokio::time::timeout(REQUEST_READ_TIMEOUT, read_request_inner(stream))
+        .await
+        .map_err(|_| anyhow::anyhow!("读取兼容服务请求超时（{}s）", REQUEST_READ_TIMEOUT.as_secs()))?
+}
+
+async fn read_request_inner(
     stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
 ) -> anyhow::Result<Option<IncomingRequest>> {
     use tokio::io::AsyncReadExt;
@@ -1177,6 +1464,61 @@ mod tests {
     }
 
     #[test]
+    fn multi_workers_share_only_their_own_managers_compatibility_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = dir.path();
+        let worker = manager.join("codex-multi/one/worker-home/.codex-session-delete");
+        let other = manager.join("other/worker-home/.codex-session-delete");
+        assert_eq!(compatibility_state_dir(manager, false), manager);
+        assert_eq!(compatibility_state_dir(&worker, true), manager);
+        assert_eq!(compatibility_state_dir(&worker, false), worker);
+        assert_eq!(compatibility_state_dir(&other, true), other);
+        let path = manager.join(CERT_FILE);
+        let mut cert = ensure_compat_certificate_at(&path).unwrap();
+        cert.not_after = time::OffsetDateTime::now_utc().unix_timestamp() + 86_400;
+        cert.names = vec!["localhost".to_owned(), "old-name.local".to_owned()];
+        crate::settings::atomic_write_secret(&path, &serde_json::to_vec(&cert).unwrap()).unwrap();
+        let shared_path = compatibility_state_dir(&worker, true).join(CERT_FILE);
+        let shared = ensure_compat_certificate_at(&shared_path).unwrap();
+        assert_eq!(shared.fingerprint(), cert.fingerprint());
+        assert_ne!(
+            ensure_compat_certificate_at(&other.join(CERT_FILE)).unwrap().fingerprint(),
+            cert.fingerprint(),
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_compat_listener_requires_its_own_certificate_and_hands_over_on_exit() {
+        let cert = crate::remote_control::tls::generate(
+            &["localhost".to_string()],
+            time::OffsetDateTime::now_utc(),
+        ).unwrap();
+        let foreign = crate::remote_control::tls::generate(
+            &["localhost".to_string()],
+            time::OffsetDateTime::now_utc(),
+        ).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(
+            crate::remote_control::tls::server_config(&cert).unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(serve(listener, None, acceptor, shutdown));
+        assert!(bind_compat_listener(addr, &cert).await.unwrap().is_none());
+        assert!(bind_compat_listener(addr, &foreign).await.is_err());
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        let (cancel, mut standby) = tokio::sync::watch::channel(false);
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            wait_for_compat_listener(addr, &mut standby),
+        ).await.unwrap().unwrap();
+        assert_eq!(next.local_addr().unwrap(), addr);
+        cancel.send(true).unwrap();
+        assert!(wait_for_compat_listener(addr, &mut standby).await.is_none());
+    }
+
+    #[test]
     fn spki_hash_is_base64_sha256() {
         let _guard = crate::paths::settings_path_test_guard();
         let dir = tempfile::tempdir().unwrap();
@@ -1341,6 +1683,16 @@ mod tests {
         let (_, wham_check) = reply_for("GET", "/backend-api/wham/accounts/check");
         let wham_check: Value = serde_json::from_str(&wham_check.body).unwrap();
         assert_eq!(wham_check["accounts"][0]["plan_type"], "pro");
+        // Dot 要真实账号，虚拟账号用不了。Codex 只看 `tbo_available` 决定给不给入口（#3904）；
+        // `plan_eligible` 不能写 false，那样会改成显示「套餐不支持」的页面，不给才是整个收起。
+        for tbo in [
+            &check["accounts"]["acc-local"]["account"]["tbo_config"],
+            &check["accounts"]["default"]["account"]["tbo_config"],
+            &wham_check["accounts"][0]["tbo_config"],
+        ] {
+            assert_eq!(tbo["tbo_available"], false);
+            assert!(tbo.get("plan_eligible").is_none());
+        }
 
         let (_, usage) = reply_for("GET", "/backend-api/wham/usage");
         let usage: Value = serde_json::from_str(&usage.body).unwrap();
@@ -1612,5 +1964,145 @@ mod tests {
             }),
             "GET /backend-api/settings/user 必须回放已保存的推理级别可见性"
         );
+    }
+
+    #[test]
+    fn reply_for_account_user_setting_persists_sidebar_customization_to_settings_user() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let store = || {
+            account_settings::AccountSettingsStore::at(state_dir.path().join("settings.json"))
+        };
+
+        let expected = json!({
+            "pinOverrides": {
+                "builtin:health": false,
+                "builtin:images": true,
+                "builtin:maps": false,
+                "builtin:projects": false
+            },
+            "order": [
+                "builtin:pull-requests",
+                "builtin:images",
+                "builtin:projects"
+            ]
+        });
+        let encoded_url = reqwest::Url::parse_with_params(
+            "https://localhost/backend-api/settings/account_user_setting",
+            &[
+                ("feature", "sidebar_customization".to_string()),
+                ("value", expected.to_string()),
+            ],
+        )
+        .unwrap();
+        let patch_path = format!(
+            "{}?{}",
+            encoded_url.path(),
+            encoded_url.query().unwrap_or_default()
+        );
+        let (patch_source, patch_reply) = reply_for_with_store("PATCH", &patch_path, &store);
+        assert_eq!(patch_source, ReplySource::Synthetic);
+        assert_eq!(patch_reply.status, 200);
+        let patch_body: Value = serde_json::from_str(&patch_reply.body).unwrap();
+        assert_eq!(
+            patch_body["sidebar_customization"], expected,
+            "PATCH 应答必须回写更新后的 sidebar_customization"
+        );
+
+        let (get_source, get_reply) =
+            reply_for_with_store("GET", "/backend-api/settings/user", store);
+        assert_eq!(get_source, ReplySource::Recorded);
+        assert_eq!(get_reply.status, 200);
+        let get_body: Value = serde_json::from_str(&get_reply.body).unwrap();
+        assert_eq!(
+            get_body["settings"]["sidebar_customization"], expected,
+            "GET /backend-api/settings/user 必须回放已保存的 sidebar_customization，避免原生自定义侧边栏勾选回弹（#3904）"
+        );
+    }
+
+    #[test]
+    fn statsig_bootstrap_keeps_virtual_account_work_local_and_sets_beta_flag() {
+        let (source, reply) = reply_for("POST", "/backend-api/wham/statsig/bootstrap");
+        assert_eq!(source, ReplySource::Recorded);
+        assert_eq!(reply.status, 200);
+        let outer: Value = serde_json::from_str(&reply.body).unwrap();
+        let inner_str = outer["statsigPayload"]
+            .as_str()
+            .expect("statsigPayload 应为 JSON 字符串");
+        let inner: Value = serde_json::from_str(inner_str).unwrap();
+
+        assert_eq!(
+            inner["user"]["custom"]["desktop_app_beta_enabled"],
+            json!(false),
+            "bootstrap 的 user.custom 必须包含 desktop_app_beta_enabled=false，避免启动即触发 updateUserAsync 被远端覆盖（#3904）"
+        );
+        assert_eq!(
+            inner["user"]["custom"]["plan_type"],
+            json!("pro"),
+            "保留 Pro 身份与已解锁入口"
+        );
+        assert_eq!(
+            inner["feature_gates"]["1625797156"]["value"],
+            json!(false),
+            "虚拟账号 bootstrap 中云端 Work 闸门 1625797156 必须为 false"
+        );
+        assert_eq!(
+            inner["feature_gates"]["1315865107"]["value"],
+            json!(false),
+            "虚拟账号 bootstrap 中本地执行器闸门 1315865107 必须为 false"
+        );
+
+        // 即使未来重新录制到两个开关为 true 且缺少 desktop_app_beta_enabled 的快照，也会被强制规范化。
+        let synthetic = json!({
+            "statsigPayload": json!({
+                "user": { "userID": "user-local", "custom": { "plan_type": "pro" } },
+                "feature_gates": {
+                    "1625797156": { "name": "1625797156", "value": true },
+                    "1315865107": { "name": "1315865107", "value": true },
+                    "999999": { "name": "999999", "value": true }
+                }
+            }).to_string()
+        })
+        .to_string();
+        let normalized: Value = serde_json::from_str(&normalize_statsig_bootstrap_body(&synthetic)).unwrap();
+        let normalized_inner: Value =
+            serde_json::from_str(normalized["statsigPayload"].as_str().unwrap()).unwrap();
+        assert_eq!(normalized_inner["user"]["custom"]["desktop_app_beta_enabled"], json!(false));
+        assert_eq!(normalized_inner["feature_gates"]["1625797156"]["value"], json!(false));
+        assert_eq!(normalized_inner["feature_gates"]["1315865107"]["value"], json!(false));
+        assert_eq!(normalized_inner["feature_gates"]["999999"]["value"], json!(true));
+    }
+
+    #[test]
+    fn fake_auth_json_handles_non_object_existing_content_without_panicking() {
+        for raw in ["null", "[]", "123", "\"str\""] {
+            let parsed: Value = serde_json::from_str(&fake_auth_json(Some(raw))).unwrap();
+            assert_eq!(parsed["auth_mode"], "chatgpt");
+            assert_eq!(parsed["tokens"]["account_id"], ACCOUNT_ID);
+        }
+    }
+
+    #[test]
+    fn account_user_setting_rejects_get_and_local_request_guard_enforces_host_and_origin() {
+        let (_, get_reply) = reply_for(
+            "GET",
+            "/backend-api/settings/account_user_setting?feature=chat_theme&value=black",
+        );
+        assert_eq!(get_reply.status, 405);
+
+        assert!(is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: localhost:8000\r\n\r\n"
+        ));
+        assert!(is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nOrigin: app://-\r\n\r\n"
+        ));
+        assert!(is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: [::1]:8000\r\nOrigin: https://localhost:8000\r\n\r\n"
+        ));
+        assert!(!is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: evil.example\r\n\r\n"
+        ));
+        assert!(!is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: https://evil.example\r\n\r\n"
+        ));
     }
 }

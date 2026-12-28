@@ -269,6 +269,7 @@
     typographyObserver: null,
     promptPreviewTimer: 0,
     promptClickTimer: 0,
+    promptSubmitTimer: 0,
     promptPreviewIndex: 0,
     timer: 0,
     expressionTimer: 0,
@@ -474,6 +475,7 @@
 
   function resetStepwiseFeature() {
     state.stepwiseEpoch += 1;
+    cancelComposerSubmission();
     clearPromptInteractionTimers();
     state.promptPreviewIndex = 0;
     state.bridgeActiveKey = "";
@@ -491,6 +493,7 @@
 
   function invalidateStepwiseRequest(status = stepwiseGenerationMode() === "manual" ? "manual-ready" : "idle") {
     state.stepwiseEpoch += 1;
+    cancelComposerSubmission();
     state.bridgeActiveKey = "";
     state.bridgePendingHash = "";
     state.bridgePendingRequestId = 0;

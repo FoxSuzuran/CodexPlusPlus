@@ -5,7 +5,7 @@ use codex_plus_core::task_board::{
     take_opened_links_for_tests, task_marker_id, task_prompt, update_task, NewTask, RunState, Task, TaskPatch, TaskRun, TaskStatus,
 };
 use std::path::Path;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn new_task(title: &str) -> NewTask {
     NewTask { title: title.to_string(), ..Default::default() }
@@ -49,6 +49,116 @@ fn create_skips_ids_taken_by_hand_written_files() {
     let task = create_task(dir, new_task("新的")).unwrap();
     assert_eq!(task.id, 2);
     assert_eq!(read_task(dir, 1).unwrap().title, "手动放进来的", "原文件不被覆盖");
+}
+
+#[test]
+fn invalid_indexes_do_not_publish_tasks_or_reset_numbering() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let index = dir.join(".tasks.json");
+    std::fs::create_dir(&index).unwrap();
+    assert!(create_task(dir, new_task("重试")).is_err());
+    assert!(list_tasks(dir).is_empty());
+    std::fs::remove_dir(&index).unwrap();
+    let first = create_task(dir, new_task("重试")).unwrap();
+    assert_eq!(first.id, 1);
+    assert_eq!(list_tasks(dir), [first]);
+    delete_task(dir, 1).unwrap();
+    for bad in ["{", "{}", r#"{"next":0}"#, r#"{"next":18446744073709551615}"#] {
+        std::fs::write(&index, bad).unwrap();
+        assert!(create_task(dir, new_task("重试")).is_err());
+        assert_eq!(std::fs::read_to_string(&index).unwrap(), bad);
+        assert!(list_tasks(dir).is_empty());
+    }
+}
+
+#[test]
+fn missing_index_recovers_after_the_highest_existing_task() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    create_task(dir, new_task("旧任务")).unwrap();
+    create_task(dir, new_task("保留")).unwrap();
+    delete_task(dir, 1).unwrap();
+    std::fs::remove_file(dir.join(".tasks.json")).unwrap();
+    assert_eq!(create_task(dir, new_task("新任务")).unwrap().id, 3);
+    assert_eq!(std::fs::read_to_string(dir.join(".tasks.json")).unwrap(), r#"{"next":4}"#);
+}
+
+#[cfg(unix)]
+#[test]
+fn publication_failure_keeps_the_reserved_number_and_cleans_the_stage() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::write(dir.join(".tasks.json"), r#"{"next":1}"#).unwrap();
+    // 悬空链接通过 try_exists 检查，但完整文件发布时目标位置已占用。
+    let occupied = dir.join("1.md");
+    std::os::unix::fs::symlink(dir.join("missing"), &occupied).unwrap();
+    assert!(create_task(dir, new_task("重试")).is_err());
+    assert!(occupied.is_symlink());
+    assert_eq!(std::fs::read_to_string(dir.join(".tasks.json")).unwrap(), r#"{"next":2}"#);
+    assert!(std::fs::read_dir(dir).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+    let task = create_task(dir, new_task("重试")).unwrap();
+    assert_eq!(task.id, 2);
+    assert_eq!(list_tasks(dir), [task]);
+}
+
+#[test]
+fn markdown_limit_includes_headers_and_reports_existing_oversized_paths() {
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    set_tasks_dir_for_tests(Some(dir.to_owned()));
+    set_codex_home_for_tests(Some(dir.join("codex-home")));
+    let oversized = "甲".repeat(350_000);
+    assert!(bridge_route(&json!({"action":"create","task":{"title":"过大","body":oversized}})).is_err());
+    assert!(!dir.join(".tasks.json").exists());
+    let task = create_task(dir, new_task("大小")).unwrap();
+    let path = dir.join("1.md");
+    let before = std::fs::read(&path).unwrap();
+    let update = |body: &str| bridge_route(&json!({"action":"update","id":1,"patch":{"body":body}}));
+    assert!(update(&oversized).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let exact = "a".repeat(1024 * 1024 - render_task(&task).len() - 2);
+    assert_eq!(update(&exact).unwrap()["tasks"][0]["id"], 1);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 1024 * 1024);
+    assert!(update(&(exact + "b")).is_err(), "正文没超限，完整文件多一个字节");
+    assert!(update_task(dir, 1, TaskPatch { project: Some("/demo".into()), ..Default::default() }).is_err());
+    std::fs::write(&path, oversized).unwrap();
+    for action in ["taskFiles", "list"] {
+        let data = bridge_route(&json!({"action":action})).unwrap();
+        assert!(data["tasks"].as_array().unwrap().is_empty());
+        assert_eq!(data["oversizedFiles"], json!([path]));
+    }
+    assert!(read_task(dir, 1).is_err());
+    std::fs::write(&path, before).unwrap();
+    assert_eq!(bridge_route(&json!({"action":"list"})).unwrap()["oversizedFiles"], json!([]));
+    set_tasks_dir_for_tests(None);
+    set_codex_home_for_tests(None);
+}
+
+#[test]
+fn stale_task_field_cannot_overwrite_a_concurrent_edit() {
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    set_tasks_dir_for_tests(Some(dir.to_owned()));
+    set_codex_home_for_tests(Some(dir.join("codex-home")));
+    let task = create_task(dir, new_task("原标题")).unwrap();
+    let update = |patch| bridge_route(&json!({"action":"update","id":task.id,"patch":patch}));
+    update(json!({"body":"外部正文"})).unwrap();
+    let ack = update(json!({"title":" 新标题 ","expectedTitle":"原标题"})).unwrap();
+    assert_eq!(ack["savedFields"], json!({"title":"新标题"}));
+    assert!(update(json!({"body":"我的草稿","expectedBody":""})).is_err());
+    assert!(update(json!({"title":"标题草稿","expectedTitle":"原标题"})).is_err());
+    update(json!({"title":"新标题","expectedTitle":"原标题"})).unwrap();
+    let saved = read_task(dir, task.id).unwrap();
+    assert_eq!(saved.body, "外部正文");
+    assert_eq!(saved.title, "新标题");
+    let ack = update(json!({"body":"\n新正文\n","expectedBody":"外部正文"})).unwrap();
+    assert_eq!(ack["savedFields"], json!({"body":"新正文"}));
+    assert_eq!(ack["savedFields"]["body"], ack["tasks"][0]["body"]);
+    set_tasks_dir_for_tests(None);
+    set_codex_home_for_tests(None);
 }
 
 #[test]
@@ -362,11 +472,21 @@ fn recent_projects_come_from_thread_working_dirs() {
     for (id, cwd, updated_at, archived) in rows {
         connection.execute("INSERT INTO threads VALUES (?1, '', ?2, ?3, ?4)", rusqlite::params![id, cwd, updated_at, archived]).unwrap();
     }
-    drop(connection);
     assert_eq!(
         recent_projects(&home),
         [repo_b.display().to_string(), repo_a.display().to_string()],
         "最近的在前、去重（末尾斜杠不算不同）；不存在的、临时目录、已归档、空的都不算"
+    );
+
+    connection.execute_batch(
+        "ALTER TABLE threads RENAME COLUMN updated_at TO updated_at_ms;
+         UPDATE threads SET updated_at_ms = CASE WHEN id = '2' THEN 50001 ELSE updated_at_ms * 1000 END;",
+    ).unwrap();
+    drop(connection);
+    assert_eq!(
+        recent_projects(&home),
+        [repo_a.display().to_string(), repo_b.display().to_string()],
+        "仅有毫秒时间列时，同一秒内最近更新的项目也排在前面"
     );
 }
 
@@ -454,6 +574,39 @@ fn apply_auto_status_writes_the_new_status_once() {
 }
 
 #[test]
+fn local_project_thread_selects_codex_mode_and_only_encodes_the_chosen_directory() {
+    use codex_plus_core::task_board::open_local_project_thread;
+
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("本地 项目&prompt=other#1");
+    std::fs::create_dir(&project).unwrap();
+    let file = project.join("file.txt");
+    std::fs::write(&file, "fixture").unwrap();
+    set_codex_home_for_tests(Some(temp.path().join("codex-home")));
+    let opened = open_local_project_thread(project.to_str().unwrap());
+    let rejected =
+        [".", "codex://threads/new", file.to_str().unwrap()].map(open_local_project_thread);
+    let links = take_opened_links_for_tests();
+    set_codex_home_for_tests(None);
+    opened.unwrap();
+    assert!(rejected.iter().all(Result::is_err));
+    assert_eq!(links.len(), 1);
+    let url = reqwest::Url::parse(&links[0]).unwrap();
+    assert_eq!(url.scheme(), "codex");
+    assert_eq!(url.host_str(), Some("threads"));
+    assert_eq!(url.path(), "/new");
+    assert_eq!(url.fragment(), None);
+    assert_eq!(
+        url.query_pairs().collect::<Vec<_>>(),
+        vec![
+            ("mode".into(), "codex".into()),
+            ("path".into(), project.to_str().unwrap().into()),
+        ]
+    );
+}
+
+#[test]
 fn start_opens_a_new_thread_link_and_the_board_reports_linked_runs() {
     let _lock = crate::common::global_state_lock();
     let temp = tempfile::tempdir().unwrap();
@@ -485,4 +638,315 @@ fn start_opens_a_new_thread_link_and_the_board_reports_linked_runs() {
 
     set_tasks_dir_for_tests(None);
     set_codex_home_for_tests(None);
+}
+
+#[test]
+fn board_uses_verified_relative_rollouts_and_never_commits_foreign_completions() -> anyhow::Result<()> {
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("home");
+    let dir = temp.path().join("tasks");
+    let task = create_task(&dir, NewTask {
+        status: Some(TaskStatus::InProgress),
+        ..new_task("检查归属")
+    })?;
+    let first = Path::new("sessions/own.jsonl");
+    let other = Path::new("sessions/other.jsonl.zst");
+    std::fs::create_dir_all(home.join("sessions"))?;
+    let body = |id: &str, text: &str| {
+        let header = json!({"type":"session_meta", "payload":{"id":id}});
+        let done = event("2099-01-01T00:00:00Z", json!({"type":"task_complete", "last_agent_message":text}));
+        format!("{header}\n{done}\n")
+    };
+    let write = |path: &Path, data: String| -> anyhow::Result<()> {
+        std::fs::write(home.join(path), zstd::encode_all(data.as_bytes(), 1)?)?;
+        Ok(())
+    };
+    write(other, body("other", "foreign"))?;
+    write(&first.with_extension("jsonl.zst"), body("own", "own answer"))?;
+    write_threads(&home, &[
+        ("own", "[T-1] 检查归属", 2, other, false),
+        ("other", "其他任务", 1, other, false),
+    ]);
+    set_tasks_dir_for_tests(Some(dir.clone()));
+    set_codex_home_for_tests(Some(home.clone()));
+    let list = || bridge_route(&json!({"action":"list"}));
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite"))?;
+    let rejected = || -> anyhow::Result<()> {
+        let result = list()?;
+        assert_eq!(result["runs"][0]["state"], "unverified");
+        assert!(result["runs"][0]["lastMessage"].is_null());
+        assert!(!result.to_string().contains("foreign"));
+        assert_eq!(read_task(&dir, 1)?, task);
+        Ok(())
+    };
+    rejected()?;
+    db.execute("DELETE FROM threads WHERE id='other'", [])?;
+    rejected()?; // 只有一条登记时也要核对文件头
+    db.execute("UPDATE threads SET rollout_path=?1 WHERE id='own'", [first.to_str().unwrap()])?;
+    db.execute("INSERT INTO threads VALUES ('dup',?1,'','',1,1,'')", [home.join(first.with_extension("jsonl.zst")).to_str().unwrap()])?;
+    rejected()?; // 指向同一文件的相对旧名和绝对压缩名
+    db.execute("DELETE FROM threads WHERE id='dup'", [])?;
+    let result = list()?;
+    assert_eq!(result["runs"][0]["lastMessage"], "own answer");
+    assert_eq!(read_task(&dir, 1)?.status, TaskStatus::InReview);
+    set_tasks_dir_for_tests(None);
+    set_codex_home_for_tests(None);
+    Ok(())
+}
+
+#[test]
+fn mixed_links_require_fresh_completion_and_preserve_manual_changes() {
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let dir = temp.path().join("tasks");
+    set_tasks_dir_for_tests(Some(dir.clone()));
+    set_codex_home_for_tests(Some(home.clone()));
+    let manual = temp.path().join("manual.jsonl.zst");
+    let native = temp.path().join("native.jsonl");
+    let write = |time, kind| {
+        let data = event(time, json!({"type":kind}));
+        std::fs::write(&manual, zstd::stream::encode_all(data.as_bytes(), 1).unwrap()).unwrap();
+    };
+    write("2020-01-01T00:00:00Z", "task_complete");
+    write_threads(
+        &home,
+        &[
+            ("manual", "检查之前的工作", 2, &manual, false),
+            ("native", "[T-1] 测试", 1, &native, false),
+            ("hidden", "已归档", 3, &temp.path().join("hidden.jsonl"), true),
+        ],
+    );
+    let create = || dispatch("create", &json!({"task":{"title":"测试","status":"todo","project":"/repo"}})).unwrap();
+    create();
+    create();
+    let list = || dispatch("list", &json!({})).unwrap();
+    for bad in ["hidden", "../escape", "native", "unknown"] {
+        assert!(dispatch("linkThreads", &json!({"id":1,"threadIds":[bad]})).is_err());
+    }
+    let link = |id| dispatch("linkThreads", &json!({"id":id,"threadIds":["manual","manual"]})).unwrap();
+    link(1);
+    let board = link(2);
+    assert_eq!(board["runs"].as_array().unwrap().len(), 3);
+    assert_eq!(board["tasks"][0]["status"], "todo", "关联已结束的旧会话不改状态");
+    assert_eq!(board["runs"][0]["state"], "finished");
+    assert!(dispatch("prepareDraft", &json!({"id":1})).unwrap()["projectId"].is_null());
+    assert!(read_task(&dir, 1).unwrap().linked_threads.contains_key("manual"));
+    std::fs::write(&native, event("2099-01-01T00:00:00Z", json!({"type":"task_complete"}))).unwrap();
+    write("2099-01-01T00:01:00Z", "task_started");
+    assert_eq!(list()["tasks"][1]["status"], "in_progress");
+    write("2099-01-01T00:02:00Z", "turn_aborted");
+    assert_eq!(list()["tasks"][1]["status"], "in_progress");
+    std::fs::write(&manual, b"invalid").unwrap();
+    assert_eq!(list()["tasks"][1]["status"], "in_progress");
+    write("2099-01-01T00:03:00Z", "task_complete");
+    assert_eq!(list()["tasks"][1]["status"], "in_review");
+    let board = dispatch("unlinkThreads", &json!({"id":1,"threadIds":["manual"]})).unwrap();
+    assert!(board["tasks"][1]["linkedThreads"].as_object().unwrap().is_empty());
+    assert!(board["tasks"][0]["linkedThreads"]["manual"].is_number());
+    assert!(manual.exists());
+    set_tasks_dir_for_tests(None);
+    set_codex_home_for_tests(None);
+}
+
+#[test]
+fn old_completions_and_stale_snapshots_never_undo_an_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let task = create_task(dir.path(), new_task("原始标题")).unwrap();
+    let stale = vec![run(task.id, RunState::Finished, None, Some(task.status_at + 10_000))];
+    let patch = TaskPatch {
+        title: Some("新标题".into()),
+        body: Some("新说明".into()),
+        status: Some(TaskStatus::Todo),
+        ..Default::default()
+    };
+    let edited = update_task(dir.path(), task.id, patch).unwrap();
+    assert_eq!(apply_auto_status(dir.path(), &[task], &stale), 0);
+    assert_eq!(read_task(dir.path(), edited.id).unwrap(), edited);
+    for status in [TaskStatus::Todo, TaskStatus::InProgress] {
+        let mut task = sample_task(1, status, 100);
+        task.linked_threads.insert("thread-1".into(), 200);
+        for at in [90, 100, 150, 200] {
+            assert_eq!(auto_status(&task, &[run(1, RunState::Finished, None, Some(at))]), None);
+        }
+        assert_eq!(auto_status(&task, &[run(1, RunState::Finished, None, Some(201))]), Some(TaskStatus::InReview));
+    }
+}
+
+#[test]
+fn picker_uses_recent_index_sidebar_names_and_cross_page_search() {
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    set_codex_home_for_tests(Some(home.to_owned()));
+    let missing = home.join("missing");
+    write_threads(&home.join("sqlite"), &[("stale", "旧库", 1, &missing, false)]);
+    write_threads(home, &[("recent", "首条消息", 50, &missing, false), ("archive", "已归档", 60, &missing, true)]);
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    for i in 0..25 {
+        db.execute("INSERT INTO threads VALUES (?1,'','历史会话','/demo',?2,0,'')", rusqlite::params![format!("h{i}"), i])
+            .unwrap();
+    }
+    std::fs::write(home.join("session_index.jsonl"), "{\"id\":\"recent\",\"thread_name\":\"演示文稿 PPT\"}\n").unwrap();
+    let search = |q, page| bridge_route(&json!({"action":"searchThreads","query":q,"page":page})).unwrap();
+    assert_eq!(search("", 1)["items"][0]["id"], "recent");
+    let token = search("", 1)["token"].clone();
+    db.execute("UPDATE threads SET updated_at=100 WHERE id='h0'", []).unwrap();
+    let next = bridge_route(&json!({"action":"searchThreads","page":2,"token":token})).unwrap();
+    assert_eq!(next["items"].as_array().unwrap().len(), 6);
+    assert_eq!(next["items"][5]["id"], "h0");
+    assert_eq!(search("", 1)["items"][0]["id"], "h0");
+    assert_eq!(search("演文ｐｐｔ 消息 repo", 1)["items"][0]["title"], "演示文稿 PPT");
+    assert_eq!(search("旧库", 1)["total"], 0);
+    set_codex_home_for_tests(None);
+}
+
+#[test]
+fn draft_confirmation_requires_the_prepared_project_and_revision() -> anyhow::Result<()> {
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("home");
+    let dir = temp.path().join("tasks");
+    write_threads(&home, &[]);
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite"))?;
+    db.execute_batch(
+        "CREATE TABLE project_roots (project_id TEXT, path TEXT);
+         INSERT INTO project_roots VALUES ('a','/work/a'), ('b','/work/b');",
+    )?;
+    set_tasks_dir_for_tests(Some(dir.clone()));
+    set_codex_home_for_tests(Some(home));
+    dispatch("create", &json!({"task":{"title":"核对工作目录","project":"/work/a","status":"in_review"}}))?;
+    let first = dispatch("prepareDraft", &json!({"id":1}))?;
+    assert_eq!(first["projectId"], "a");
+    dispatch("update", &json!({"id":1,"patch":{"project":"/work/b"}}))?;
+    let second = dispatch("prepareDraft", &json!({"id":1}))?;
+    assert_eq!(second["projectId"], "b");
+    let ready = |project: &Value, updated: &Value| dispatch("draftReady", &json!({
+        "id":1, "statusAt":second["statusAt"], "before":[], "project":project, "updatedAt":updated,
+    }));
+    let before = std::fs::read(dir.join("1.md"))?;
+    assert!(ready(&first["project"], &second["updatedAt"]).is_err());
+    assert!(ready(&second["project"], &json!(0)).is_err());
+    assert_eq!(std::fs::read(dir.join("1.md"))?, before);
+    ready(&second["project"], &second["updatedAt"])?;
+    let saved = read_task(&dir, 1)?;
+    assert_eq!(saved.project.as_deref(), Some("/work/b"));
+    assert_eq!(saved.status, TaskStatus::InProgress);
+    assert!(saved.pending_draft.is_some());
+    set_tasks_dir_for_tests(None);
+    set_codex_home_for_tests(None);
+    Ok(())
+}
+
+#[test]
+fn confirmed_draft_waits_for_new_marker_and_can_be_cancelled() {
+    let _lock = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let dir = temp.path().join("tasks");
+    set_tasks_dir_for_tests(Some(dir.clone()));
+    set_codex_home_for_tests(Some(home.clone()));
+    let file = temp.path().join("old.jsonl");
+    std::fs::write(&file, event("2099-01-01T00:00:00Z", json!({"type":"task_complete"}))).unwrap();
+    write_threads(&home, &[("old", "[T-1] 先前", 1, &file, false)]);
+    dispatch("create", &json!({"task":{"title":"测试","status":"in_review"}})).unwrap();
+    let ready = || {
+        let draft = dispatch("prepareDraft", &json!({"id":1})).unwrap();
+        dispatch("draftReady", &json!({"id":1,"statusAt":draft["statusAt"],"before":["old"]})).unwrap()
+    };
+    let board = ready();
+    assert_eq!(board["tasks"][0]["status"], "in_progress");
+    let cancelled = dispatch("cancelDraft", &json!({"id":1,"statusAt":board["tasks"][0]["statusAt"]})).unwrap();
+    assert_eq!(cancelled["tasks"][0]["status"], "in_review");
+    ready();
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    let new_file = temp.path().join("new.jsonl");
+    std::fs::copy(&file, &new_file).unwrap();
+    db.execute("INSERT INTO threads VALUES ('new',?1,'','',2,0,'[T-1] 再做一次')", [new_file.to_str().unwrap()]).unwrap();
+    let refreshed = dispatch("list", &json!({})).unwrap();
+    assert_eq!(refreshed["tasks"][0]["status"], "in_review");
+    assert!(refreshed["tasks"][0]["pendingDraft"].is_null());
+    set_tasks_dir_for_tests(None);
+    set_codex_home_for_tests(None);
+}
+
+/// 按编号认回的会话中断后重开一个做完，任务照样送验；手动关联的会话中断则要先处理。
+#[test]
+fn aborted_marker_run_does_not_hold_back_a_later_completion() {
+    let mut task = sample_task(1, TaskStatus::InProgress, 100);
+    let with_id = |id: &str, mut run: TaskRun| {
+        run.thread_id = id.into();
+        run
+    };
+    let aborted = |at| with_id("first", run(1, RunState::Aborted, None, Some(at)));
+    let done = with_id("second", run(1, RunState::Finished, None, Some(300)));
+    let unknown = with_id("lost", run(1, RunState::Idle, None, None));
+    let conflict = with_id("conflict", run(1, RunState::Unverified, None, None));
+    assert_eq!(auto_status(&task, &[conflict, done.clone()]), None, "关联会话存在归属冲突时暂停推进");
+    assert_eq!(auto_status(&task, &[aborted(200), done.clone(), unknown]), Some(TaskStatus::InReview));
+    assert_eq!(auto_status(&task, &[aborted(400), done.clone()]), None, "最后一次是中断，不算做完");
+    task.linked_threads.insert("second".into(), 400);
+    assert_eq!(auto_status(&task, &[aborted(200), done.clone()]), None, "中断和关联前完成不能合成新完成事件");
+    task.linked_threads.clear();
+    task.linked_threads.insert("first".into(), 100);
+    assert_eq!(auto_status(&task, &[aborted(200), done]), None, "手动关联的会话要正常结束");
+}
+
+#[test]
+fn failed_turns_end_running_and_block_review_until_recovered() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut task = sample_task(1, TaskStatus::Todo, 100);
+    let started = event("1970-01-01T00:00:00.150Z", json!({"type":"task_started"}));
+    let mut done = run(1, RunState::Finished, None, Some(300));
+    done.thread_id = "other".into();
+    for kind in ["task_failed", "task_complete"] {
+        let path = temp.path().join(kind);
+        let error = (kind == "task_complete").then(|| json!({"message":"failed"}));
+        let failed = event("1970-01-01T00:00:00.200Z", json!({"type":kind, "error":error}));
+        std::fs::write(&path, format!("{started}\n{failed}\n")).unwrap();
+        let (state, start, end, _) = rollout_run_state(&path);
+        assert_eq!((state, start, end), (RunState::Failed, Some(150), Some(200)));
+        let failed = run(1, state, start, end);
+        assert_eq!(auto_status(&task, &[failed.clone(), done.clone()]), None);
+        task.linked_threads.insert(failed.thread_id.clone(), 120);
+        assert_eq!(auto_status(&task, &[failed, done.clone()]), None);
+        task.linked_threads.clear();
+    }
+}
+
+#[test]
+fn oversized_content_events_preserve_running_even_on_cold_or_compressed_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let started = event("1970-01-01T00:00:00.150Z", json!({"type":"task_started"}));
+    let image = "A".repeat(4 * 1024 * 1024);
+    let content = format!("{started}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"images\":[\"{image}\"]}}}}\n");
+    let plain = temp.path().join("image.jsonl");
+    let compressed = temp.path().join("image.jsonl.zst");
+    std::fs::write(&plain, &content).unwrap();
+    std::fs::write(&compressed, zstd::encode_all(content.as_bytes(), 1).unwrap()).unwrap();
+    for path in [plain, compressed] {
+        let (state, start, end, _) = rollout_run_state(&path);
+        assert_eq!((state, start, end), (RunState::Running, Some(150), None));
+        let runs = [run(1, state, start, end), run(1, RunState::Finished, None, Some(300))];
+        assert_eq!(auto_status(&sample_task(1, TaskStatus::Todo, 100), &runs), Some(TaskStatus::InProgress));
+    }
+}
+
+/// 对话跑着时输出很长，开始事件被挤出尾部，也要一直显示进行中；做完后要能看到。
+#[test]
+fn long_running_rollout_keeps_its_state_between_reads() {
+    use std::io::Write;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("long.jsonl");
+    std::fs::write(&path, event("2026-01-01T00:00:00Z", json!({"type":"task_started"})) + "\n").unwrap();
+    let append = |text: String| std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(text.as_bytes()).unwrap();
+    let filler = |count: usize| "{\"type\":\"response_item\",\"payload\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}\n".repeat(count);
+    for count in [10_000, 500, 10_000] {
+        append(filler(count));
+        assert_eq!(rollout_run_state(&path).0, RunState::Running, "追加 {count} 行后");
+    }
+    append(event("2026-01-01T01:00:00Z", json!({"type":"task_complete"})) + "\n");
+    append(filler(10_000));
+    assert_eq!(rollout_run_state(&path).0, RunState::Finished);
 }

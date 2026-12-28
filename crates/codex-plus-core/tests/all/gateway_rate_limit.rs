@@ -149,6 +149,8 @@ fn provider(id: &str, base_url: &str, keys: &[&str]) -> GatewayProvider {
         model_prices: Default::default(),
         model_windows: Default::default(),
         context_window: None,
+        max_output_tokens: None,
+        model_max_output_tokens: Default::default(),
         proxy: String::new(),
         key_rpm: None,
         key_concurrency: None,
@@ -216,6 +218,10 @@ fn retrying_settings() -> BackendSettings {
 }
 
 async fn send(settings: &BackendSettings, plan: &RoutePlan) -> GatewayOutcome {
+    try_send(settings, plan).await.unwrap()
+}
+
+async fn try_send(settings: &BackendSettings, plan: &RoutePlan) -> anyhow::Result<GatewayOutcome> {
     pipeline::open(
         settings,
         plan,
@@ -241,7 +247,6 @@ async fn send(settings: &BackendSettings, plan: &RoutePlan) -> GatewayOutcome {
         },
     )
     .await
-    .unwrap()
 }
 
 fn status(outcome: &GatewayOutcome) -> Option<u16> {
@@ -283,6 +288,100 @@ async fn single_key_429_cools_for_retry_after_and_hits_upstream_once() {
         (6_000..=7_000).contains(&remaining),
         "按 Retry-After 冷却 7 秒：{remaining}ms"
     );
+}
+
+fn concurrency_limited() -> Reply {
+    Reply {
+        status: 429,
+        headers: vec![("retry-after-ms", "50".to_string())],
+        body: json!({ "error": {
+            "type": "rate_limit_error",
+            "code": "concurrency_limit_exceeded",
+            "message": "You exceeded your concurrent request limit for this model"
+        } })
+        .to_string(),
+    }
+}
+
+/// 上游报并发上限（#3963）：唯一的 Key 时在网关里等一等再发，不把 429 交给不会重试它的 Codex，
+/// 「请求避震」没开也一样；有别的 Key 可换时仍立即换。
+#[tokio::test]
+async fn concurrency_limit_waits_on_the_only_key_and_fails_over_otherwise() {
+    let (base, seen) = mock_upstream(Arc::new(|_, hit| {
+        if hit <= 2 { concurrency_limited() } else { ok() }
+    }))
+    .await;
+    let single = gateway(vec![provider("rl-concurrency", &base, &["a"])]);
+    let outcome = send(&BackendSettings::default(), &plan(&single)).await;
+    assert_eq!(status(&outcome), Some(200));
+    assert_eq!(seen.lock().unwrap().len(), 3);
+    assert_eq!(outcome.trace.auto_retries, 2);
+    assert_eq!(cooling_ms("rl-concurrency"), None, "等到了就不冷却");
+
+    let (base, seen) = mock_upstream(Arc::new(|key, _| {
+        if key.ends_with("-a") { concurrency_limited() } else { ok() }
+    }))
+    .await;
+    let pair = gateway(vec![provider("rl-concurrency-pair", &base, &["a", "b"])]);
+    let started = Instant::now();
+    let outcome = send(&BackendSettings::default(), &plan(&pair)).await;
+    assert_eq!(status(&outcome), Some(200));
+    assert!(started.elapsed() < Duration::from_millis(450), "有别的 Key 时不等");
+    assert!(seen.lock().unwrap().len() <= 2);
+}
+
+#[tokio::test]
+async fn concurrency_retry_waits_for_a_short_cooldown_and_preserves_429_on_disable() {
+    for (id, disable) in [
+        ("rl-concurrency-cooled", false),
+        ("rl-concurrency-disabled", true),
+    ] {
+        let first_hit = Arc::new(tokio::sync::Notify::new());
+        let received = first_hit.clone();
+        let (base, seen) = mock_upstream(Arc::new(move |_, hit| {
+            if hit == 1 {
+                received.notify_one();
+                concurrency_limited()
+            } else {
+                ok()
+            }
+        }))
+        .await;
+        let plan = plan(&gateway(vec![provider(id, &base, &["a"])]));
+        let candidate = &plan.candidates[0];
+        let settings = BackendSettings::default();
+        let pending = send(&settings, &plan);
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = first_hit.notified() => {}
+            _ = &mut pending => panic!("首次请求应等待上游并发限制解除"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("上游未收到首次请求"),
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let start = Instant::now();
+        let cooldown = Duration::from_millis(1200);
+        key_pool::record_failure(
+            &candidate.key,
+            &candidate.upstream_model,
+            &key_pool::FailureClass::RateLimited {
+                retry_after: Some(cooldown),
+            },
+            start,
+        );
+        if disable {
+            key_pool::set_key_manually_disabled(id, &candidate.key.key_id, true);
+        }
+        let outcome = pending.await;
+        if disable {
+            assert_eq!(status(&outcome), Some(429));
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        } else {
+            assert!(start.elapsed() >= cooldown);
+            assert_eq!(status(&outcome), Some(200));
+            assert_eq!(seen.lock().unwrap().len(), 2);
+        }
+        key_pool::reset(id);
+    }
 }
 
 /// 无提示的 429：第一次只冷却 5 秒；限流重置头给了就按它。
@@ -335,6 +434,93 @@ async fn all_keys_cooling_waits_for_the_soonest_key_then_retries() {
         started.elapsed()
     );
     assert_eq!(seen.lock().unwrap().len(), 2, "冷却期间不打上游");
+}
+
+#[tokio::test]
+async fn disabling_the_standby_during_a_request_keeps_the_real_429_and_headers() {
+    let id = "rl-standby";
+    let (base, seen) = mock_upstream(Arc::new(move |_, _| {
+        key_pool::set_key_manually_disabled(id, "b", true);
+        rate_limited(&[("retry-after", "50")])
+    }))
+    .await;
+    let gateway = gateway(vec![provider(id, &base, &["a", "b"])]);
+    let route = plan(&gateway);
+    assert_eq!(route.candidates.len(), 2);
+    let outcome = send(&BackendSettings::default(), &route).await;
+    assert_eq!(outcome.trace.attempts, 1);
+    assert_eq!(outcome.trace.relay_id, id);
+    let GatewayUpstream::Pipeline(response) = outcome.upstream else {
+        panic!("应保留实际的上游响应");
+    };
+    assert_eq!(response.status_code, 429);
+    assert_eq!(
+        response.response.as_ref().unwrap().headers()["retry-after"],
+        "50"
+    );
+    let body = response.buffered_body.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("upstream says slow down"));
+    assert_eq!(*seen.lock().unwrap(), ["sk-rl-standby-a"]);
+    key_pool::reset(id);
+}
+
+#[tokio::test]
+async fn deleting_the_standby_during_a_request_keeps_the_primary_error() {
+    use codex_plus_core::gateway::{apply::delete_provider_key, store::GatewayStore};
+
+    let id = "rl-delete-standby";
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(GatewayStore::at(temp.path().join("gateway.json")));
+    let editing = store.clone();
+    let (base, seen) = mock_upstream(Arc::new(move |_, _| {
+        delete_provider_key(&editing, id, "b").unwrap();
+        server_error()
+    }))
+    .await;
+    let mut source = provider(id, &base, &["a", "b"]);
+    source.relay.upstream_base_url = base;
+    store.save(&gateway(vec![source])).unwrap();
+    let route = plan(&store.load().unwrap());
+    assert_eq!(route.candidates.len(), 2);
+    let outcome = send(&BackendSettings::default(), &route).await;
+    assert_eq!(status(&outcome), Some(500));
+    assert_eq!(*seen.lock().unwrap(), ["sk-rl-delete-standby-a"]);
+    assert_eq!(outcome.trace.attempts, 1);
+    key_pool::reset(id);
+}
+
+#[tokio::test]
+async fn disabled_key_does_not_resume_when_its_cooldown_expires() {
+    let id = "rl-disable-while-waiting";
+    let (base, seen) = mock_upstream(Arc::new(|_, _| ok())).await;
+    let gateway = gateway(vec![provider(id, &base, &["a"])]);
+    let candidate = plan(&gateway).candidates.remove(0);
+    key_pool::record_failure(
+        &candidate.key,
+        &candidate.upstream_model,
+        &key_pool::FailureClass::RateLimited {
+            retry_after: Some(Duration::from_secs(10)),
+        },
+        Instant::now(),
+    );
+    let waiting = plan(&gateway);
+    assert_eq!(waiting.waiting.len(), 1);
+    let settings = BackendSettings::default();
+    let pending = try_send(&settings, &waiting);
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), &mut pending)
+            .await
+            .is_err()
+    );
+    key_pool::set_key_manually_disabled(id, &candidate.key.key_id, true);
+    let result = tokio::time::timeout(Duration::from_secs(1), pending)
+        .await
+        .expect("停用最后一个候选应唤醒等待者");
+    let error = result.err().expect("已停用的候选没有冷却恢复时间");
+    assert!(error.to_string().contains("没有可用的上游"));
+    assert!(seen.lock().unwrap().is_empty());
+    key_pool::reset(id);
 }
 
 /// 冷却比等待上限还久（上游要求等两分钟）：照旧马上回本地 429，不把请求挂着，也不打上游。

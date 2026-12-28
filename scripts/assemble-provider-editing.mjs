@@ -34,7 +34,7 @@ const entryContents = [
   // Codex 统一供应商列表（直连 + 共享合成一份）的规则，挂在 `.unified` 下。
   "export * as unified from \"./codex-unified-providers.ts\";",
   "export * as billing from \"./relay-billing.ts\";",
-  "export { cachedProviderBalances, loadProviderBalances, providerBalanceFor } from \"./provider-balances.ts\";",
+  "export { cachedProviderBalances, loadProviderBalances, providerBalanceFor, syncProviderBalancePool } from \"./provider-balances.ts\";",
   "export { usableResetCardCount, soonestResetCardExpiry } from \"./reset-card-operation.ts\";",
 ].join("\n");
 const shim = path.join(root, "scripts/provider-editing-i18n-shim.mjs");

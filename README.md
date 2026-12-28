@@ -81,7 +81,7 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
     <td valign="top"><strong>🤝 子 Agent 协作</strong><br>在 Codex 对话里委派 DeepSeek、Claude Code、Google Antigravity，可排队并发。</td>
   </tr>
   <tr>
-    <td valign="top"><strong>💬 会话管理</strong><br>Codex、Claude Code、Grok 的会话放在一起；删除撤销、导出、批量移动、<a href="docs/turn-rewind.md">轮次回退</a>。</td>
+    <td valign="top"><strong>💬 会话管理</strong><br>集中查看 Codex、Claude Code、OpenCode 和 Grok 会话。OpenCode 会话只读，可复制恢复命令。Codex 支持删除撤销、导出、批量移动和<a href="docs/turn-rewind.md">轮次回退</a>。</td>
     <td valign="top"><strong>🧵 Codex 多开</strong><br>每个供应商一个隔离实例。</td>
   </tr>
   <tr>
@@ -101,8 +101,8 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
     <td valign="top"><strong>🧹 缓存清理与皮肤</strong><br>清理 Codex、Claude 缓存；社区主题、自定义图片与视频。</td>
   </tr>
   <tr>
-    <td valign="top"><strong>🪪 Codex 登录身份 · 新</strong><br>ChatGPT 账号、虚拟账号或不登录；虚拟账号用 API Key 也能进 ChatGPT 专属入口。</td>
-    <td valign="top"><strong>⬇️ 后台更新</strong><br>发现新版本先在后台下好安装包，侧栏提示，点「安装」才安装。</td>
+    <td valign="top"><strong>🪪 Codex 登录身份 · 新</strong><br>ChatGPT 账号或纯 API；纯 API 下打开「解锁更多入口」，用 API Key 也能进 ChatGPT 专属入口。</td>
+    <td valign="top"><strong>⬇️ 后台更新</strong><br>安装版可在后台下载更新，点「安装」后生效。Windows 便携版会提示前往发布页下载 ZIP。</td>
   </tr>
 </table>
 
@@ -286,6 +286,8 @@ Codex++ 自带的 Codex 增强（插件市场解锁、模型白名单、原生 F
 | Windows · ARM64（2.9.1 起） | `CodexPlusPlus-*-windows-arm64-setup.exe` |
 | macOS · Apple Silicon / Intel | `CodexPlusPlus-*-macos-universal.dmg` |
 
+Windows 便携版请按设备架构选择 `windows-x64.zip` 或 `windows-arm64.zip` 结尾的压缩包。更新时点「前往发布页」下载新版 ZIP，从托盘退出 Codex++，再解压覆盖原目录。
+
 首次打开会有两步的启动引导：连接模型、启动 Codex。也可以跳过，按下面自己来。
 
 **2. 添加供应商**：打开「Codex → 连接与供应商」，点右上角「添加供应商」：填 API Key、登录 ChatGPT / GitHub Copilot / SuperGrok 订阅；或点「从第三方导入」一次导入多家。添加时自动拉模型列表并填好价格。
@@ -313,7 +315,7 @@ Codex++ 自带的 Codex 增强（插件市场解锁、模型白名单、原生 F
 | **直连 · 纯 API** | 自定义 Base URL / Key，无需官方账号。 |
 | **直连 · 故障转移 / 模型聚合** | **故障转移**：多个供应商之间失败切换与轮转。**模型聚合**：带 `cpx-供应商ID/模型名` 前缀的模型固定发往对应成员。 |
 
-Codex 用哪种，在「Codex → 连接与供应商」顶部一键切换；聚合时点某家「使用」会先断开本地服务再切过去。Claude Code 同样分聚合 / 直连，Claude Desktop 始终经本地服务。「Codex 登录身份」单独选：ChatGPT 账号、虚拟账号或不登录。
+Codex 用哪种，在「Codex → 连接与供应商」顶部一键切换；聚合时点某家「使用」会先断开本地服务再切过去。Claude Code 同样分聚合 / 直连，Claude Desktop 始终经本地服务。「Codex 登录身份」单独选：ChatGPT 账号或纯 API；纯 API 下可以打开「解锁更多入口」（需要从 Codex++ 启动 Codex，直接打开时仍是普通的纯 API）。
 
 原生 Responses 上游可经普通代理或本地服务使用 WebSocket `response.create`，支持多轮、工具续接和命名流。客户端需启用 `supports_websockets`，上游也需支持 WS；HTTP-only 兼容路由继续使用 HTTP。[配置、能力边界与恢复方式](docs/specs/2026-11-14-responses-websocket.md)。
 
@@ -336,6 +338,15 @@ another-model[128000]
 API Key 只保存在本机，界面里只显示打码后的样子；提交反馈前请隐藏密钥与认证信息。
 
 ## 常见问题
+
+<details>
+  <summary><strong>在供应商里登录多个 ChatGPT 账号，会被限制使用吗？</strong></summary>
+
+仅凭本机保存的账号数量，无法判断 OpenAI 是否会限制某个账号。只使用你本人获准使用的账号，遵守所在组织的规定，避免共享登录凭据或通过轮换账号绕过服务限额。
+
+如果希望某个订阅达到自设上限后就停止，在该供应商的「ChatGPT 订阅额度」中将「达到上限后」设为「停止请求」。自动组遇到这个上限时也会停止查找后续成员。收到账号警告时，请按 OpenAI 通知中的说明核查或申诉。[账号使用政策](https://help.openai.com/en/articles/10471989-openai-account-sharing-policy) · [使用条款](https://openai.com/policies/terms-of-use/) · [账号警告和申诉](https://help.openai.com/en/articles/10562188-openai-account-warnings-safety-suspensions-and-closures)
+
+</details>
 
 <details>
   <summary><strong>怎样在侧栏查看订阅余量、整理本机项目？</strong></summary>

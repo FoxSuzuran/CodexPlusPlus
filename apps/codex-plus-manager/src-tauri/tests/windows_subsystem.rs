@@ -42,6 +42,11 @@ fn manager_repeated_launch_activates_existing_window() {
     assert!(lib_rs.contains("windows_activate_visible_process_window(process.process_id)"));
     assert!(!lib_rs.contains("windows_activate_process_window("));
     assert!(lib_rs.contains("window_activation_request_path()"));
+    // 关窗的两个入口都要让此前的激活请求作废（#3955）。
+    assert_eq!(
+        lib_rs.matches("ACTIVATION_REQUESTS.note_hidden(").count(),
+        2
+    );
 
     // 启动器唤起 Codex 的行为不变：仍可显示隐藏的 Codex 窗口。
     let launcher_rs = std::fs::read_to_string(concat!(
@@ -76,10 +81,11 @@ fn manager_close_minimizes_to_tray_without_confirmation() {
     assert!(lib_rs.contains("let _ = close_event_window.hide();"));
     assert!(!lib_rs.contains("startup_is_transient()"));
     // 登录启动可以按已有设置隐藏窗口，手动打开仍保持可见。
-    // #3794：窗口先按隐藏创建，等前端就绪后再在主线程显示（避免闪一帧空白）。
+    // #3794 / #3909：窗口先按隐藏创建，等前端就绪（或兜底超时）后再在主线程显示，避免闪一帧空白。
     assert!(lib_rs.contains("build_main_window(app.handle(), url, false)"));
     assert!(lib_rs.contains("main_window_wait_ready().await"));
-    assert!(lib_rs.contains("show_main_window(&ready_app)"));
+    assert!(lib_rs.contains("schedule_show_main_window_when_ready"));
+    assert!(lib_rs.contains("reveal_main_window_now(&ready_app, window, maximize)"));
     assert!(lib_rs.contains(".visible(visible)"));
     assert!(lib_rs.contains("codex_plus_launcher::shutdown()"));
     assert!(!app_tsx.contains("CloseConfirmDialog"));
@@ -267,15 +273,25 @@ fn windows_binaries_run_as_invoker_without_administrator_privileges() {
         .join("scripts/installer/windows/CodexPlusPlus.nsi");
     let windows_installer =
         std::fs::read_to_string(&windows_installer).expect("read windows installer");
+    let windows_integration = manifest_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .and_then(std::path::Path::parent)
+        .unwrap()
+        .join("crates/codex-plus-core/src/windows_integration.rs");
+    let windows_integration =
+        std::fs::read_to_string(&windows_integration).expect("read windows_integration.rs");
 
     assert!(manager_build.contains("windows-app-manifest.xml"));
     assert!(launcher_build.contains("windows-app-manifest.xml"));
     // Elevated launcher processes also elevate Codex, so Explorer file drops are blocked by UIPI.
     assert!(windows_manifest.contains("asInvoker"));
     assert!(!windows_manifest.contains("requireAdministrator"));
+    assert!(!windows_manifest.contains("highestAvailable"));
     assert!(windows_manifest.contains("Microsoft.Windows.Common-Controls"));
     assert!(windows_installer.contains("RequestExecutionLevel user"));
     assert!(!windows_installer.contains("RequestExecutionLevel admin"));
+    assert!(!windows_integration.contains("SLDF_RUNAS_USER"));
 }
 
 #[test]
@@ -336,7 +352,10 @@ fn macos_packager_builds_one_visible_native_gui_with_legacy_update_shim() {
     ));
     assert!(script.contains("printf '%s\\n' \"Codex++ 管理工具.app\" > \"$STAGE/.hidden\""));
     assert!(script.contains("chflags hidden \"$STAGE/Codex++ 管理工具.app\""));
-    assert!(script.contains("set visible of item \"Codex++ 管理工具.app\" to false"));
+    assert!(script.contains("-format UDZO"));
+    assert!(!script.contains("dmg-background"));
+    assert!(!script.contains(".background"));
+    assert!(!script.contains("osascript"));
     assert!(script.contains("<key>CodexPlusUnifiedApp</key>"));
 }
 
@@ -368,17 +387,22 @@ fn github_release_workflow_builds_one_universal_macos_dmg() {
 #[test]
 fn github_release_workflow_uploads_static_latest_json() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workflow = manifest_dir
+    let root = manifest_dir
         .parent()
         .and_then(std::path::Path::parent)
         .and_then(std::path::Path::parent)
-        .unwrap()
-        .join(".github/workflows/release-assets.yml");
+        .unwrap();
+    let workflow = root.join(".github/workflows/release-assets.yml");
     let workflow = std::fs::read_to_string(&workflow).expect("read release assets workflow");
 
-    assert!(workflow.contains("latest-json:"));
-    assert!(workflow.contains("latest.json"));
-    assert!(workflow.contains("gh release upload \"$TAG\" latest.json --clobber"));
+    let (_, job) = workflow.split_once("\n  latest-json:").unwrap();
+    let (before_publish, _) = job.split_once("- name: Publish Release").unwrap();
+    assert!(before_publish.contains("run: node scripts/release-assets.mjs"));
+    let script = std::fs::read_to_string(root.join("scripts/release-assets.mjs")).unwrap();
+    assert!(script.contains("const latest = \"latest.json\""));
+    assert!(script.contains("return [sums, latest]"));
+    assert!(script.contains("command(\"upload\", file,"));
+    assert!(script.contains("await verifyRemote(changed, hashes, \"uploaded\")"));
 }
 
 #[test]
@@ -434,10 +458,18 @@ fn relay_context_management_is_global_not_supplier_scoped() {
     assert!(app_tsx.contains("refreshLiveContextEntries"));
     // 保存 / 启停 / 删除都走 apply_context_entry：后端在同一次调用里改公共配置、保存设置、同步 live 配置。
     assert!(app_tsx.contains("\"apply_context_entry\""));
-    assert!(commands_rs.contains("fn apply_context_entry_blocking("));
-    assert!(commands_rs.contains("let synced = sync_live_context_entries_blocking(ContextSettingsRequest {"));
-    // JSON 导入仍是导入后再同步 live 配置。
-    assert!(app_tsx.contains("syncLiveContextEntries(next, true)"));
+    let apply = commands_rs
+        .split_once("fn apply_context_entry_blocking(")
+        .and_then(|(_, body)| body.split_once("\n}"))
+        .map(|(body, _)| body)
+        .expect("apply_context_entry_blocking");
+    let (before_sync, sync) = apply
+        .split_once("sync_live_context_entries_blocking(")
+        .expect("apply_context_entry must sync live settings");
+    assert!(before_sync.contains("save_settings("));
+    assert!(sync.contains("settings: saved.payload.settings.clone()"));
+    // JSON 导入也只能把已经保存成功的快照同步到 live。
+    assert!(app_tsx.contains("syncLiveContextEntries(saved.settings, true)"));
     assert!(app_tsx.contains("function contextEntriesWithLiveEntries"));
     assert!(app_tsx.contains("liveByKind"));
     assert!(app_tsx.contains("mergeLiveContextEntries"));

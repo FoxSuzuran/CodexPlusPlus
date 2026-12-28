@@ -10,6 +10,7 @@ use std::path::Path;
 mod legacy_summary;
 mod structured;
 pub use structured::daily::thread_daily;
+pub(crate) use structured::OversizedRow;
 
 const TOKEN_INDEX_DB: &str = "usage-token-index.sqlite";
 const MAX_QUERY_FILTER_BYTES: usize = 4 * 1024;
@@ -409,6 +410,7 @@ impl UsageHistoryBoundary {
     }
 }
 
+#[cfg(test)]
 struct Record {
     session_id: String,
     turn_id: String,
@@ -483,6 +485,7 @@ impl Query {
         })
     }
 
+    #[cfg(test)]
     fn accepts(&self, record: &Record) -> bool {
         self.accepts_fields(
             &record.session_id,
@@ -539,12 +542,14 @@ fn query_accepts_long_utf8_filters_up_to_the_request_limit() {
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct Aggregate {
     usage: Tokens,
     records: usize,
 }
 
+#[cfg(test)]
 impl Aggregate {
     fn add(&mut self, record: &Record) {
         self.records += 1;

@@ -825,9 +825,9 @@
     const active = activeRewriters();
     const features = { fast: runtime.status().enabled, picker: root.__codexPlusGatewayPickerPatchRequested === true };
     if (!active.length && !features.picker) return { ok: false, modules: [], diagnostics: { reason: "disabled", rewriters: {} } };
-    // Rspack 的 runtime 排在所有入口脚本最后：26.1111 起入口从 4 个变成 5 个，
-    // 只取前 4 个会漏掉 runtime 而退回 Vite 发现（missing-app-initial，issue #3103）。上限只防异常页面。
-    const entries = [...(document?.scripts ?? [])].map((script) => script.src).filter((src) => {
+    // Rspack 的 runtime 排在所有入口脚本最后：26.1111 起入口从 4 个变成 5 个（#3103），
+    // 26.1215 起增至 24 个（#3908）。上限只防异常页面，超限时保留头部与尾部入口避免截断 runtime。
+    const matchedEntries = [...(document?.scripts ?? [])].map((script) => script.src).filter((src) => {
       try {
         const parsed = new URL(src);
         // app:// 是 Electron 注册的标准协议；按协议 + 主机比较，不依赖非特殊协议的 origin 序列化。
@@ -836,8 +836,19 @@
       } catch {
         return false;
       }
-    }).slice(0, 12);
+    });
+    const maxEntries = 64;
+    const entries = matchedEntries.length <= maxEntries
+      ? matchedEntries
+      : [...matchedEntries.slice(0, 16), ...matchedEntries.slice(-(maxEntries - 16))];
     const rspack = root.__codexPlusNativeFastRspack;
+    // 26.1218 的预测由已加载的编辑器插件提供。仅开预测时无需改写或重载入口。
+    const rendererPredictions = !!root.__codexPlusNativePredictionsRspack
+      && active.some(item => item.id === "predictions")
+      && entries.length > 0 && entries.every(url => /\/\d+\.[a-f\d]+\.js$/.test(url));
+    if (rendererPredictions && active.length === 1 && !features.fast && !features.picker) {
+      return { ok: true, modules: [], diagnostics: { format: "rspack", reason: "renderer-only", rewriters: { predictions: "renderer" } } };
+    }
     if ((features.fast || features.picker) && rspack) {
       const candidates = [];
       for (const url of entries.filter(url => /\/\d+\.[a-f\d]+\.js$/.test(url))) {
@@ -854,7 +865,9 @@
           if (!chunkUrl) return { ok: false, modules: [], diagnostics: { reason: "unsupported-rspack-register", rewriters: { fast: "unsupported-rspack-register" } } };
           const chunk = await (options.fetchText ?? defaultFetchText)(chunkUrl);
           const prepared = rspack.prepare(chunk, chunkUrl, factories, rewriteModuleBase, entryModuleSource, features);
-          for (const rewriter of active.filter(item => item.id !== "fast")) prepared.diagnostics.rewriters[rewriter.id] = "unsupported-rspack";
+          for (const rewriter of active.filter(item => item.id !== "fast")) {
+            prepared.diagnostics.rewriters[rewriter.id] = rendererPredictions && rewriter.id === "predictions" ? "renderer" : "unsupported-rspack";
+          }
           return prepared;
         } catch {
           return { ok: false, modules: [], diagnostics: { reason: "rspack-modules-unavailable", rewriters: { fast: "rspack-modules-unavailable" } } };

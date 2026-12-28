@@ -12,6 +12,7 @@ import { remoteControlRequest, type RemoteControlStatus } from "./RemoteControlP
 import { Menu, MenuItem } from "./ManagementPages";
 import { usePopoverLayer } from "./use-popover-layer";
 import { displayWeixinWorkDir } from "./weixin-work-dir-display";
+import { isWeixinQrPending } from "./use-weixin";
 import { t, tf } from "@/i18n";
 import * as AgentCx from "./cx-layout"; // cx-pages:agents：Agent 页面在函数内解构，避免和别的分组的具名导入重名
 import type { BackendSettings, LocalSession, WeixinConnectStatusResult, WeixinQrResult } from "./app-types";
@@ -264,6 +265,7 @@ export function WeixinConnectScreen({
   form,
   status,
   qr,
+  qrLoading,
   sessions,
   onFormChange,
   autoSave,
@@ -279,10 +281,11 @@ export function WeixinConnectScreen({
   form: BackendSettings;
   status: WeixinConnectStatusResult | null;
   qr: WeixinQrResult | null;
+  qrLoading: boolean;
   sessions: LocalSession[];
   onFormChange: Dispatch<SetStateAction<BackendSettings>>;
   autoSave: ReactNode;
-  onQrLogin: () => void;
+  onQrLogin: () => Promise<void>;
   onStart: () => void;
   onStop: () => void;
   onChooseWorkDir: () => void;
@@ -306,7 +309,7 @@ export function WeixinConnectScreen({
     setImportError(null);
     // 切换校验策略或离开页面时，旧请求不能再写入父级表单。
     return () => { importRequest.current += 1; };
-  }, [form.weixinConnectWorkDir, form.weixinConnectProjectId, form.weixinConnectAllowFrom, form.weixinConnectAllowOutboundAttachments]);
+  }, [form.weixinConnectWorkDir, form.weixinConnectProjectId, form.weixinConnectAllowFrom, form.weixinConnectAllowOutboundAttachments, form.weixinConnectOutboundScope]);
   const importWorkDir = async (source: Pick<WorkDirSource, "id" | "cwd" | "projectId"> | null) => {
     clearImport();
     if (!source) return;
@@ -317,7 +320,7 @@ export function WeixinConnectScreen({
         await invoke("weixin_connect_check_import_directory", {
           workDir: source.cwd,
           allowFrom: form.weixinConnectAllowFrom,
-          allowOutboundAttachments: form.weixinConnectAllowOutboundAttachments,
+          allowOutboundAttachments: form.weixinConnectAllowOutboundAttachments && form.weixinConnectOutboundScope === "workspace",
         });
       } catch (error) {
         if (request === importRequest.current) setImportError({ project: !source.id, message: t(String(error)) });
@@ -332,6 +335,7 @@ export function WeixinConnectScreen({
       if (current.weixinConnectWorkDir !== form.weixinConnectWorkDir
         || current.weixinConnectProjectId !== form.weixinConnectProjectId
         || current.weixinConnectAllowFrom !== form.weixinConnectAllowFrom
+        || current.weixinConnectOutboundScope !== form.weixinConnectOutboundScope
         || current.weixinConnectAllowOutboundAttachments !== form.weixinConnectAllowOutboundAttachments) return current;
       return {
         ...current,
@@ -358,19 +362,14 @@ export function WeixinConnectScreen({
   const remoteControlRunning = remoteControlStatus?.running ?? null;
   const [focusPending, setFocusPending] = useState(false);
   const [focusError, setFocusError] = useState("");
-  const [qrLoading, setQrLoading] = useState(false);
   const [qrDismissed, setQrDismissed] = useState(false);
   useEffect(() => {
     setQrDismissed(false);
-    setQrLoading(false);
-  }, [qr?.qrContent, qr?.qrStatus]);
+  }, [qr?.qrGeneration, qr?.qrContent]);
   const triggerQrLogin = () => {
     if (qrLoading) return;
-    setQrLoading(true);
     setQrDismissed(false);
-    void Promise.resolve(onQrLogin()).finally(() => {
-      window.setTimeout(() => setQrLoading(false), 600);
-    });
+    void onQrLogin();
   };
 
   useEffect(() => {
@@ -499,10 +498,11 @@ export function WeixinConnectScreen({
   const statusTone = runtimeState === "running" ? "ok" : runtimeState === "error" ? "danger" : running ? "warn" : "off";
   const accountLabel = status?.accountId || form.weixinConnectAccountId || t("未登录");
   const loggedIn = Boolean(form.weixinConnectToken);
+  const allFiles = form.weixinConnectOutboundScope === "all";
   const outboundBlocked = !form.weixinConnectAllowOutboundAttachments && (
     !form.weixinConnectAllowFrom.split(",").some((peer) => peer.trim())
     || form.weixinConnectAllowFrom.split(",").some((peer) => peer.trim() === "*")
-    || !form.weixinConnectWorkDir.trim()
+    || (!allFiles && !form.weixinConnectWorkDir.trim())
   );
   const resetSession = async () => {
     setResetPending(true);
@@ -582,8 +582,10 @@ export function WeixinConnectScreen({
         </div>
       </CxCard>
 
-      {qr && !qrDismissed && (qr.qrContent || qr.qrStatus === "expired" || qr.qrStatus === "error") ? (() => {
-        const qrState = qr.qrStatus === "scaned" || qr.qrStatus === "expired" || qr.qrStatus === "error" ? qr.qrStatus : "wait";
+      {qr && !qrDismissed && qr.qrStatus !== "confirmed" ? (() => {
+        const qrState = qr.qrStatus === "expired" ? "expired"
+          : !isWeixinQrPending(qr) ? "error"
+            : qr.qrStatus === "scaned" ? "scaned" : "wait";
         const qrTitle = qrState === "scaned"
           ? t("已扫码，请在手机上确认")
           : qrState === "expired"
@@ -610,12 +612,14 @@ export function WeixinConnectScreen({
               {qr.qrSvg ? (
                 <div style={{ position: "relative", display: "inline-block" }}>
                   <div
-                    aria-label={t("微信登录二维码")}
                     className="weixin-qr-image"
-                    dangerouslySetInnerHTML={{ __html: qr.qrSvg }}
-                    role="img"
                     style={qrState === "expired" || qrState === "error" ? { opacity: 0.25 } : undefined}
-                  />
+                  >
+                    <img
+                      alt={t("微信登录二维码")}
+                      src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr.qrSvg)}`}
+                    />
+                  </div>
                   {qrState === "expired" || qrState === "error" ? (
                     <div
                       style={{
@@ -651,7 +655,7 @@ export function WeixinConnectScreen({
                 ) : (
                   <p>{qr.qrSvg ? t("使用手机微信扫描左侧二维码完成登录，或打开下方登录链接。") : t("在手机微信中打开登录链接，或复制到可生成二维码的设备完成确认。")}</p>
                 )}
-                {qr.qrContent ? <div className="weixin-qr-content">{qr.qrContent}</div> : null}
+                {qr.qrContent && qrState !== "error" && qrState !== "expired" ? <div className="weixin-qr-content">{qr.qrContent}</div> : null}
                 <div className="weixin-qr-actions">
                   {qrState === "expired" || qrState === "error" ? (
                     <button className="cx-primary" disabled={qrLoading} onClick={triggerQrLogin} type="button">
@@ -697,7 +701,7 @@ export function WeixinConnectScreen({
               value={form.weixinConnectAllowFrom}
             />
           </SettingRow>
-          <SettingRow description={form.weixinConnectAllowOutboundAttachments
+          <SettingRow description={form.weixinConnectAllowOutboundAttachments && !allFiles
             ? t("附件回传需要指定工作目录。关闭回传后可恢复默认。")
             : t("留空时，直连新会话优先使用所选项目的目录，否则使用连接的默认目录。")} title={t("工作目录")}>
             <div className="weixin-path-row">
@@ -719,7 +723,7 @@ export function WeixinConnectScreen({
               <button
                 aria-label={t("恢复默认工作目录")}
                 className="cx-icon-button"
-                disabled={!form.weixinConnectWorkDir || form.weixinConnectAllowOutboundAttachments}
+                disabled={!form.weixinConnectWorkDir || (form.weixinConnectAllowOutboundAttachments && !allFiles)}
                 onClick={() => {
                   clearImport();
                   onFormChange({ ...form, weixinConnectWorkDir: "" });
@@ -819,7 +823,7 @@ export function WeixinConnectScreen({
               value={form.weixinConnectDefaultMode}
             />
           </SettingRow>
-          <SettingRow description={t("没在对话时，加加的审批卡片和提醒也发到微信；回复数字即可审批")} title={t("推送到微信")}>
+          <SettingRow description={t("加加会主动推送审批卡片和提醒。专注期间仅同步当前会话，退出后恢复推送。")} title={t("推送到微信")}>
             <Switch
               label={t("推送到微信")}
               on={form.weixinConnectPushToWeixin}
@@ -856,14 +860,27 @@ export function WeixinConnectScreen({
             />
           </SettingRow>
           <SettingRow
-            description={outboundBlocked ? t("先填允许的微信用户 ID（不能是 *）并选好工作目录，才能打开") : t("允许向指定微信用户回传工作区文件")}
-            title={t("工作区附件回传")}
+            description={outboundBlocked ? t("需指定微信用户 ID（不能是 *）。仅工作目录模式还需选择目录。") : t("允许从微信请求 AI 发送文件。电脑端主动添加的附件始终随会话同步。")}
+            title={t("AI 附件回传")}
           >
             <Switch
-              label={t("允许向指定微信用户回传工作区文件")}
+              label={t("AI 附件回传")}
               on={form.weixinConnectAllowOutboundAttachments}
               disabled={outboundBlocked}
               onToggle={() => onFormChange({ ...form, weixinConnectAllowOutboundAttachments: !form.weixinConnectAllowOutboundAttachments })}
+            />
+          </SettingRow>
+          <SettingRow title={t("回传范围")} description={allFiles
+            ? t("允许 AI 向指定微信用户发送本机各目录的文件，敏感文件除外。")
+            : t("AI 只能回传微信连接工作目录内的文件。")}>
+            <AppSelect
+              ariaLabel={t("回传范围")}
+              value={form.weixinConnectOutboundScope}
+              onChange={(next) => onFormChange({ ...form, weixinConnectOutboundScope: next })}
+              options={[
+                { value: "workspace", label: t("仅工作目录") },
+                { value: "all", label: t("所有文件") },
+              ]}
             />
           </SettingRow>
         </CxCard>

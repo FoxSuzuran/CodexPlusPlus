@@ -181,6 +181,8 @@ pub(crate) struct ContinuationLost(pub(crate) &'static str);
 
 /// 客户端据此重发完整上下文的错误码（OpenAI Responses WebSocket 的约定）。
 const CONTINUATION_LOST_CODE: &str = "previous_response_not_found";
+const CONTINUATION_QUOTA_RECOVERY_MESSAGE: &str =
+    "WS 续接的原供应商或 Key 额度受限，请使用完整上下文开始新响应";
 const LOCAL_ERROR_CODE: &str = "local_responses_websocket_error";
 const SUBSCRIPTION_LIMIT_CODE: &str = "subscription_limit_reached";
 const GATEWAY_KEYS_COOLING_CODE: &str = "gateway_keys_cooling";
@@ -246,6 +248,7 @@ struct Affinity {
     relay: String,
     model: String,
     key: Option<KeyRef>,
+    standalone_truncation: bool,
 }
 
 #[derive(Default)]
@@ -254,6 +257,15 @@ struct Registry {
     connections: HashMap<String, String>,
     locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     responses: HashMap<String, Affinity>,
+}
+
+impl Registry {
+    /// 清理已关闭且无任何进行中握手引用的指纹锁，防止长连接切换上游后锁表泄漏至 8 上限。
+    fn prune_idle_locks(&mut self) {
+        let connections = &self.connections;
+        self.locks
+            .retain(|fp, lock| connections.contains_key(fp) || Arc::strong_count(lock) > 1);
+    }
 }
 
 pub(crate) struct RequestContext {
@@ -305,7 +317,7 @@ pub(crate) struct PreparedWebsocket {
     registration: Option<tokio::sync::OwnedMutexGuard<()>>,
     pub(crate) headers: reqwest::header::HeaderMap,
     pub(crate) gateway: Option<GatewayResponse>,
-    pub(crate) rotation: Option<crate::settings::BackendSettings>,
+    pub(crate) rotation: Option<crate::relay_rotation::RotationAttempt>,
     pub(crate) recorder: Option<crate::gateway::activity::RouteRecorder>,
     pub(crate) busy: Option<crate::gateway::activity::InFlight>,
 }
@@ -395,6 +407,7 @@ pub(crate) async fn prepare(
     let registry = REQUEST.with(|ctx| ctx.registry.clone());
     let lock = {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry.prune_idle_locks();
         if registry.locks.len() >= 8 && !registry.locks.contains_key(&fingerprint) {
             return Err(Unsupported("一个本地 WS 会话最多连接 8 个上游，请新建连接").into());
         }
@@ -405,6 +418,7 @@ pub(crate) async fn prepare(
             .clone()
     };
     let registration = lock.lock_owned().await;
+    crate::gateway::pipeline::before_upstream_send()?;
     let reuse = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let current = registry.connections.get(&fingerprint).cloned();
@@ -490,6 +504,8 @@ pub(crate) async fn prepare(
             .await,
         )
     };
+    // 握手期间凭据可能已经失效。交回候选循环重选，尚未写入生成请求。
+    crate::gateway::pipeline::before_upstream_send()?;
     static NEXT_CONNECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let connection = reuse.unwrap_or_else(|| {
         format!(
@@ -853,10 +869,97 @@ fn sanitize_error_identifier(raw: Option<&str>) -> Option<String> {
         .then(|| trimmed.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsFailureAction {
+    /// 非续接请求，尚未转发事件，直接由网关在本请求内切到下一个候选重发。
+    Failover,
+    /// 续接请求，尚未转发事件，原 Key 已冷却且当前路由仍有其他可用 WS 候选：
+    /// 返回 `previous_response_not_found` 引导客户端重发完整上下文重新选路。
+    RecoverResendFullContext,
+    /// 原样透传上游错误；网关模式下附带未切换原因标签。
+    PassThrough(Option<&'static str>),
+}
+
+impl WsFailureAction {
+    fn will_failover(self) -> bool {
+        matches!(self, Self::Failover)
+    }
+
+    fn no_failover_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Failover => None,
+            Self::RecoverResendFullContext => Some("continuation"),
+            Self::PassThrough(reason) => reason,
+        }
+    }
+
+    fn recovery(self) -> Option<&'static str> {
+        match self {
+            Self::RecoverResendFullContext => Some("resend_full_context"),
+            Self::Failover | Self::PassThrough(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContinuationRecoveryProbe {
+    Available,
+    NotCooled,
+    NoOtherCandidate,
+}
+
+fn candidate_supports_ws(candidate: &GatewayCandidate) -> bool {
+    let mut relay = candidate.relay.clone();
+    if crate::gateway::opencode::prepare(&mut relay, &candidate.upstream_model, None).is_err() {
+        return false;
+    }
+    relay.protocol == crate::settings::RelayProtocol::Responses
+}
+
+/// 复用现有只读路由预览（不推进轮询、不占名额、不写粘性）确认：
+/// 1. 原 Key 确实已从可用候选中排除（防止重发后又选中原 Key 死循环）；
+/// 2. 当前路由里至少存在另一个此刻可用且支持原生 Responses WS 的候选。
+fn probe_continuation_recovery(
+    gateway: &GatewayResponse,
+    request_body: &Value,
+) -> ContinuationRecoveryProbe {
+    let Ok(settings) = crate::gateway::store::GatewayStore::default().load() else {
+        return ContinuationRecoveryProbe::NoOtherCandidate;
+    };
+    let scoped = settings
+        .with_extension_providers()
+        .into_agent_scope(&gateway.plan.agent);
+    let Ok(preview) = crate::gateway::route::preview_plan_for_request(
+        &scoped,
+        &gateway.plan.agent,
+        &gateway.plan.source_model,
+        gateway.plan.conversation.as_deref(),
+        request_body,
+    ) else {
+        return ContinuationRecoveryProbe::NoOtherCandidate;
+    };
+    if preview
+        .candidates
+        .iter()
+        .any(|candidate| candidate.key == gateway.candidate.key)
+    {
+        return ContinuationRecoveryProbe::NotCooled;
+    }
+    if preview
+        .candidates
+        .iter()
+        .any(|candidate| candidate.key != gateway.candidate.key && candidate_supports_ws(candidate))
+    {
+        ContinuationRecoveryProbe::Available
+    } else {
+        ContinuationRecoveryProbe::NoOtherCandidate
+    }
+}
+
 fn ws_failure_log_detail(
     event: &Value,
     recorded: Option<&(crate::gateway::key_pool::FailureClass, Option<u64>)>,
-    will_failover: bool,
+    action: WsFailureAction,
 ) -> String {
     let error = event.pointer("/response/error").unwrap_or(&event["error"]);
     let error_type = sanitize_error_identifier(error["type"].as_str());
@@ -874,8 +977,13 @@ fn ws_failure_log_detail(
     if let Some(code) = error_code {
         parts.push(format!("code={code}"));
     }
-    if will_failover {
+    if action.will_failover() {
         parts.push("failover=true".to_string());
+    } else if let Some(reason) = action.no_failover_reason() {
+        parts.push(format!("noFailover={reason}"));
+    }
+    if let Some(recovery) = action.recovery() {
+        parts.push(format!("recovery={recovery}"));
     }
     if parts.is_empty() {
         "failed".to_string()
@@ -905,12 +1013,61 @@ fn can_failover_active_response(
         && !crate::extension_gateway::builtin_replaced("builtin:gateway-failover")
 }
 
-fn record_failure(
+fn decide_ws_failure_action(
+    response: &ActiveResponse,
+    class: &crate::gateway::key_pool::FailureClass,
+    cooldown_secs: Option<u64>,
+    draining: bool,
+) -> WsFailureAction {
+    let Some(gateway) = &response.ready.gateway else {
+        return WsFailureAction::PassThrough(None);
+    };
+    if !matches!(
+        class,
+        crate::gateway::key_pool::FailureClass::QuotaExhausted { .. }
+            | crate::gateway::key_pool::FailureClass::RateLimited { .. }
+    ) {
+        return WsFailureAction::PassThrough(Some("non_quota_error"));
+    }
+    if draining {
+        return WsFailureAction::PassThrough(Some("draining"));
+    }
+    if response.forwarded_any_event {
+        return WsFailureAction::PassThrough(Some("events_forwarded"));
+    }
+    if crate::extension_gateway::builtin_replaced("builtin:gateway-failover") {
+        return WsFailureAction::PassThrough(Some("failover_disabled"));
+    }
+    if response.previous_response_id.is_none() {
+        if can_failover_active_response(response, class, draining) {
+            return WsFailureAction::Failover;
+        }
+        return if gateway.plan.candidates.len() <= 1 {
+            WsFailureAction::PassThrough(Some("no_other_candidate"))
+        } else {
+            WsFailureAction::PassThrough(Some("retry_exhausted"))
+        };
+    }
+    // 续接请求不直接切候选（can_failover_active_response 严格要求 !has_previous_response_id）；
+    // 仅在原 Key 确实已冷却且路由中存在其他可用 WS 候选时，返回 previous_response_not_found 引导重发完整上下文。
+    if cooldown_secs.is_none()
+        || crate::extension_gateway::builtin_replaced("builtin:key-cooldown")
+    {
+        return WsFailureAction::PassThrough(Some("not_cooled"));
+    }
+    match probe_continuation_recovery(gateway, &response.ready.body) {
+        ContinuationRecoveryProbe::Available => WsFailureAction::RecoverResendFullContext,
+        ContinuationRecoveryProbe::NotCooled => WsFailureAction::PassThrough(Some("not_cooled")),
+        ContinuationRecoveryProbe::NoOtherCandidate => {
+            WsFailureAction::PassThrough(Some("no_other_candidate"))
+        }
+    }
+}
+
+fn record_failure_effects(
     response: &mut ActiveResponse,
     status: u16,
     body: &[u8],
-    event: Option<&Value>,
-    will_failover: bool,
 ) -> Option<(crate::gateway::key_pool::FailureClass, Option<u64>)> {
     let mut recorded = None;
     if let Some(gateway) = &response.ready.gateway {
@@ -933,30 +1090,47 @@ fn record_failure(
             Instant::now(),
         )
         .map(|dur| dur.as_secs().max(1));
-        let error = event.map(|ev| ev.pointer("/response/error").unwrap_or(&ev["error"]));
-        let error_type = error.and_then(|err| sanitize_error_identifier(err["type"].as_str()));
-        let error_code = error.and_then(|err| sanitize_error_identifier(err["code"].as_str()));
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "gateway.ws_upstream_failed",
-            json!({
-                "relayId": candidate.relay.id,
-                "relayName": crate::gateway::accounts::mask_account_name(&candidate.relay.name),
-                "keyId": candidate.key.key_id,
-                "upstreamModel": candidate.upstream_model,
-                "status": status,
-                "errorType": error_type,
-                "errorCode": error_code,
-                "failureClass": class.label(),
-                "cooldownSecs": cooldown_secs,
-                "willFailover": will_failover,
-            }),
-        );
         recorded = Some((class, cooldown_secs));
     }
-    if let Some(settings) = &response.ready.rotation {
-        crate::relay_rotation::record_relay_request_failure(settings);
+    if let Some(rotation) = response.ready.rotation {
+        rotation.failure();
     }
     recorded
+}
+
+fn log_ws_upstream_failure(
+    response: &ActiveResponse,
+    status: u16,
+    event: Option<&Value>,
+    recorded: Option<&(crate::gateway::key_pool::FailureClass, Option<u64>)>,
+    action: WsFailureAction,
+) {
+    let (Some(gateway), Some((class, cooldown_secs))) = (&response.ready.gateway, recorded) else {
+        return;
+    };
+    let candidate = &gateway.candidate;
+    let error = event.map(|ev| ev.pointer("/response/error").unwrap_or(&ev["error"]));
+    let error_type = error.and_then(|err| sanitize_error_identifier(err["type"].as_str()));
+    let error_code = error.and_then(|err| sanitize_error_identifier(err["code"].as_str()));
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "gateway.ws_upstream_failed",
+        json!({
+            "relayId": candidate.relay.id,
+            "relayName": crate::gateway::accounts::mask_account_name(&candidate.relay.name),
+            "keyId": candidate.key.key_id,
+            "upstreamModel": candidate.upstream_model,
+            "status": status,
+            "errorType": error_type,
+            "errorCode": error_code,
+            "failureClass": class.label(),
+            "cooldownSecs": cooldown_secs,
+            "willFailover": action.will_failover(),
+            "noFailoverReason": action.no_failover_reason(),
+            "recovery": action.recovery(),
+            "hasPreviousResponseId": response.previous_response_id.is_some(),
+            "forwardedAnyEvent": response.forwarded_any_event,
+        }),
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1198,7 +1372,7 @@ fn start_connection_with_stall_timeout<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (sender, mut commands) = tokio::sync::mpsc::channel::<Message>(16);
+    let (sender, mut commands) = tokio::sync::mpsc::channel::<Message>(64);
     let task = tokio::spawn(async move {
         let progress = socket.get_ref().progress().clone();
         let (mut sink, mut stream) = socket.split();
@@ -1544,6 +1718,7 @@ async fn open_request(
                     session,
                     Some(&log.entry.id),
                     None,
+                    &mut log.redaction,
                 ))
                 .await
             }
@@ -1561,6 +1736,8 @@ async fn open_request(
                     (429, OpenFailureKind::Request, error.to_string())
                 } else if error.is::<Unsupported>() {
                     (400, OpenFailureKind::Request, error.to_string())
+                } else if let Some(error) = error.downcast_ref::<crate::vision::VlmPreprocessError>() {
+                    (if error.is_client_rejection() { 400 } else { 502 }, OpenFailureKind::Request, error.to_string())
                 } else {
                     (502, OpenFailureKind::Request, "WS 上游连接或请求准备失败".into())
                 };
@@ -1734,8 +1911,15 @@ async fn send_sse<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     lane: &str,
     bytes: &[u8],
+    redaction: Option<&crate::gateway::redaction::RedactionSession>,
 ) -> anyhow::Result<()> {
-    for block in String::from_utf8_lossy(bytes).split("\n\n") {
+    let text = String::from_utf8_lossy(bytes);
+    let mut rest = text.as_ref();
+    while !rest.is_empty() {
+        let (len, delimiter) =
+            crate::protocol_proxy::sse_framing::next_sse_boundary(rest).unwrap_or((rest.len(), 0));
+        let block = &rest[..len];
+        rest = &rest[len + delimiter..];
         let data = block
             .lines()
             .filter_map(|line| line.strip_prefix("data:").map(str::trim))
@@ -1747,7 +1931,11 @@ async fn send_sse<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             if !lane.is_empty() {
                 value["stream_id"] = json!(lane);
             }
-            send_message(ws, Message::Text(value.to_string().into())).await?;
+            let mut encoded = value.to_string();
+            if let Some(session) = redaction {
+                encoded = session.restore_json_encoded_bytes(&encoded);
+            }
+            send_message(ws, Message::Text(encoded.into())).await?;
         }
     }
     Ok(())
@@ -1761,9 +1949,9 @@ async fn forward_response_event<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
     event: &Value,
     record_usage: bool,
 ) -> anyhow::Result<()> {
-    // 下游中断前先保存上游计量，成功回执仍需等下游写完。
-    if record_usage {
-        response.log.record_usage_json(text.as_bytes());
+    // 已看到上游计量就保存；成功回执仍需等下游写完。
+    if record_usage && response.log.entry.usage.is_none() {
+        response.log.entry.usage = crate::request_log::usage_from_body_json(event);
     }
     let kind = event["type"].as_str().unwrap_or_default();
     let direct_delta = response.filter.is_none() && kind.starts_with("response.")
@@ -1772,7 +1960,11 @@ async fn forward_response_event<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
         return send_message(ws, Message::Text(text.clone())).await;
     }
     // 首段可能包含跨帧的 <think>。先让转换器判断，未改写的增量仍保留原始帧。
-    let frame = format!("data: {text}\n\n");
+    let frame = if text.contains(['\r', '\n']) {
+        format!("data: {event}\n\n")
+    } else {
+        format!("data: {text}\n\n")
+    };
     let bytes = response.transformer.push_bytes(frame.as_bytes());
     if direct_delta && bytes == frame.as_bytes() {
         return send_message(ws, Message::Text(text.clone())).await;
@@ -1782,7 +1974,7 @@ async fn forward_response_event<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
     } else {
         bytes
     };
-    send_sse(ws, lane, &bytes).await
+    send_sse(ws, lane, &bytes, response.log.redaction.as_deref()).await
 }
 
 async fn finish_response<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
@@ -1797,11 +1989,160 @@ async fn finish_response<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
     } else {
         bytes
     };
-    send_sse(ws, lane, &bytes).await?;
+    send_sse(ws, lane, &bytes, response.log.redaction.as_deref()).await?;
     if let Some(filter) = response.filter.as_mut() {
-        send_sse(ws, lane, &filter.finish().await).await?;
+        send_sse(ws, lane, &filter.finish().await, response.log.redaction.as_deref()).await?;
     }
     Ok(())
+}
+
+struct FailureContext<'a> {
+    path: &'a str,
+    opener: &'a crate::launcher::ProxyOpener,
+    registry: &'a Arc<Mutex<Registry>>,
+    opened_tx: &'a tokio::sync::mpsc::Sender<Result<Opened, OpenFailure>>,
+    preparing: &'a mut HashMap<String, tokio::task::JoinHandle<()>>,
+    draining: bool,
+}
+
+/// 统一处理上游 WS 终态失败（连接级 error 与 lane 级 error / response.failed）：
+/// 只记账冷却一次，再按决策执行直接切候选、续接引导重发完整上下文或原样透传。
+#[allow(clippy::too_many_arguments)]
+async fn handle_upstream_terminal_failure<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    lane: String,
+    mut response: ActiveResponse,
+    status: u16,
+    payload: &[u8],
+    event: &Value,
+    text: &Utf8Bytes,
+    record_usage: bool,
+    ctx: &mut FailureContext<'_>,
+) -> anyhow::Result<()> {
+    let recorded = record_failure_effects(&mut response, status, payload);
+    let action = match recorded.as_ref() {
+        Some((class, cooldown_secs)) => {
+            decide_ws_failure_action(&response, class, *cooldown_secs, ctx.draining)
+        }
+        None => WsFailureAction::PassThrough(None),
+    };
+    log_ws_upstream_failure(&response, status, Some(event), recorded.as_ref(), action);
+    response.log.entry.status_code = status;
+    response.log.record_stream(
+        Some("failed"),
+        None,
+        Some(ws_failure_log_detail(event, recorded.as_ref(), action)),
+    );
+    match action {
+        WsFailureAction::Failover => {
+            if let Some(mut retry) = response.retry.take()
+                && let Some(gateway) = &response.ready.gateway
+            {
+                retry.tried_keys.insert(gateway.candidate.key.clone());
+                retry.remaining = retry.remaining.saturating_sub(1);
+                retry.fallback_error = Some(text.to_string());
+                let retry_body = if retry.remaining == 0 {
+                    std::mem::take(&mut retry.body)
+                } else {
+                    retry.body.clone()
+                };
+                let retry_headers = retry.headers.clone();
+                drop(response);
+                let (opener, registry, path, sender) = (
+                    ctx.opener.clone(),
+                    ctx.registry.clone(),
+                    ctx.path.to_string(),
+                    ctx.opened_tx.clone(),
+                );
+                let task_lane = lane.clone();
+                ctx.preparing.insert(
+                    lane,
+                    tokio::spawn(async move {
+                        let result = prepare_request_with_retry(
+                            task_lane,
+                            retry_body,
+                            retry_headers,
+                            path,
+                            opener,
+                            registry,
+                            retry,
+                        )
+                        .await;
+                        let _ = sender.send(result).await;
+                    }),
+                );
+            } else {
+                forward_response_event(ws, &lane, &mut response, text, event, record_usage).await?;
+                finish_response(ws, &lane, &mut response).await?;
+            }
+        }
+        WsFailureAction::RecoverResendFullContext => {
+            if let Some(prev_id) = response.previous_response_id.as_deref() {
+                ctx.registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .responses
+                    .remove(prev_id);
+            }
+            drop(response);
+            send_message(
+                ws,
+                error_event_with_code(
+                    &lane,
+                    400,
+                    CONTINUATION_LOST_CODE,
+                    CONTINUATION_QUOTA_RECOVERY_MESSAGE,
+                ),
+            )
+            .await?;
+        }
+        WsFailureAction::PassThrough(_) => {
+            forward_response_event(ws, &lane, &mut response, text, event, record_usage).await?;
+            finish_response(ws, &lane, &mut response).await?;
+        }
+    }
+    Ok(())
+}
+
+/// 只在同一上游连接中寻找归属。已知响应 ID 优先，尚未收到 created 的流也可能直接收到完成帧。
+fn unlabelled_response_lanes(
+    active: &HashMap<String, ActiveResponse>,
+    connection: &str,
+    response_id: Option<&str>,
+) -> Vec<String> {
+    let mut matched = Vec::new();
+    let mut possible = Vec::new();
+    for (lane, response) in active {
+        if response.ready.connection != connection {
+            continue;
+        }
+        match (response_id, response.response_id.as_deref()) {
+            (Some(id), Some(known)) if id == known => matched.push(lane.clone()),
+            (Some(_), Some(_)) => {}
+            _ => possible.push(lane.clone()),
+        }
+    }
+    if matched.is_empty() {
+        possible
+    } else {
+        matched
+    }
+}
+
+fn prune_idle_lane(
+    lanes: &mut HashSet<String>,
+    lane: &str,
+    active: &HashMap<String, ActiveResponse>,
+    preparing: &HashMap<String, tokio::task::JoinHandle<()>>,
+    queue: &std::collections::VecDeque<(String, Value, usize)>,
+) {
+    if !lane.is_empty()
+        && !active.contains_key(lane)
+        && !preparing.contains_key(lane)
+        && !queue.iter().any(|(queued_lane, _, _)| queued_lane == lane)
+    {
+        lanes.remove(lane);
+    }
 }
 
 /// 下游握手完成后仍通过既有准备链为每个 response.create 选模型、认证和 Key。
@@ -1868,8 +2209,8 @@ async fn handle_with_limit(
     // 升级只在路由能全程服务原生 Responses 时才允许：客户端升级后才收到路由拒绝不会
     // 自动回落 HTTP，整轮会失败。混合协议池按既有约定继续走 HTTP/SSE。
     let settings = crate::settings::SettingsStore::default()
-        .load()
-        .unwrap_or_default();
+        .load_for_proxy()
+        .await?;
     // 托管入口与网关共用同一条准备链，握手也只检查 Codex 绑定可用的供应商。
     if matches!(opener, crate::launcher::ProxyOpener::Legacy)
         && settings.active_relay_id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
@@ -2029,11 +2370,13 @@ async fn handle_with_limit(
                 match result.context("WS 请求准备任务退出")? {
                     Err(OpenFailure { lane, status, message, kind }) => {
                         preparing.0.remove(&lane);
+                        prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
                         if kind == OpenFailureKind::RequiresHttp {
                             require_http_for_a_while(&fallback_scope, &message);
                             draining = true;
                             queue.clear();
                             queued_bytes = 0;
+                            lanes.retain(|l| active.contains_key(l) || preparing.0.contains_key(l));
                             // 没有其它进行中的响应时不发错误事件，直接关连接：客户端把断线当作可重试，
                             // 重连拿到 426 就改走 HTTP。还有别的响应时先回错误，等它们收尾再关。
                             if !active.is_empty() || !preparing.0.is_empty() {
@@ -2055,6 +2398,7 @@ async fn handle_with_limit(
                             && let Some(retry) = response.retry.as_mut()
                             && retry.tried_keys.contains(&gateway.candidate.key)
                         {
+                            prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
                             if let Some(raw) = retry.fallback_error.take() {
                                 send_message(&mut ws, with_stream_id(raw, &lane)).await?;
                             } else {
@@ -2064,6 +2408,19 @@ async fn handle_with_limit(
                         }
                         if response.retry.as_ref().is_some_and(|retry| retry.remaining == 0) {
                             response.retry = None;
+                        }
+                        if let Some(gateway) = &response.ready.gateway
+                            && gateway.plan.dispatch_policy.blocked(
+                                &gateway.candidate.key,
+                                &gateway.candidate.upstream_model,
+                                Instant::now(),
+                            ).is_some()
+                        {
+                            prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
+                            let reason = "上游 Key 已不可用，已取消尚未提交的响应";
+                            response.log.record_error("503", reason.into());
+                            send_message(&mut ws, error_event(&lane, 503, reason)).await?;
+                            continue;
                         }
                         let id = response.ready.connection.clone();
                         if let Some(socket) = response.ready.socket.take() {
@@ -2077,12 +2434,24 @@ async fn handle_with_limit(
                         object.insert("type".into(), json!("response.create"));
                         if !lane.is_empty() { object.insert("stream_id".into(), json!(lane)); }
                         let Some(connection) = connections.get(&id) else {
+                            prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
                             send_unsubmitted_disconnect(&mut ws, &lane, &mut response).await?;
                             continue;
                         };
-                        if connection.sender.send(Message::Text(body.to_string().into())).await.is_err() {
-                            send_unsubmitted_disconnect(&mut ws, &lane, &mut response).await?;
-                            continue;
+                        // 使用非阻塞 try_send，避免主循环与上游连接任务在双向有界通道满时互相阻塞死锁。
+                        match connection.sender.try_send(Message::Text(body.to_string().into())) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
+                                response.log.record_error("429", "WS 上游发送队列已满".into());
+                                send_message(&mut ws, error_event(&lane, 429, "WS 上游发送队列已满，请稍后重试")).await?;
+                                continue;
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
+                                send_unsubmitted_disconnect(&mut ws, &lane, &mut response).await?;
+                                continue;
+                            }
                         }
                         // 入上游写队列后可能已生成；取消不再退 RPM，更不能自动重发。
                         response.reservation.submitted = true;
@@ -2094,9 +2463,9 @@ async fn handle_with_limit(
                 UpstreamEvent::Closed(id, reason) => {
                     connections.remove(&id);
                     {
-                        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-                        registry.connections.retain(|_, current| current != &id);
-                        registry.responses.retain(|_, affinity| affinity.connection != id);
+                        let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
+                        reg.connections.retain(|_, current| current != &id);
+                        reg.prune_idle_locks();
                     }
                     let failed: Vec<_> = active.iter().filter(|(_, r)| r.ready.connection == id).map(|(lane, _)| lane.clone()).collect();
                     let detail = reason.request_log_detail();
@@ -2106,21 +2475,62 @@ async fn handle_with_limit(
                             response.log.entry.status_code = 502;
                             response.log.record_stream(Some("disconnected"), None, Some(detail.clone()));
                             finish_response(&mut ws, &lane, &mut response).await?;
-                            record_failure(&mut response, 502, b"", None, false);
+                            let recorded = record_failure_effects(&mut response, 502, b"");
+                            log_ws_upstream_failure(
+                                &response,
+                                502,
+                                None,
+                                recorded.as_ref(),
+                                WsFailureAction::PassThrough(Some("upstream_closed")),
+                            );
                         }
+                        prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
                         send_message(&mut ws, error_event(&lane, 502, client_message)).await?;
                     }
                 }
                 UpstreamEvent::Frame(id, Message::Text(text)) => {
                     let event: Value = serde_json::from_str(&text).context("WS 上游返回无效 JSON")?;
-                    let lane = event.get("stream_id").and_then(Value::as_str).unwrap_or("").to_string();
-                    let kind = event["type"].as_str().unwrap_or("");
+                    let mut lane = event.get("stream_id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let kind = crate::protocol_proxy::sse_framing::responses_event_type(
+                        event["type"].as_str().unwrap_or(""),
+                        None,
+                        event["response"]["status"].as_str(),
+                    );
                     // 中断回执独立于响应流，不能按当前默认 lane 进入中间件或计量。
                     if matches!(kind, "response.interrupt.accepted" | "response.interrupt.failed") {
                         if let Some(ack) = connections.get_mut(&id).and_then(|c| interrupt_ack(c, event)) {
                             send_message(&mut ws, ack).await?;
                         }
                         continue;
+                    }
+                    let terminal = matches!(kind, "response.completed" | "response.failed" | "response.incomplete" | "error");
+                    let nested_id = event.pointer("/response/id").and_then(Value::as_str).filter(|s| !s.is_empty());
+                    let top_id = event["response_id"].as_str().filter(|s| !s.is_empty());
+                    let response_id = nested_id.or(top_id);
+                    if (terminal || kind.starts_with("response."))
+                        && let Some(response_id) = response_id
+                    {
+                        // 先排除旧响应，再考虑尚未收到 created 的候选。命名流也可能刚被下一轮复用。
+                        if nested_id.zip(top_id).is_some_and(|(a, b)| a != b)
+                            || (!lane.is_empty() && active.get(&lane).is_some_and(|r|
+                                r.ready.connection == id && r.response_id.as_deref().is_some_and(|known| known != response_id)))
+                        {
+                            continue;
+                        }
+                        // 有的兼容站对每次独立截断都返回同一个占位 ID。仅在默认流没有
+                        // created、也没有续接关系时允许这种回执，避免永久占住活动流。
+                        let standalone_truncation = kind == "response.incomplete"
+                            && lane.is_empty()
+                            && active.get("").is_some_and(|r| r.ready.connection == id
+                                && r.response_id.is_none() && r.ready.body["previous_response_id"].is_null());
+                        if registry.lock().unwrap_or_else(|p| p.into_inner()).responses
+                            .get(response_id).is_some_and(|prior| prior.connection == id
+                                && !(standalone_truncation && prior.standalone_truncation))
+                            && !active.iter().any(|(name, r)| (lane.is_empty() || *name == lane)
+                                && r.ready.connection == id && r.response_id.as_deref() == Some(response_id))
+                        {
+                            continue;
+                        }
                     }
                     // 不带 lane 的连接级错误影响该连接上的全部活动响应。
                     if kind == "error" && event.get("stream_id").is_none()
@@ -2129,65 +2539,60 @@ async fn handle_with_limit(
                         let failed: Vec<_> = active.iter().filter(|(_, r)| r.ready.connection == id).map(|(lane, _)| lane.clone()).collect();
                         let status = error_status(&event);
                         let payload = failure_payload(&event);
-                        let class = crate::gateway::key_pool::classify_failure(
-                            status,
-                            &reqwest::header::HeaderMap::new(),
-                            &payload,
-                        );
+                        let mut ctx = FailureContext {
+                            path,
+                            opener: &opener,
+                            registry: &registry,
+                            opened_tx: &opened_tx,
+                            preparing: &mut preparing.0,
+                            draining,
+                        };
                         for lane in failed {
-                            if let Some(mut response) = active.remove(&lane) {
-                                let will_failover = can_failover_active_response(&response, &class, draining);
-                                let recorded = record_failure(&mut response, status, &payload, Some(&event), will_failover);
-                                response.log.entry.status_code = status;
-                                response.log.record_stream(
-                                    Some("failed"),
-                                    None,
-                                    Some(ws_failure_log_detail(&event, recorded.as_ref(), will_failover)),
-                                );
-                                if will_failover
-                                    && let Some(mut retry) = response.retry.take()
-                                    && let Some(gateway) = &response.ready.gateway
-                                {
-                                    retry.tried_keys.insert(gateway.candidate.key.clone());
-                                    retry.remaining = retry.remaining.saturating_sub(1);
-                                    retry.fallback_error = Some(text.to_string());
-                                    let retry_body = if retry.remaining == 0 {
-                                        std::mem::take(&mut retry.body)
-                                    } else {
-                                        retry.body.clone()
-                                    };
-                                    let retry_headers = retry.headers.clone();
-                                    drop(response);
-                                    let (opener, registry, path, sender) = (
-                                        opener.clone(),
-                                        registry.clone(),
-                                        path.to_string(),
-                                        opened_tx.clone(),
-                                    );
-                                    let task_lane = lane.clone();
-                                    preparing.0.insert(
-                                        lane,
-                                        tokio::spawn(async move {
-                                            let result = prepare_request_with_retry(
-                                                task_lane,
-                                                retry_body,
-                                                retry_headers,
-                                                path,
-                                                opener,
-                                                registry,
-                                                retry,
-                                            )
-                                            .await;
-                                            let _ = sender.send(result).await;
-                                        }),
-                                    );
-                                } else {
-                                    forward_response_event(&mut ws, &lane, &mut response, &text, &event, false).await?;
-                                    finish_response(&mut ws, &lane, &mut response).await?;
-                                }
+                            if let Some(response) = active.remove(&lane) {
+                                handle_upstream_terminal_failure(
+                                    &mut ws,
+                                    lane.clone(),
+                                    response,
+                                    status,
+                                    &payload,
+                                    &event,
+                                    &text,
+                                    false,
+                                    &mut ctx,
+                                )
+                                .await?;
+                                prune_idle_lane(&mut lanes, &lane, &active, ctx.preparing, &queue);
                             }
                         }
                         continue;
+                    }
+                    if lane.is_empty() && kind.starts_with("response.") {
+                        let mut candidates = unlabelled_response_lanes(&active, &id, response_id);
+                        if candidates.len() == 1 {
+                            lane = candidates.remove(0);
+                        } else if terminal {
+                            if candidates.is_empty() {
+                                // 全新的冲突 ID 无法归给任何活动流。
+                                candidates.extend(active.iter()
+                                    .filter(|(_, response)| response.ready.connection == id)
+                                    .map(|(lane, _)| lane.clone()));
+                            }
+                            // 不能把一条无法确认归属的完成帧记给任意一个客户端，也不能让队列永久阻塞。
+                            let reason = "WS 上游终态缺少 stream_id，无法确定所属响应";
+                            for affected in candidates {
+                                if let Some(mut response) = active.remove(&affected) {
+                                    if let Some(response_id) = &response.response_id {
+                                        registry.lock().unwrap_or_else(|p| p.into_inner()).responses.remove(response_id);
+                                    }
+                                    response.log.entry.status_code = 502;
+                                    response.log.record_stream(Some(reason), None, None);
+                                    finish_response(&mut ws, &affected, &mut response).await?;
+                                    send_message(&mut ws, error_event(&affected, 502, reason)).await?;
+                                }
+                                prune_idle_lane(&mut lanes, &affected, &active, &preparing.0, &queue);
+                            }
+                            continue;
+                        }
                     }
                     let matches_lane = active
                         .get(&lane)
@@ -2197,78 +2602,47 @@ async fn handle_with_limit(
                         send_message(&mut ws, Message::Text(text)).await?;
                         continue;
                     }
-                    let terminal = matches!(kind, "response.completed" | "response.failed" | "response.incomplete" | "error");
                     let success = kind == "response.completed"
+                        && event["response"]["error"].is_null()
                         && event
                             .pointer("/response/status")
                             .and_then(Value::as_str)
                             .is_none_or(|s| s == "completed");
-                    // 上游在输出任何内容前直接以额度耗尽 / 限流拒绝：先记账冷却并尝试在当前请求内安全切换下一候选。
+                    // lane 级终态失败（error / response.failed）：先统一记账冷却，再决定切候选、引导续接重发完整上下文或原样透传。
                     if terminal && !success && kind != "response.incomplete" {
-                        let status = error_status(&event);
-                        let payload = failure_payload(&event);
-                        let class = crate::gateway::key_pool::classify_failure(
-                            status,
-                            &reqwest::header::HeaderMap::new(),
-                            &payload,
-                        );
-                        let should_failover = active
-                            .get(&lane)
-                            .is_some_and(|response| can_failover_active_response(response, &class, draining));
-                        if should_failover
-                            && let Some(mut response) = active.remove(&lane)
-                        {
-                            let recorded = record_failure(&mut response, status, &payload, Some(&event), true);
-                            response.log.entry.status_code = status;
-                            response.log.record_stream(
-                                Some("failed"),
-                                None,
-                                Some(ws_failure_log_detail(&event, recorded.as_ref(), true)),
-                            );
-                            if let Some(mut retry) = response.retry.take()
-                                && let Some(gateway) = &response.ready.gateway
-                            {
-                                retry.tried_keys.insert(gateway.candidate.key.clone());
-                                retry.remaining = retry.remaining.saturating_sub(1);
-                                retry.fallback_error = Some(text.to_string());
-                                let retry_body = if retry.remaining == 0 {
-                                    std::mem::take(&mut retry.body)
-                                } else {
-                                    retry.body.clone()
-                                };
-                                let retry_headers = retry.headers.clone();
-                                drop(response);
-                                let (opener, registry, path, sender) = (
-                                    opener.clone(),
-                                    registry.clone(),
-                                    path.to_string(),
-                                    opened_tx.clone(),
-                                );
-                                let task_lane = lane.clone();
-                                preparing.0.insert(
-                                    lane,
-                                    tokio::spawn(async move {
-                                        let result = prepare_request_with_retry(
-                                            task_lane,
-                                            retry_body,
-                                            retry_headers,
-                                            path,
-                                            opener,
-                                            registry,
-                                            retry,
-                                        )
-                                        .await;
-                                        let _ = sender.send(result).await;
-                                    }),
-                                );
-                                continue;
-                            }
+                        if let Some(response) = active.remove(&lane) {
+                            let status = error_status(&event);
+                            let payload = failure_payload(&event);
+                            let mut ctx = FailureContext {
+                                path,
+                                opener: &opener,
+                                registry: &registry,
+                                opened_tx: &opened_tx,
+                                preparing: &mut preparing.0,
+                                draining,
+                            };
+                            handle_upstream_terminal_failure(
+                                &mut ws,
+                                lane.clone(),
+                                response,
+                                status,
+                                &payload,
+                                &event,
+                                &text,
+                                true,
+                                &mut ctx,
+                            )
+                            .await?;
+                            prune_idle_lane(&mut lanes, &lane, &active, ctx.preparing, &queue);
                         }
+                        continue;
                     }
                     let Some(response) = active.get_mut(&lane) else {
                         continue;
                     };
-                    if response.response_id.is_none() && let Some(response_id) = event.pointer("/response/id").and_then(Value::as_str) {
+                    if response.response_id.is_none()
+                        && let Some(response_id) = response_id
+                    {
                         // Codex 只对 response.created 给出的 ID 发中断，不能用其他事件猜测目标。
                         response.ready.can_interrupt &= kind == "response.created";
                         response.response_id = Some(response_id.into());
@@ -2276,6 +2650,8 @@ async fn handle_with_limit(
                             connection: id.clone(), relay: response.ready.relay.clone(),
                             model: response.upstream_model.clone(),
                             key: response.ready.gateway.as_ref().map(|gateway| gateway.candidate.key.clone()),
+                            standalone_truncation: kind == "response.incomplete" && lane.is_empty()
+                                && response.ready.body["previous_response_id"].is_null(),
                         });
                     }
                     if kind.ends_with(".delta") { response.log.mark_first_token_at(crate::launcher::current_time_ms()); }
@@ -2285,34 +2661,26 @@ async fn handle_with_limit(
                     }
                     if terminal {
                         finish_response(&mut ws, &lane, response).await?;
-                        let status = error_status(&event);
-                        response.log.entry.status_code = if success || kind == "response.incomplete" { 200 } else { status };
+                        response.log.entry.status_code = 200;
                         if success {
                             response.log.record_stream(None, None, None);
                             response.log.record_final_response(response.transformer.final_response_usage());
                             if let Some(gateway) = &response.ready.gateway {
                                 let candidate = &gateway.candidate;
-                                crate::gateway::key_pool::record_success(&candidate.key, &candidate.upstream_model, gateway.key_conversation.as_deref());
-                                if gateway.remember_route {
+                                let current = crate::gateway::key_pool::record_success_since(
+                                    &candidate.key, &candidate.upstream_model,
+                                    gateway.key_conversation.as_deref(), response.started,
+                                );
+                                if current && gateway.remember_route {
                                     crate::gateway::route::remember_answer(&gateway.plan, candidate);
                                 }
                                 crate::gateway::speed::record(&candidate.relay.id, &candidate.upstream_model, response.started.elapsed());
                             }
-                            if let Some(settings) = &response.ready.rotation {
-                                crate::relay_rotation::record_relay_request_event(settings, crate::relay_rotation::RotationEvent::Success);
-                            }
-                        } else if kind == "response.incomplete" {
-                            response.log.record_stream(Some("incomplete"), None, None);
                         } else {
-                            let payload = failure_payload(&event);
-                            let recorded = record_failure(response, status, &payload, Some(&event), false);
-                            response.log.record_stream(
-                                Some("failed"),
-                                None,
-                                Some(ws_failure_log_detail(&event, recorded.as_ref(), false)),
-                            );
+                            response.log.record_stream(Some("incomplete"), None, None);
                         }
                         active.remove(&lane);
+                        prune_idle_lane(&mut lanes, &lane, &active, &preparing.0, &queue);
                     }
                 }
                 UpstreamEvent::Frame(_, _) => bail!("WS 上游返回非 JSON 文本事件"),
@@ -2400,6 +2768,50 @@ mod retry_state_tests {
         response.mark_event_forwarded();
         assert!(response.forwarded_any_event);
         assert!(response.retry.is_none());
+    }
+
+    #[test]
+    fn registry_prune_idle_locks_removes_unreferenced_closed_fingerprints() {
+        let mut reg = Registry::default();
+        let active_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let inflight_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let held_ref = Arc::clone(&inflight_lock);
+        let closed_lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        reg.connections.insert("fp-active".into(), "conn-1".into());
+        reg.locks.insert("fp-active".into(), active_lock);
+        reg.locks.insert("fp-inflight".into(), inflight_lock);
+        reg.locks.insert("fp-closed".into(), closed_lock);
+
+        reg.prune_idle_locks();
+        assert!(reg.locks.contains_key("fp-active"));
+        assert!(reg.locks.contains_key("fp-inflight"));
+        assert!(!reg.locks.contains_key("fp-closed"));
+
+        drop(held_ref);
+        reg.connections.remove("fp-active");
+        reg.prune_idle_locks();
+        assert!(reg.locks.is_empty());
+    }
+
+    #[test]
+    fn prune_idle_lane_releases_completed_lane_only_when_no_work_remains() {
+        let mut lanes: HashSet<String> = ["lane-a".to_string(), "lane-b".to_string()]
+            .into_iter()
+            .collect();
+        let active: HashMap<String, ActiveResponse> = HashMap::new();
+        let preparing: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(("lane-b".to_string(), Value::Null, 0));
+
+        prune_idle_lane(&mut lanes, "lane-a", &active, &preparing, &queue);
+        prune_idle_lane(&mut lanes, "lane-b", &active, &preparing, &queue);
+        assert!(!lanes.contains("lane-a"));
+        assert!(lanes.contains("lane-b"));
+
+        queue.clear();
+        prune_idle_lane(&mut lanes, "lane-b", &active, &preparing, &queue);
+        assert!(lanes.is_empty());
     }
 }
 

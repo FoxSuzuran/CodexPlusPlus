@@ -135,21 +135,45 @@ pub fn settings_path() -> PathBuf {
     crate::paths::default_app_state_dir().join(CONFIG_FILE)
 }
 
-/// 读不到或格式坏了都当默认值：体检配置坏掉不该让管理器起不来。
+/// 本地规则离线运行时允许跳过不可用的 AI 配置。编辑和发起 AI 请求须使用带版本的读取。
 pub fn load_settings(path: &Path) -> DoctorSettings {
-    std::fs::read_to_string(path)
+    load_settings_with_revision(path).map(|(settings, _)| settings).unwrap_or_default()
+}
+
+pub fn load_settings_with_revision(path: &Path) -> anyhow::Result<(DoctorSettings, String)> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((DoctorSettings::default(), crate::settings::settings_revision(None)));
+        }
+        Err(error) => anyhow::bail!("读取 AI 体检配置失败：{error}"),
+    };
+    let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    // serde 也能按字段顺序解析数组。配置仅接受对象，错误不得回显字段内容。
+    let settings = serde_json::from_slice::<DoctorSettings>(json)
         .ok()
-        .and_then(|text| serde_json::from_str::<DoctorSettings>(&text).ok())
-        .unwrap_or_default()
+        .filter(|_| json.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{'))
+        .ok_or_else(|| anyhow::anyhow!("AI 体检配置格式异常，请修复 config-doctor.json 后重新加载。"))?;
+    Ok((settings, crate::settings::settings_revision(Some(&bytes))))
 }
 
 pub fn save_settings(path: &Path, settings: &DoctorSettings) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let text = serde_json::to_string_pretty(settings)?;
-    std::fs::write(path, format!("{text}\n"))?;
-    Ok(())
+    let (_, revision) = load_settings_with_revision(path)?;
+    save_settings_if_current(path, settings, &revision).map(drop)
+}
+
+pub fn save_settings_if_current(
+    path: &Path,
+    settings: &DoctorSettings,
+    expected_revision: &str,
+) -> anyhow::Result<String> {
+    let _lock = crate::settings::lock_json_file(path)?;
+    let (_, revision) = load_settings_with_revision(path)?;
+    anyhow::ensure!(revision == expected_revision, "AI 体检配置已更新，请重新加载后再保存。");
+    let mut bytes = serde_json::to_vec_pretty(settings)?;
+    bytes.push(b'\n');
+    crate::settings::atomic_write_secret(path, &bytes)?;
+    Ok(crate::settings::settings_revision(Some(&bytes)))
 }
 
 // ───────────────────────── 预设 ─────────────────────────
@@ -457,8 +481,32 @@ fn parse_percent(value: &Value) -> Option<u32> {
 }
 
 fn is_loopback(host: &str) -> bool {
-    let host = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
-    host == "localhost" || host == "::1" || host.starts_with("127.") || host.ends_with(".localhost")
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parsed = if trimmed.contains("://") {
+        reqwest::Url::parse(trimmed)
+    } else {
+        reqwest::Url::parse(&format!("http://{trimmed}"))
+    };
+    let Ok(url) = parsed else {
+        return false;
+    };
+    let Some(extracted) = url.host_str() else {
+        return false;
+    };
+    let bare = extracted.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    let lower = bare.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost" || lower.ends_with(".localhost")
 }
 
 /// 只从 URL 里取 `scheme://host:port/path` 的形状信息，不解析查询串。
@@ -756,17 +804,18 @@ fn check_profile(profile: &RelayProfile, is_active: bool, findings: &mut Vec<Fin
 
     let vlm_model = profile.vlm_model.trim();
     let vlm_base = profile.vlm_base_url.trim();
-    if vlm_model.is_empty() && !vlm_base.is_empty() {
+    let vlm_provider = profile.vlm_provider_id.trim();
+    if vlm_model.is_empty() && !vlm_base.is_empty() && vlm_provider.is_empty() {
         findings.push(
             finding(Level::Warn, "profile.vlm.half", "只填了图片识别的地址", "没填模型名，识图请求发不出去。")
                 .fix("补上 vlmModel，或把地址清空。")
                 .scope(&scope),
         );
     }
-    if !vlm_model.is_empty() && vlm_base.is_empty() {
+    if !vlm_model.is_empty() && vlm_base.is_empty() && vlm_provider.is_empty() {
         findings.push(
             finding(Level::Warn, "profile.vlm.half", "只填了图片识别的模型", "没填地址时会复用主供应商地址，识图能力依赖主地址是否支持该模型。")
-                .fix("确认主供应商支持这个模型，或补上 vlmBaseUrl。")
+                .fix("确认主供应商支持这个模型，或补上 vlmBaseUrl / vlmProviderId。")
                 .scope(&scope),
         );
     }
@@ -1023,22 +1072,41 @@ fn check_generated_config(settings: &BackendSettings, home: &Path, findings: &mu
 
 // ───────────────────────── 脱敏与摘要 ─────────────────────────
 
+fn is_redact_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | ',' | ':' | ';' | ')' | '(' | '=' | '`' | '?' | '&' | '/' | '[' | ']' | '{' | '}'
+        )
+}
+
 /// 兜底脱敏：即使调用方不小心把字段塞满，也不会把长 token 发给外部模型。
 pub fn redact_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    // 见过 `Bearer` 之后紧跟的那一段一律当凭据处理：它本身可能不够长，不合通用启发式。
+    // 见过 `Bearer` / `api_key` 等之后紧跟的那一段一律当凭据处理：它本身可能不够长，不合通用启发式。
     let mut expect_secret = false;
-    for token in text.split_inclusive(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ':' | ';' | ')' | '(')) {
-        let trimmed = token.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ':' | ';' | ')' | '('));
+    for token in text.split_inclusive(is_redact_delimiter) {
+        let trimmed = token.trim_end_matches(is_redact_delimiter);
         let suffix = &token[trimmed.len()..];
-        let lower = trimmed.to_ascii_lowercase();
-        let is_scheme = matches!(lower.as_str(), "bearer" | "basic" | "token" | "apikey" | "api_key" | "authorization");
-        if (expect_secret && trimmed.len() >= 8) || looks_secret(trimmed) {
-            out.push_str("«已脱敏»");
-        } else {
-            out.push_str(trimmed);
+        if !trimmed.is_empty() {
+            let lower = trimmed.to_ascii_lowercase();
+            let is_scheme = matches!(
+                lower.as_str(),
+                "bearer" | "basic" | "token" | "apikey" | "api_key" | "authorization"
+            );
+            if (expect_secret && !is_scheme && trimmed.len() >= 8) || looks_secret(trimmed) {
+                out.push_str("«已脱敏»");
+            } else {
+                out.push_str(trimmed);
+            }
+            expect_secret = is_scheme;
         }
-        expect_secret = is_scheme;
+        if suffix
+            .chars()
+            .any(|c| matches!(c, '\n' | '\r' | ',' | ';' | '&' | '}' | ']'))
+        {
+            expect_secret = false;
+        }
         out.push_str(suffix);
     }
     out
@@ -1103,7 +1171,8 @@ pub fn build_snapshot(settings: &BackendSettings, home: &Path, findings: &[Findi
         "catalogPointer": std::fs::read_to_string(&config_path)
             .ok()
             .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
-            .and_then(|document| document.get("model_catalog_json").and_then(|item| item.as_str()).map(str::to_string)),
+            .and_then(|document| document.get("model_catalog_json").and_then(|item| item.as_str()).map(str::to_string))
+            .map(|pointer| redact_catalog_pointer_home(&pointer, home)),
         "homeLabel": "~/.codex",
     });
 
@@ -1125,6 +1194,32 @@ pub fn build_snapshot(settings: &BackendSettings, home: &Path, findings: &[Findi
 fn sanitize_host(authority: &str) -> String {
     let host = authority.rsplit('@').next().unwrap_or(authority);
     host.chars().take(64).collect()
+}
+
+/// 隐藏 `model_catalog_json` 中的本机家目录 / CODEX_HOME 前缀，避免把用户名发给外部模型。
+fn redact_catalog_pointer_home(pointer: &str, codex_home: &Path) -> String {
+    let pointer_path = crate::paths::strip_verbatim_prefix(Path::new(pointer));
+    let normalized_codex_home = crate::paths::strip_verbatim_prefix(codex_home);
+    if let Ok(rel) = pointer_path.strip_prefix(&normalized_codex_home) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        return if rel_str.is_empty() {
+            "~/.codex".to_string()
+        } else {
+            format!("~/.codex/{rel_str}")
+        };
+    }
+    if let Some(dirs) = crate::user_dirs::BaseDirs::new() {
+        let user_home = crate::paths::strip_verbatim_prefix(dirs.home_dir());
+        if let Ok(rel) = pointer_path.strip_prefix(&user_home) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            return if rel_str.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{rel_str}")
+            };
+        }
+    }
+    pointer.to_string()
 }
 
 pub fn ai_system_prompt() -> String {
@@ -1151,16 +1246,22 @@ pub fn snapshot_prompt_text(snapshot: &Value) -> String {
 }
 
 pub fn ai_request_body(settings: &DoctorSettings, snapshot: &Value) -> Value {
-    json!({
-        "model": settings.model.trim(),
-        "temperature": 0.2,
+    let model = settings.model.trim();
+    let limit_field = crate::protocol_proxy::chat_output_limit_field(model);
+    let mut body = json!({
+        "model": model,
         "stream": false,
-        "max_tokens": 1200,
         "messages": [
             { "role": "system", "content": ai_system_prompt() },
             { "role": "user", "content": snapshot_prompt_text(snapshot) },
         ],
-    })
+    });
+    body[limit_field] = json!(1200);
+    if limit_field == "max_tokens" {
+        // 只认 max_completion_tokens 的推理模型同样不接受自定义 temperature（#3962）。
+        body["temperature"] = json!(0.2);
+    }
+    body
 }
 
 /// 从模型回复里抠出 `{summary, items}`。模型经常裹一层 ```json，这里两种都认；
@@ -1273,8 +1374,7 @@ pub struct DoctorSources {
 pub fn current_source(backend: &BackendSettings, home: &Path) -> CurrentSource {
     let model = std::fs::read_to_string(home.join("config.toml"))
         .ok()
-        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
-        .and_then(|document| document.get("model").and_then(|item| item.as_str()).map(str::to_string))
+        .map(|text| crate::model_catalog::effective_config_model(&text))
         .unwrap_or_default();
     let profile = active_profile(backend).name;
     let available = !model.trim().is_empty();
@@ -1338,6 +1438,10 @@ async fn run_ai_current(settings: &DoctorSettings, snapshot: &Value) -> AiReport
         "maxOutputTokens": 1200,
     });
     match crate::extension_llm::complete(&params).await {
+        Ok(reply) if reply["incomplete"] == true => {
+            let reason = reply["incompleteReason"].as_str().unwrap_or("incomplete");
+            AiReport::failed(format!("当前供应商的回复未完成（{reason}）。"), settings, started.elapsed().as_millis() as u64)
+        }
         Ok(reply) => {
             let text = reply.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
             let model = reply.get("model").and_then(Value::as_str).unwrap_or_default().to_string();

@@ -190,6 +190,7 @@
   function stopRuntime() {
     state.runtimeActive = false;
     state.runtimeGeneration += 1;
+    cancelComposerSubmission();
     state.latestTurnAnchor = null;
     if (state.visibilityHandler) document.removeEventListener("visibilitychange", state.visibilityHandler);
     state.visibilityHandler = null;
@@ -234,7 +235,7 @@
       node.classList.remove("codex-stepwise-active-pane", "codex-stepwise-pane-flash");
     });
     removeContextTracking();
-    if (state.keyHandler) document.removeEventListener("keydown", state.keyHandler, true);
+    if (state.keyHandler) window.removeEventListener("keydown", state.keyHandler, true);
     state.keyHandler = null;
     window.removeEventListener("resize", onResize);
     state.observer?.disconnect();

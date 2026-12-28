@@ -2,7 +2,7 @@
 import { ArrowRightLeft, CheckCircle2, RefreshCw, AppWindow, Bug, Server, type LucideIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
-import { parseContextEntries, splitContextConfigText, type CodexContextEntries } from "./context-config-text";
+import { parseContextEntries, splitContextConfigText, tomlSyntaxLines, type CodexContextEntries } from "./context-config-text";
 import { appConfirm } from "./app-dialog";
 import { enhancementPlatformFromUserAgent } from "./enhancement-catalog";
 import { defaultWhaleBalanceSettings, normalizeWhaleBalanceSettings } from "./whale-settings";
@@ -15,6 +15,7 @@ import { normalizeRetryTimeoutSettings } from "./retry-timeout-settings";
 import { t, tf } from "@/i18n";
 import { allGroups, globMatches, isPattern, maskAccountName, type GatewayPayload, type GatewayPoolEntry } from "./gateway-model";
 import { getGatewayState } from "./gateway-store";
+import { rebaseSettingsReceipt } from "./settings-rebase";
 import {
   syncLegacyRelayFields,
   removeRelayProfile,
@@ -138,6 +139,7 @@ export const defaultSettings: BackendSettings = {
   upstreamConnectTimeoutSecs: 5,
   upstreamStreamIdleTimeoutSecs: 300,
   codexAppCapacityAutoRetry: false,
+  codexAppQuotaAutoContinue: false,
   codexAppTurnRewind: false,
   codexAppStepwiseEnabled: false,
   codexAppAnswerOutlineEnabled: false,
@@ -164,6 +166,7 @@ export const defaultSettings: BackendSettings = {
   weixinConnectAccountId: "",
   weixinConnectAllowFrom: "",
   weixinConnectAllowOutboundAttachments: false,
+  weixinConnectOutboundScope: "workspace",
   weixinConnectRouteTag: "",
   weixinConnectWorkDir: "",
   weixinConnectModel: "",
@@ -204,6 +207,9 @@ export const defaultSettings: BackendSettings = {
       vlmApiKey: "",
       vlmModel: "",
       vlmBaseUrl: "",
+      vlmProviderId: "",
+      vlmProtocol: "",
+      vlmImageEncoding: "",
       userAgent: "",
       customHeaders: [],
       sub2apiEnabled: false,
@@ -367,7 +373,7 @@ type AutoSaveState =
 ///
 /// - 防抖：同一轮连续改动只存一次；
 /// - 同一时间只有一个保存在途，期间的改动等它回来后再存（App 会同步版本号并触发下一轮）；
-/// - 离开页面时还有没存的改动就立即补存一次，不丢草稿。
+/// - 离开页面时立即补存；若前一份仍在写，先等回执，再用新版本保存后续改动。
 export function useEnhanceAutoSave(
   dirty: boolean,
   form: BackendSettings,
@@ -375,6 +381,7 @@ export function useEnhanceAutoSave(
 ): AutoSaveState {
   const [status, setStatus] = useState<AutoSaveState>({ state: "idle" });
   const savingRef = useRef(false);
+  const leaving = useRef(false);
   const latest = useRef({ dirty, form, save });
   latest.current = { dirty, form, save };
 
@@ -383,9 +390,23 @@ export function useEnhanceAutoSave(
     const { dirty: pending, form: snapshot, save: persist } = latest.current;
     if (!pending) return;
     savingRef.current = true;
-    setStatus({ state: "saving" });
+    if (!leaving.current) setStatus({ state: "saving" });
     const outcome = await persist(snapshot);
     savingRef.current = false;
+    if (leaving.current) {
+      const last = latest.current;
+      if (last.form === snapshot) return;
+      if (outcome.status === "saved") {
+        const next = rebaseSettingsReceipt(
+          normalizeSettings(last.form), normalizeSettings(snapshot), outcome.settings,
+          outcome.observed && normalizeSettings(outcome.observed),
+        );
+        if (JSON.stringify(next) !== JSON.stringify(outcome.settings)) await last.save(next);
+      } else if (last.dirty) {
+        await last.save(last.form);
+      }
+      return;
+    }
     setStatus(outcome.status === "saved"
       ? { state: "saved" }
       : { state: outcome.status, message: outcome.message, retry: () => void flush() });
@@ -398,9 +419,13 @@ export function useEnhanceAutoSave(
     return () => window.clearTimeout(timer);
   }, [dirty, form, flush]);
 
-  useEffect(() => () => {
-    if (latest.current.dirty && !savingRef.current) void latest.current.save(latest.current.form);
-  }, []);
+  useEffect(() => {
+    leaving.current = false;
+    return () => {
+      leaving.current = true;
+      void flush();
+    };
+  }, [flush]);
 
   return status;
 }
@@ -537,6 +562,7 @@ export const claudeLocalMemo: {
 export const claudeLocalizationMemo: {
   status: CommandResult<ClaudeLocalizationStatus> | null;
   autoDetected: boolean;
+  preparing?: Promise<CommandResult<ClaudeLocalizationStatus>>;
 } = { status: null, autoDetected: false };
 
 /// 设置行：左边标题 + 一句短说明，右边控件；长说明放进悬停提示（`detail`）。
@@ -607,12 +633,16 @@ function normalizeDuplicateTomlTables(contents: string): string {
   const kept: string[] = [];
   let skipping = false;
 
-  for (const line of contents.split(/\r?\n/)) {
+  const lines = contents.split(/\r?\n/);
+  const structural = tomlSyntaxLines(lines);
+  for (const [index, line] of lines.entries()) {
     const trimmed = line.trim();
-    if (/^\[[^\]]+\]$/.test(trimmed)) {
+    if (structural[index] && /^\[[^\]]+\]$/.test(trimmed)) {
       skipping = seenHeaders.has(trimmed);
       seenHeaders.add(trimmed);
       if (skipping) continue;
+    } else if (structural[index] && trimmed.startsWith("[")) {
+      skipping = false;
     }
     if (!skipping) kept.push(line);
   }
@@ -621,21 +651,23 @@ function normalizeDuplicateTomlTables(contents: string): string {
 }
 
 function dedupeTomlRootLines(rootParts: string[]): string[] {
-  const rootLines = rootParts
-    .join("\n")
-    .split(/\r?\n/)
-    .map((line) => line.trimEnd());
+  const rootLines = rootParts.join("\n").split(/\r?\n/);
+  const structural = tomlSyntaxLines(rootLines);
   const rootSeen = new Set<string>();
   const kept: string[] = [];
 
+  let end = rootLines.length;
   for (let index = rootLines.length - 1; index >= 0; index -= 1) {
+    if (!structural[index]) continue;
     const line = rootLines[index];
     const key = tomlRootKeyFromLine(line.trim());
+    const assignment = rootLines.slice(index, end).join("\n");
+    end = index;
     if (key) {
       if (rootSeen.has(key)) continue;
       rootSeen.add(key);
     }
-    kept.push(line);
+    kept.push(assignment);
   }
 
   const normalized = kept.reverse().join("\n").trim();
@@ -806,6 +838,9 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
             vlmApiKey: "",
             vlmModel: "",
             vlmBaseUrl: "",
+            vlmProviderId: "",
+            vlmProtocol: "",
+            vlmImageEncoding: "",
             userAgent: "",
             customHeaders: [],
             sub2apiEnabled: false,
@@ -853,6 +888,7 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     codexAppDreamSkinImagePath: (settings.codexAppDreamSkinImagePath || "").trim(),
     codexAppStepwiseProtocol: normalizeStepwiseProtocol(settings.codexAppStepwiseProtocol),
     weixinConnectAllowOutboundAttachments: settings.weixinConnectAllowOutboundAttachments === true,
+    weixinConnectOutboundScope: settings.weixinConnectOutboundScope === "all" ? "all" : "workspace",
     codexAppStepwiseGenerationMode: normalizeStepwiseGenerationMode(settings.codexAppStepwiseGenerationMode),
     codexAppStepwiseMaxItems: clampNumber(settings.codexAppStepwiseMaxItems ?? 4, 0, 6),
     codexAppStepwiseMaxInputChars: clampNumber(settings.codexAppStepwiseMaxInputChars || 6000, 1000, 24000),

@@ -12,6 +12,7 @@ mod queue_owner;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
@@ -69,6 +70,15 @@ pub struct AgentConfig {
         skip_serializing_if = "is_default_max_concurrent_tasks"
     )]
     pub max_concurrent_tasks: u32,
+}
+
+/// 用户选择角色时看到的配置及实际解析出的 CLI，自动查找的路径也可能在两次轮询间改变。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RolePreview {
+    pub role: AgentRole,
+    pub agent: AgentConfig,
+    pub path: PathBuf,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -232,6 +242,13 @@ pub struct TaskRecord {
 struct State {
     config: CollaborationConfig,
     tasks: Vec<TaskRecord>,
+    /// 目录路径可被重新指向，另存文件系统身份用于审批、续聊和启动时核对。
+    #[serde(
+        default,
+        rename = "cwdIdentities",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    cwd_identities: BTreeMap<String, (u64, u64)>,
     /// 排队任务的持有进程：任务 id → 持有者 id（见 [`queue_owner`]），只记录仍在排队的任务。
     /// 旧版本读取时忽略此字段，回退不受影响。
     #[serde(
@@ -240,11 +257,78 @@ struct State {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     queue_owners: BTreeMap<String, String>,
+    /// 运行中任务的监督者：认领任务的同一事务登记，监督任务退出后独立释放。
+    /// 电脑睡眠导致心跳暂停超过租约时，只要监督任务仍存活就不把运行中的任务误判为失联。
+    /// 旧版本读取时忽略此字段，回退不受影响。
+    #[serde(
+        default,
+        rename = "runningOwners",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    running_owners: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Store {
     path: PathBuf,
+    owner: Arc<OnceLock<Option<queue_owner::Owner>>>,
+}
+
+struct TaskDirectory {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl TaskDirectory {
+    fn open(path: &Path) -> anyhow::Result<Self> {
+        if !path.is_absolute() || !path.is_dir() {
+            bail!("工作目录必须是已存在的绝对目录");
+        }
+        let path = path.canonicalize().context("无法确认任务工作目录")?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+                FILE_SHARE_WRITE,
+            };
+            // 在 CreateProcess 使用目录名之前，阻止已核对的目录被重命名或删除。
+            options
+                .access_mode(0)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+                .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0);
+        }
+        let file = options.open(&path).context("无法打开任务工作目录")?;
+        let metadata = file.metadata()?;
+        if !metadata.is_dir() || crate::session_retention_guard::metadata_is_link(&metadata) {
+            bail!("任务工作目录已变化，请重新确认");
+        }
+        Ok(Self { path, file })
+    }
+
+    fn identity(&self) -> anyhow::Result<(u64, u64)> {
+        crate::codex_sqlite::opened_file_identity(&self.file).context("无法核对任务工作目录")
+    }
+
+    fn verified(cwd: &str, expected: Option<(u64, u64)>) -> anyhow::Result<Self> {
+        let directory = Self::open(Path::new(cwd))?;
+        if directory.path != Path::new(cwd)
+            || (expected.is_some() && Some(directory.identity()?) != expected)
+        {
+            bail!(
+                "任务工作目录已变化，当前解析为 {}。请重新确认目录后提交。",
+                directory.path.display()
+            );
+        }
+        Ok(directory)
+    }
 }
 
 impl Default for Store {
@@ -269,7 +353,7 @@ pub fn is_terminal(status: &str) -> bool {
 enum AgentSelection {
     Explicit,
     Delegate,
-    RolePreview,
+    RolePreview(Option<RolePreview>),
     ModelQuestion(String),
 }
 
@@ -291,7 +375,7 @@ fn validate_cli_model(agent: &str, model: &str) -> anyhow::Result<()> {
 impl Store {
     /// path 是独立的协作 SQLite 文件，不是 Codex 的会话或凭据数据库。
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self { path, owner: Arc::default() }
     }
 
     pub fn path(&self) -> &Path {
@@ -300,6 +384,12 @@ impl Store {
 
     fn owners_dir(&self) -> PathBuf {
         queue_owner::owners_dir(&self.path)
+    }
+
+    fn owner_token(&self) -> Option<&str> {
+        // 标记文件不可用时沿用超时租约。只读查询和直接 claim 不需要创建标记。
+        self.owner.get_or_init(|| queue_owner::Owner::acquire(&self.owners_dir()).ok())
+            .as_ref().map(queue_owner::Owner::token)
     }
 
     fn connect(&self) -> anyhow::Result<Connection> {
@@ -326,6 +416,13 @@ impl Store {
         drop(options.open(&self.path).context("无法打开协作记录")?);
         let connection = Connection::open(&self.path).context("无法连接协作数据库")?;
         connection.busy_timeout(Duration::from_secs(10))?;
+        // 启用 WAL 模式允许并发读写；已在 WAL 模式时跳过 pragma 写入，避免只读路径争用写锁。
+        let journal_mode: String = connection
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap_or_default();
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            let _ = connection.pragma_update(None, "journal_mode", "WAL");
+        }
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS collaboration_state (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -378,6 +475,15 @@ impl Store {
         let mut state = parse_state(payload.as_deref())?;
         expire_abandoned_tasks(&self.owners_dir(), &mut state);
         Ok(state)
+    }
+
+    /// 只读查询：不开启 IMMEDIATE 写事务、不竞争全局写锁，适用于纯读路径。
+    fn with_state_readonly<T>(
+        &self,
+        read: impl FnOnce(&State) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let state = self.read_state()?;
+        read(&state)
     }
 
     /// 拓展可见的本地只读快照：仅输出白名单字段，不检查 CLI、不刷新租约或过期状态。
@@ -467,7 +573,7 @@ impl Store {
     }
 
     pub fn config(&self) -> anyhow::Result<CollaborationConfig> {
-        self.with_state(|state| Ok(state.config.clone()))
+        self.with_state_readonly(|state| Ok(state.config.clone()))
     }
 
     pub fn save_config(&self, config: CollaborationConfig) -> anyhow::Result<CollaborationConfig> {
@@ -495,7 +601,12 @@ impl Store {
     }
 
     pub fn snapshot(&self) -> anyhow::Result<Value> {
-        self.with_state(|state| {
+        self.snapshot_with_task(None)
+    }
+
+    /// 续聊中的父任务即使离开最近记录，也按 ID 从同一份状态取回。
+    pub fn snapshot_with_task(&self, pinned_id: Option<&str>) -> anyhow::Result<Value> {
+        self.with_state_readonly(|state| {
             let availability: Vec<Value> = state
                 .config
                 .agents
@@ -521,6 +632,12 @@ impl Store {
                 .filter(|task| !is_terminal(&task.status))
                 .count();
             tasks.truncate(50.max(active_count));
+            if let Some(id) = pinned_id
+                && !tasks.iter().any(|task| task.id == id)
+                && let Some(parent) = state.tasks.iter().find(|task| task.id == id)
+            {
+                tasks.push(parent.clone());
+            }
             Ok(
                 json!({"config": state.config, "availability": availability, "tasks": tasks,
                 "capabilities": {"cliTasks": true, "desktopSessionWake": false,
@@ -536,7 +653,15 @@ impl Store {
 
     /// 管理器按角色提交时携带预览的目标，配置变化时请用户重新确认。
     pub fn submit_by_role(&self, request: TaskRequest) -> anyhow::Result<TaskRecord> {
-        self.submit_inner(request, AgentSelection::RolePreview)
+        self.submit_by_role_with_preview(request, None)
+    }
+
+    pub fn submit_by_role_with_preview(
+        &self,
+        request: TaskRequest,
+        preview: Option<RolePreview>,
+    ) -> anyhow::Result<TaskRecord> {
+        self.submit_inner(request, AgentSelection::RolePreview(preview))
     }
 
     fn submit_model_question(
@@ -571,19 +696,16 @@ impl Store {
         {
             bail!("任务内容不能为空，且不能超过 64 KiB 或包含空字符");
         }
-        let cwd = if matches!(selection, AgentSelection::ModelQuestion(_)) {
+        let (cwd, cwd_identity) = if matches!(selection, AgentSelection::ModelQuestion(_)) {
             // 请求中不接受工作区。批准后由执行器为本次问答准备空目录。
-            String::new()
+            (String::new(), None)
         } else {
-            let path = Path::new(&request.cwd);
-            if !path.is_absolute() || !path.is_dir() {
-                bail!("工作目录必须是已存在的绝对目录");
-            }
-            std::fs::canonicalize(path)
-                .context("无法确认任务工作目录")?
+            let directory = TaskDirectory::open(Path::new(&request.cwd))?;
+            let cwd = directory.path
                 .to_str()
                 .context("工作目录必须是有效 UTF-8 路径")?
-                .to_string()
+                .to_string();
+            (cwd, Some(directory.identity()?))
         };
         let role = request
             .role
@@ -604,7 +726,7 @@ impl Store {
                     request.agent_id.clone_from(mapped.unwrap_or(&state.config.default_agent_id));
                     mapped.is_some()
                 }
-                AgentSelection::RolePreview => {
+                AgentSelection::RolePreview(_) => {
                     if mapped != Some(&request.agent_id) {
                         bail!("角色执行器未设置或已变化，请刷新后重新确认");
                     }
@@ -621,8 +743,13 @@ impl Store {
                 .iter()
                 .find(|agent| agent.id == request.agent_id && agent.enabled)
                 .with_context(|| format!("此 agent 尚未启用（{}）", request.agent_id))?;
-            executor::resolve_executable(agent)
+            let executable = executor::resolve_executable(agent)
                 .with_context(|| format!("未找到此 agent 的 CLI 可执行文件（{}）", agent.id))?;
+            if let AgentSelection::RolePreview(Some(preview)) = &selection
+                && (preview.role != role || preview.agent != *agent || preview.path != executable)
+            {
+                bail!("角色执行器未设置或已变化，请刷新后重新确认");
+            }
             let model_group =
                 resolve_task_model_group(agent, role, request.model_group.as_deref())?;
             if state.tasks.len() >= MAX_TASKS {
@@ -656,7 +783,12 @@ impl Store {
                         .iter()
                         .find(|task| task.id == parent_id)
                         .context("找不到要继续的任务")?;
-                    if parent.agent_id != request.agent_id || parent.cwd != cwd {
+                    if parent.agent_id != request.agent_id
+                        || parent.cwd != cwd
+                        || state.cwd_identities.get(parent_id).is_some_and(|identity| {
+                            Some(*identity) != cwd_identity
+                        })
+                    {
                         bail!("续聊必须使用同一个 agent 和工作目录");
                     }
                     if parent.status != "completed" || parent.session_id.is_empty() {
@@ -706,13 +838,27 @@ impl Store {
                 model_group,
                 requires_approval,
             };
+            if let Some(identity) = cwd_identity {
+                state.cwd_identities.insert(task.id.clone(), identity);
+            }
             state.tasks.push(task.clone());
             Ok(task)
         })
     }
 
     pub fn task(&self, id: &str) -> anyhow::Result<TaskRecord> {
-        self.with_state(|state| Ok(find_task(state, id)?.clone()))
+        self.task_with_directory(id).map(|(task, _)| task)
+    }
+
+    fn task_with_directory(&self, id: &str) -> anyhow::Result<(TaskRecord, Option<(u64, u64)>)> {
+        self.with_state_readonly(|state| {
+            let task = state
+                .tasks
+                .iter()
+                .find(|task| task.id == id)
+                .context("找不到协作任务")?;
+            Ok((task.clone(), state.cwd_identities.get(id).copied()))
+        })
     }
 
     pub fn approve(&self, id: &str) -> anyhow::Result<TaskRecord> {
@@ -731,6 +877,7 @@ impl Store {
         expected: Option<(&str, &str)>,
     ) -> anyhow::Result<TaskRecord> {
         self.with_state(|state| {
+            let expected_cwd = state.cwd_identities.get(id).copied();
             let task = find_task(state, id)?;
             if task.status != "awaiting_approval" {
                 bail!("只有等待批准的任务才能启动");
@@ -738,11 +885,21 @@ impl Store {
             if task.cli_model.as_deref().map(|model| (task.agent_id.as_str(), model)) != expected {
                 bail!("请手动核对并确认本次模型问答的 Agent 和模型");
             }
+            let directory = if task.cli_model.is_none() {
+                Some(TaskDirectory::verified(&task.cwd, expected_cwd)?)
+            } else {
+                None
+            };
             task.status = "queued".to_string();
             task.progress = "用户已批准，等待启动 CLI".to_string();
             task.updated_at_ms = now_ms();
             task.queued_at_ms = task.updated_at_ms;
-            Ok(task.clone())
+            let record = task.clone();
+            if let Some(directory) = directory {
+                // 旧版待批准记录只有规范化路径，此次批准时补齐目录身份。
+                state.cwd_identities.insert(id.to_string(), directory.identity()?);
+            }
+            Ok(record)
         })
     }
 
@@ -771,7 +928,10 @@ impl Store {
     /// 判断与认领在同一个 IMMEDIATE 写事务里，多个进程同时轮询也不会超过上限。
     /// 轮询的进程登记为该任务的持有者：之后租约因睡眠或卡顿过期时，只要持有进程还在就不判为失联。
     pub fn poll_queue(&self, id: &str) -> anyhow::Result<QueueTurn> {
-        let owners_dir = self.owners_dir();
+        self.poll_queue_inner(id, false)
+    }
+
+    fn poll_queue_inner(&self, id: &str, supervised: bool) -> anyhow::Result<QueueTurn> {
         self.with_state(|state| {
             let index = state
                 .tasks
@@ -794,6 +954,9 @@ impl Store {
             let timestamp = now_ms();
             if ahead == 0 {
                 state.queue_owners.remove(id);
+                if supervised && let Some(owner) = self.owner_token() {
+                    state.running_owners.insert(id.to_string(), owner.to_string());
+                }
                 let sharing = running_in_same_cwd(&state.tasks, index);
                 let task = &mut state.tasks[index];
                 task.status = "running".to_string();
@@ -805,8 +968,8 @@ impl Store {
                 task.updated_at_ms = timestamp;
                 return Ok(QueueTurn::Start);
             }
-            if let Some(owner) = queue_owner::acquire(&owners_dir) {
-                state.queue_owners.insert(id.to_string(), owner);
+            if let Some(owner) = self.owner_token() {
+                state.queue_owners.insert(id.to_string(), owner.to_string());
             }
             let task = &mut state.tasks[index];
             // 内容未变且租约仍新时不写库，避免排队轮询反复重写整份记录。
@@ -895,6 +1058,8 @@ impl Store {
             task.error = bounded_text(reason, 8192);
             task.progress = QUEUE_ABANDONED_PROGRESS.to_string();
             task.updated_at_ms = now_ms();
+            state.queue_owners.remove(id);
+            state.running_owners.remove(id);
             Ok(true)
         })
     }
@@ -958,7 +1123,10 @@ impl Store {
                 }
                 .to_string();
             }
-            Ok(task.clone())
+            let record = task.clone();
+            state.queue_owners.remove(id);
+            state.running_owners.remove(id);
+            Ok(record)
         })
     }
 
@@ -1001,6 +1169,7 @@ impl Store {
                     matched_active = true;
                     return true;
                 }
+                state.cwd_identities.remove(&task.id);
                 false
             });
             let deleted = before - state.tasks.len();
@@ -1012,7 +1181,7 @@ impl Store {
     }
 
     pub fn worker_should_stop(&self, id: &str) -> anyhow::Result<bool> {
-        self.with_state(|state| {
+        self.with_state_readonly(|state| {
             let task = state
                 .tasks
                 .iter()
@@ -1323,13 +1492,19 @@ fn expire_abandoned_tasks(owners_dir: &Path, state: &mut State) {
     let State {
         tasks,
         queue_owners,
+        running_owners,
         ..
     } = state;
-    // 持有者记录只对仍在排队的任务有意义。
+    // 持有者记录只对仍在排队或运行中的任务有意义。
     queue_owners.retain(|id, _| {
         tasks
             .iter()
             .any(|task| task.id == *id && task.status == "queued")
+    });
+    running_owners.retain(|id, _| {
+        tasks
+            .iter()
+            .any(|task| task.id == *id && task.status == "running")
     });
     for task in tasks.iter_mut() {
         let lease = match task.status.as_str() {
@@ -1367,6 +1542,15 @@ fn expire_abandoned_tasks(owners_dir: &Path, state: &mut State) {
                 task.updated_at_ms = timestamp;
                 continue;
             }
+            if task.status == "running"
+                && running_owners
+                    .get(&task.id)
+                    .is_some_and(|owner| queue_owner::is_alive(owners_dir, owner))
+            {
+                // 电脑睡眠会导致心跳暂停超过租约；监督进程持有锁仍存活时保留运行态，待唤醒后继续续租。
+                continue;
+            }
+            running_owners.remove(&task.id);
             task.status = if task.cancel_requested {
                 "cancelled"
             } else {

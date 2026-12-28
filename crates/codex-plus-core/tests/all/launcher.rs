@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use codex_plus_core::app_paths::{
     build_codex_executable, codex_app_version, find_bundled_codex_cli, find_latest_codex_app_dir,
-    find_latest_codex_app_dir_from_roots, find_linux_codex_app, find_macos_codex_app,
+    find_latest_codex_app_dir_from_roots, find_macos_codex_app,
     derive_packaged_app_user_model_id, normalize_codex_app_path, packaged_app_user_model_id,
     resolve_codex_app_dir_with_saved, user_data_candidates_from,
 };
@@ -789,7 +789,7 @@ fn app_paths_linux_finds_codex_app_from_search_roots_avoiding_empty_opt() {
 
     let roots = vec![opt, usr_lib];
     assert_eq!(
-        find_linux_codex_app(&roots).as_deref(),
+        codex_plus_core::app_paths::find_linux_codex_app(&roots).as_deref(),
         Some(chatgpt_dir.as_path())
     );
 }

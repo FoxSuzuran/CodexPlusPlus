@@ -7,6 +7,21 @@ use tempfile::tempdir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+#[tokio::test]
+#[ignore = "requires the live DreamSkin community and a compatible public package"]
+async fn community_page_can_install_a_reviewed_theme_in_a_fresh_library() {
+    use codex_plus_core::dream_skin_community::{install_community_theme, load_community_page};
+
+    let state = tempdir().unwrap();
+    let page = load_community_page(state.path(), 0).await.unwrap();
+    assert!(!page.cached);
+    assert!(!page.items.is_empty() && page.items.len() <= 48);
+    let theme = page.items.iter().filter(|theme| theme.apply_compatible)
+        .min_by_key(|theme| theme.package_bytes).unwrap();
+    let saved = install_community_theme(state.path(), &theme.id).await.unwrap();
+    assert_eq!(saved.id, theme.theme_id);
+}
+
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }

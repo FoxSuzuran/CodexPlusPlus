@@ -254,15 +254,28 @@ async fn download_limited(
     url: &str,
     limit: usize,
 ) -> anyhow::Result<Vec<u8>> {
-    match download_once(client, url, limit).await {
-        Err(error) if error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
-            e.is_connect() || e.is_timeout() || e.is_body() || e.status().is_some_and(|s| s.is_server_error())
-        }) => {
-            let Some(alternate) = alternate_market_url(url) else { return Err(error) };
-            download_once(client, &alternate, limit).await
+    let Some(alternate) = alternate_market_url(url) else {
+        return download_once(client, url, limit).await;
+    };
+    for source in [url, &alternate] {
+        match download_once(client, source, limit).await {
+            Err(error) if error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+                e.is_connect() || e.is_timeout() || e.is_body() || e.status().is_some_and(|s| s.is_server_error())
+            }) => continue,
+            result => return result,
         }
-        result => result,
     }
+    // 两种 raw 地址可能共用故障节点。最后只读同一仓库、同一分支的 Contents API。
+    // 大小限制、清单校验和下载文件 SHA-256 校验与主地址相同。
+    let api = market_contents_url(url).context("主题市场来源无效")?;
+    download_once(client, &api, limit).await
+}
+
+const MARKET_CONTENTS: &str = "https://api.github.com/repos/BigPizzaV3/CodexPlusPlus-Themes/contents/";
+
+fn market_contents_url(url: &str) -> Option<String> {
+    let path = url.strip_prefix(DEFAULT_MARKET_RAW_BASE_URL)?;
+    Some(format!("{}?ref=main", market_asset_url(MARKET_CONTENTS, path).ok()?))
 }
 
 fn alternate_market_url(url: &str) -> Option<String> {
@@ -275,8 +288,11 @@ async fn download_once(
     url: &str,
     limit: usize,
 ) -> anyhow::Result<Vec<u8>> {
-    let response = client
-        .get(url)
+    let mut request = client.get(url);
+    if url.starts_with(MARKET_CONTENTS) {
+        request = request.header(reqwest::header::ACCEPT, "application/vnd.github.raw+json");
+    }
+    let response = request
         .send()
         .await
         .with_context(|| format!("请求失败：{url}"))?
@@ -444,6 +460,11 @@ mod tests {
         assert!(alternate_market_url(&format!("{DEFAULT_MARKET_RAW_BASE_URL}themes/a/image.png")).is_some());
         assert!(alternate_market_url(&format!("{DEFAULT_MARKET_RAW_BASE_URL}../other")).is_none());
         assert!(alternate_market_url("https://example.org/main/index.json").is_none());
+        assert_eq!(market_contents_url(DEFAULT_MARKET_INDEX_URL).unwrap(),
+            "https://api.github.com/repos/BigPizzaV3/CodexPlusPlus-Themes/contents/index.json?ref=main");
+        assert!(market_contents_url(&format!("{DEFAULT_MARKET_RAW_BASE_URL}../other")).is_none());
+        assert!(market_contents_url(&format!("{DEFAULT_MARKET_INDEX_URL}?ref=dev")).is_none());
+        assert!(market_contents_url("https://example.org/main/index.json").is_none());
     }
 
     #[test]

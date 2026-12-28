@@ -78,7 +78,6 @@ export const routes: Array<{ id: Route; label: string; icon: LucideIcon; tool?: 
   { id: "weixin", get label() { return t("微信连接"); }, icon: ScanLine, tool: "codex" },
   // 启动急救：增强总开关、独立模式补丁、本地拓展总开关、下次启动跳过拓展、恢复默认皮肤都在这一页。
   { id: "enhance", get label() { return t("启动急救"); }, icon: LifeBuoy, tool: "codex" },
-  // 旧入口：皮肤急救并进了「启动急救」页（dreamskin:// 确认与深链仍可能用到这条路由）。
   { id: "dreamSkin", get label() { return t("皮肤管理"); }, icon: Palette, tool: "codex" },
   // Codex 的「万物皆拓展」：Codex++ 拓展。不再是侧栏里单独一项，按 Agent 拆开放进各自的页签（Claude Desktop 的是 claudeExtensions）。
   { id: "userScripts", get label() { return t("万物皆拓展"); }, icon: FileCode2, tool: "codex" },
@@ -117,7 +116,7 @@ export const navigationSections: Array<{ id: string; routes: Route[] }> = [
   // Agent 不再有概览页：「连接与供应商」排第一，直连模式的老用户每天在这里切供应商，想改用网关也从这里开始。
   // Codex 的启动 / 重启并挂载在侧栏 Codex 行的播放键上，用量在「用量」页，调试连接状态在设置里。
   { id: "providers", routes: ["relay", "claudeProviders", "claudeDesktopProviders"] },
-  { id: "enhance", routes: ["claude", "claudePatch", "claudeExtensions", "enhance", "pluginMarket", "userScripts", "weixin", "remoteControl", "multiLaunch"] },
+  { id: "enhance", routes: ["claude", "claudePatch", "claudeExtensions", "enhance", "dreamSkin", "pluginMarket", "userScripts", "weixin", "remoteControl", "multiLaunch"] },
   // Codex 设置（含安装维护）在齿轮的设置模式里，不再占 Agent 的页签。
 ];
 export const routeTool = (routeId: Route) => routes.find((candidate) => candidate.id === routeId)?.tool;
@@ -225,7 +224,7 @@ export function routeSubtitle(route: Route) {
     prompts: t("集中管理多套全局系统提示词预设，按需无损同步到 Codex、Claude Code、Gemini CLI、OpenCode 与 Grok"),
     weixin: t("通过个人微信连接本机 Codex 会话"),
     enhance: t("Codex 打不开或显示异常时用：增强总开关、独立模式补丁、本地拓展与恢复默认皮肤"),
-    dreamSkin: t("Codex 打不开或显示异常时用：增强总开关、独立模式补丁、本地拓展与恢复默认皮肤"),
+    dreamSkin: t("浏览社区与主题市场，下载、导入和应用皮肤"),
     userScripts: t("Codex++ 拓展：内置、精选、社区和自己做的拓展"),
     claudeExtensions: t("Claude Desktop 的拓展：往 Claude 页面加的页面扩展，以及 Code 会话里的按钮和工具"),
     pluginMarket: t("Codex 官方插件目录：检索插件，按需下载并安装到 Codex"),

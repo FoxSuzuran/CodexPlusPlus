@@ -16589,10 +16589,11 @@ base_url = "https://example.invalid/v1"
             "commands::confirm_pending_dream_skin_community,",
             "commands::dismiss_pending_dream_skin_community,",
             "dream_skin_bridge::activate_installed_dream_skin_theme,",
+            "dream_skin_bridge::manager_skin_request,",
         ] {
             assert!(source.contains(command), "missing Tauri command {command}");
         }
-        // 皮肤的编辑、市场与社区都搬进了 Codex 设置页，经 /dream-skin 桥走，不再给管理器前端开口子。
+        // 启动器复用受限操作，不直接向 WebView 提供路径和草稿命令。
         for command in [
             "commands::dream_skin_status,",
             "commands::activate_dream_skin_theme,",

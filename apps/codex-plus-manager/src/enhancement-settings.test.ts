@@ -430,7 +430,7 @@ test("native Fast unlock is the only Fast enhancement toggle and keeps the provi
   assert.match(appSource, /codexAppNativeFastUnlock: false,/);
 });
 
-test("启动急救页集中所有能让 Codex 恢复启动的开关，皮肤急救不再单独占页签", () => {
+test("启动急救保留独立的恢复入口，皮肤管理与一键换肤使用主题库", () => {
   const enhance = component("EnhanceScreen");
   const calls = descendants(enhance).filter(ts.isCallExpression).map((node) => node.expression.getText(app));
   for (const name of ["actions.setUserScriptsEnabled", "actions.setUserScriptsSkipNextStart", "actions.restoreDreamSkin"]) {
@@ -438,9 +438,9 @@ test("启动急救页集中所有能让 Codex 恢复启动的开关，皮肤急�
   }
   assert.ok(!app.statements.some((node) => ts.isFunctionDeclaration(node) && node.name?.text === "DreamSkinRescueScreen"));
   const sections = appSource.slice(appSource.indexOf("const navigationSections"), appSource.indexOf("const routeTool"));
-  assert.doesNotMatch(sections, /"dreamSkin"/, "皮肤急救并进启动急救页，不再单独占页签");
-  // 旧 dreamSkin 路由（深链、网页一键换肤）仍落到启动急救页。
-  assert.match(appSource, /route === "enhance" \|\| route === "dreamSkin" \? \(\n\s*<EnhanceScreen/);
+  assert.match(sections, /"dreamSkin"/);
+  assert.match(appSource, /route === "enhance" \? \(\n\s*<EnhanceScreen/);
+  assert.match(appSource, /route === "dreamSkin" \? <DreamSkinPage/);
   const confirm = appSource.slice(appSource.indexOf("const confirmPendingDreamSkinCommunity"), appSource.indexOf("const dismissPendingDreamSkinCommunity"));
-  assert.match(confirm, /setRoute\("enhance"\)/);
+  assert.match(confirm, /setRoute\("dreamSkin"\)/);
 });

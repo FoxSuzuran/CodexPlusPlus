@@ -254,6 +254,27 @@ async fn download_limited(
     url: &str,
     limit: usize,
 ) -> anyhow::Result<Vec<u8>> {
+    match download_once(client, url, limit).await {
+        Err(error) if error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+            e.is_connect() || e.is_timeout() || e.is_body() || e.status().is_some_and(|s| s.is_server_error())
+        }) => {
+            let Some(alternate) = alternate_market_url(url) else { return Err(error) };
+            download_once(client, &alternate, limit).await
+        }
+        result => result,
+    }
+}
+
+fn alternate_market_url(url: &str) -> Option<String> {
+    let path = url.strip_prefix(DEFAULT_MARKET_RAW_BASE_URL)?;
+    market_asset_url("https://raw.githubusercontent.com/BigPizzaV3/CodexPlusPlus-Themes/refs/heads/main/", path).ok()
+}
+
+async fn download_once(
+    client: &reqwest::Client,
+    url: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
     let response = client
         .get(url)
         .send()
@@ -415,6 +436,15 @@ const fn market_schema_version() -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternate_market_route_preserves_the_repository_branch_and_validated_path() {
+        assert_eq!(alternate_market_url(DEFAULT_MARKET_INDEX_URL).unwrap(),
+            "https://raw.githubusercontent.com/BigPizzaV3/CodexPlusPlus-Themes/refs/heads/main/index.json");
+        assert!(alternate_market_url(&format!("{DEFAULT_MARKET_RAW_BASE_URL}themes/a/image.png")).is_some());
+        assert!(alternate_market_url(&format!("{DEFAULT_MARKET_RAW_BASE_URL}../other")).is_none());
+        assert!(alternate_market_url("https://example.org/main/index.json").is_none());
+    }
 
     #[test]
     fn market_paths_reject_traversal_and_remote_urls() {

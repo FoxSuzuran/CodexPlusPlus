@@ -97,18 +97,46 @@ pub async fn load_community_catalog(state_dir: &Path) -> anyhow::Result<DreamSki
     }
 }
 
+async fn fetch_page(client: &reqwest::Client, offset: usize) -> anyhow::Result<CommunityPage> {
+    let url = format!("{COMMUNITY_API_ORIGIN}/v1/themes?limit={PAGE_SIZE}&offset={offset}&sort=recent");
+    let bytes = download_limited(client, &url, CATALOG_BYTES_LIMIT, "application/json").await?;
+    serde_json::from_slice(&bytes).context("DreamSkin 社区清单不是有效 JSON")
+}
+
+/// 启动器只读取用户翻到的页，避免首屏等待整个社区目录。
+pub async fn load_community_page(state_dir: &Path, page: usize) -> anyhow::Result<DreamSkinCommunityCatalog> {
+    let offset = page.checked_mul(PAGE_SIZE).filter(|n| *n < CATALOG_LIMIT)
+        .context("社区页码超出范围")?;
+    let client = community_http_client(Duration::from_secs(30))?;
+    let mut catalog = match fetch_page(&client, offset).await {
+        Ok(mut result) => {
+            result.items.truncate(PAGE_SIZE.min(CATALOG_LIMIT - offset));
+            let mut catalog = normalized_catalog(result.items);
+            catalog.total = result.total.min(CATALOG_LIMIT);
+            catalog
+        }
+        Err(error) => {
+            let mut cached = read_cached_catalog(state_dir).context(error)?;
+            cached.items = cached.items.into_iter().skip(offset).take(PAGE_SIZE).collect();
+            cached.cached = true;
+            append_warning(&mut cached.warning, "社区暂不可用，正在显示本地缓存。".into());
+            cached
+        }
+    };
+    enrich_catalog(state_dir, &mut catalog);
+    Ok(catalog)
+}
+
+pub fn community_page_count(total: usize) -> usize {
+    total.min(CATALOG_LIMIT).div_ceil(PAGE_SIZE).max(1)
+}
+
 pub async fn fetch_community_catalog() -> anyhow::Result<DreamSkinCommunityCatalog> {
     let client = community_http_client(Duration::from_secs(30))?;
     let mut items = Vec::new();
     let mut offset = 0usize;
     loop {
-        let url = format!(
-            "{COMMUNITY_API_ORIGIN}/v1/themes?limit={PAGE_SIZE}&offset={offset}&sort=recent"
-        );
-        let bytes =
-            download_limited(&client, &url, CATALOG_BYTES_LIMIT, "application/json").await?;
-        let page: CommunityPage =
-            serde_json::from_slice(&bytes).context("DreamSkin 社区清单不是有效 JSON")?;
+        let page = fetch_page(&client, offset).await?;
         let page_total = page.total.min(CATALOG_LIMIT);
         let count = page.items.len();
         items.extend(page.items);
@@ -118,11 +146,15 @@ pub async fn fetch_community_catalog() -> anyhow::Result<DreamSkinCommunityCatal
         offset = items.len();
     }
     items.truncate(CATALOG_LIMIT);
+    Ok(normalized_catalog(items))
+}
+
+fn normalized_catalog(items: Vec<DreamSkinCommunityTheme>) -> DreamSkinCommunityCatalog {
     let (items, skipped) = normalize_and_filter_catalog(items);
     let warning = (skipped > 0)
         .then(|| format!("已跳过 {skipped} 个元数据无效的 DreamSkin 社区主题。"))
         .unwrap_or_default();
-    Ok(DreamSkinCommunityCatalog {
+    DreamSkinCommunityCatalog {
         total: items.len(),
         items,
         fetched_at: SystemTime::now()
@@ -133,7 +165,7 @@ pub async fn fetch_community_catalog() -> anyhow::Result<DreamSkinCommunityCatal
         cached: false,
         warning,
         installed_theme_id: String::new(),
-    })
+    }
 }
 
 pub async fn install_community_theme(

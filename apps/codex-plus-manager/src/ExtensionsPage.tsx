@@ -263,7 +263,7 @@ export function EnhanceScreen({
           />
         </CxCard>
       </CxSection>
-      {/* 皮肤的界面已移到 Codex 里（Codex++ → 设置 → 皮肤，见 96-dream-skin-page.js），这里只留恢复默认皮肤。 */}
+      {/* 即使市场加载失败，用户仍可从启动急救恢复默认皮肤。 */}
       <CxSection className="enhance-skin-section" id="enhance-group-skin" title={t("皮肤")}>
         <CxCard>
           <CxRow
@@ -271,7 +271,7 @@ export function EnhanceScreen({
             detail={<span role="status">{tf("当前主题：{0}", [themeName])}</span>}
             icon={<CxStatusIcon tone={skinActive ? "ok" : "off"}><Palette /></CxStatusIcon>}
             title={t("当前皮肤")}
-            tooltip={t("皮肤已移到 Codex 里：打开 Codex 左侧的 Codex++ → 设置 → 皮肤，可以换主题、装社区和市场主题、编辑主题。")}
+            tooltip={t("在「皮肤管理」下载和切换主题。要编辑壁纸和配色，请打开 Codex++ 设置里的「皮肤」。")}
           />
           <CxRow
             detail={t("皮肤让 Codex 显示异常或打不开时使用：关掉皮肤并清掉当前窗口里的皮肤，主题库不受影响；重启 Codex 后完整生效。")}

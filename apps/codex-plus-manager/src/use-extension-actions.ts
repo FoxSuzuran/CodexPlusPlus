@@ -344,7 +344,6 @@ export function useExtensionActions({
       showResultNotice(t("DreamSkin 社区"), result);
       if (!isSuccessStatus(result.status)) return;
       setPendingDreamSkinCommunity("");
-      setRoute("enhance");
       const themeId = result.installedThemeId?.trim();
       if (themeId) {
         const activation = await run(() => call<DreamSkinInstalledThemeActivationResult>(
@@ -356,6 +355,7 @@ export function useExtensionActions({
           if (isSuccessStatus(activation.status) && activation.savedForNextLaunch) setDreamSkinRestartPending(true);
         }
       }
+      setRoute("dreamSkin");
       await refreshSettings(true);
     } finally {
       dreamSkinCommunityInstallingRef.current = false;

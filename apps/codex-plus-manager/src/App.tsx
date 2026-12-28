@@ -131,6 +131,7 @@ import { type ToolsResult, type RemoveEnvConflictsResult, type InstallResult, ty
 
 // 首页和侧栏随主界面加载，会话、网关等页面按需加载。
 const GatewayPage = lazyNamed(() => import("./GatewayPage"), "GatewayPage");
+const DreamSkinPage = lazyNamed(() => import("./DreamSkinPage"), "DreamSkinPage");
 const ProjectSessionPage = lazyNamed(() => import("./ProjectSessionPage"), "ProjectSessionPage");
 const SessionsView = lazyNamed(() => import("./AgentSessions"), "SessionsView");
 const ClaudeProviders = lazyNamed(() => import("./ClaudeProviders"), "ClaudeProviders");
@@ -2500,8 +2501,8 @@ export function App() {
               onCopyQr={(url) => void copyText(url, t("微信登录链接已复制。"))}
             />
           ) : null}
-          {/* 旧的 dreamSkin 路由（皮肤急救）并进了「启动急救」页；navigate 会把它改写成 enhance，这里兜底。 */}
-          {route === "enhance" || route === "dreamSkin" ? (
+          {route === "dreamSkin" ? <DreamSkinPage onRescue={() => void navigate("enhance")} /> : null}
+          {route === "enhance" ? (
             <EnhanceScreen
               dirty={settingsDirty}
               form={settingsForm}

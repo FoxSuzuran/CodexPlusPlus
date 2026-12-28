@@ -22,6 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use base64::Engine;
 use codex_plus_core::dream_skin_market::sample;
 use codex_plus_core::dream_skin_library::{DreamSkinThemeDraft, DreamSkinThemeKind, DreamSkinThemeLibrary};
@@ -59,6 +60,35 @@ fn text_field(payload: &Value, key: &str) -> String {
         .unwrap_or_default()
         .trim()
         .to_string()
+}
+
+/// 启动器只接受主题标识和用户选择的文件内容，不接收路径、任意 URL 或重启命令。
+#[tauri::command]
+pub async fn manager_skin_request(window: tauri::WebviewWindow, payload: Value) -> Result<Value, String> {
+    if window.label() != crate::MAIN_WINDOW_LABEL {
+        return Err("forbidden".into());
+    }
+    manager_request(payload).await.map_err(|error| error.to_string())
+}
+
+async fn manager_request(payload: Value) -> anyhow::Result<Value> {
+    use codex_plus_core::dream_skin_community;
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    match text_field(&payload, "action").as_str() {
+        "community" => {
+            let page = payload["page"].as_u64().and_then(|p| usize::try_from(p).ok()).context("社区页码无效")?;
+            let catalog = dream_skin_community::load_community_page(&state_dir, page).await?;
+            Ok(json!({"status":"ok", "items":catalog.items, "warning":catalog.warning,
+                "pages":dream_skin_community::community_page_count(catalog.total)}))
+        }
+        "installCommunity" => {
+            let theme = dream_skin_community::install_community_theme(&state_dir, &text_field(&payload, "id")).await?;
+            with_overview_async(json!({"status":"ok", "installedThemeId":theme.id, "message":"主题已安装到“我的主题”。"})).await
+        }
+        "overview" | "preview" | "market" | "installMarket" | "installModule" | "installSample"
+        | "activate" | "restore" | "import" | "rename" | "status" => bridge_request(payload).await,
+        _ => anyhow::bail!("不支持的皮肤操作"),
+    }
 }
 
 pub async fn bridge_request(payload: Value) -> anyhow::Result<Value> {
@@ -652,6 +682,15 @@ impl Drop for Upload {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn launcher_skin_commands_exclude_file_paths_and_unrelated_operations() {
+        for action in ["save", "restart", "delete", "uninstallModule", "unknown"] {
+            assert!(super::manager_request(serde_json::json!({"action":action})).await.is_err());
+        }
+        for page in [-1, 11, 999] {
+            assert!(super::manager_request(serde_json::json!({"action":"community","page":page})).await.is_err());
+        }
+    }
     use super::*;
 
     fn media(name: &str, bytes: &[u8]) -> Value {

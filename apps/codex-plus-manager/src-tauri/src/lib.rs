@@ -730,6 +730,7 @@ pub fn run() {
             commands::confirm_pending_dream_skin_community,
             commands::dismiss_pending_dream_skin_community,
             dream_skin_bridge::activate_installed_dream_skin_theme,
+            dream_skin_bridge::manager_skin_request,
             commands::load_ccs_providers,
             commands::import_ccs_providers,
             commands::load_magpie_providers,

@@ -1,0 +1,34 @@
+.skin-library {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-content: start;
+  font-size: var(--fs-body);
+  overflow-wrap: anywhere;
+}
+.skin-library :is(.skin-header, .skin-actions, .skin-tabs) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.skin-library .skin-header { justify-content: space-between; gap: 12px; }
+.skin-library h2 { font-size: var(--fs-title); margin: 3px 0 0; }
+.skin-library small { color: hsl(var(--muted-foreground)); font-size: var(--fs-small); }
+.skin-library .skin-tabs { background: hsl(var(--muted)); padding: 3px; gap: 2px; border-radius: 10px; }
+.skin-tabs button { padding: 6px 10px; border-radius: 8px; color: hsl(var(--muted-foreground)); }
+.skin-tabs button[aria-pressed=true] { background: hsl(var(--background)); color: hsl(var(--foreground)); box-shadow: 0 1px 3px #0001; }
+.skin-tabs button:hover { color: hsl(var(--foreground)); }
+.skin-library input[type=search] { min-width: 0; max-width: 100%; border: 1px solid hsl(var(--border)); border-radius: 8px; padding: 7px 10px; background: transparent; }
+.skin-note { padding: 10px 14px; border-radius: 10px; background: hsl(var(--muted)); }
+.skin-note[role=alert] { color: hsl(var(--destructive)); }
+.skin-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 224px), 1fr)); }
+.skin-grid article { display: flex; flex-direction: column; min-width: 0; overflow: hidden; border-radius: 12px; border: 1px solid hsl(var(--border)); }
+.skin-grid article[data-active=true] { border-color: hsl(var(--primary)); }
+.skin-cover { aspect-ratio: 16 / 9; display: grid; place-items: center; background: hsl(var(--muted)); color: hsl(var(--muted-foreground)); overflow: hidden; }
+.skin-cover img { width: 100%; height: 100%; object-fit: cover; min-height: 0; }
+.skin-info { display: flex; flex-direction: column; flex: 1; gap: 4px; padding: 12px; }
+.skin-info strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.skin-info .skin-actions { margin-top: auto; padding-top: 8px; }

@@ -11,16 +11,16 @@ it("旧路由 id 换成现在的页面，其余原样返回", () => {
   assert.equal(resolveRouteAlias("about"), "settings");
   assert.equal(resolveRouteAlias("relayEnvironment"), "relay");
   assert.equal(resolveRouteAlias("recommendations"), "home");
-  assert.equal(resolveRouteAlias("dreamSkin"), "enhance");
+  assert.equal(resolveRouteAlias("dreamSkin"), "dreamSkin");
   assert.equal(resolveRouteAlias("sessions"), "sessions");
   assert.equal(isRouteAlias("toString"), false, "原型上的键不算旧 id");
 });
 
-it("别名目标都是现有路由，旧 id 不再是路由表里的页面（dreamSkin 由增强页兜底保留）", () => {
+it("别名目标都是现有路由，旧 id 不再是路由表里的页面", () => {
   const routeIds = new Set([...app.matchAll(/^\s*\{ id: "([A-Za-z]+)",/gm)].map((match) => match[1]));
   for (const [alias, target] of Object.entries(ROUTE_ALIASES)) {
     assert.ok(routeIds.has(target), `${alias} → ${target} 不是路由`);
-    if (alias !== "dreamSkin") assert.ok(!routeIds.has(alias), `${alias} 不该再是单独的路由`);
+    assert.ok(!routeIds.has(alias), `${alias} 不该再是单独的路由`);
   }
 });
 

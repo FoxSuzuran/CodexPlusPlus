@@ -988,6 +988,11 @@ fn archived_rollout_and_native_paging_are_deleted_and_restored_without_scanned_c
             [archived.to_str().unwrap()],
         )
         .unwrap();
+    let sibling = home.join("sessions").join("rollout-t.jsonl.zst");
+    cache.execute(
+        "INSERT INTO files VALUES(?1,'stamp','keep')",
+        [sibling.to_str().unwrap()],
+    ).unwrap();
     let res = adapter.delete_local(&session());
     assert_eq!(res.status, DeleteStatus::LocalDeleted, "{}", res.message);
     assert!(!archived.exists());
@@ -1003,9 +1008,13 @@ fn archived_rollout_and_native_paging_are_deleted_and_restored_without_scanned_c
     );
     assert_eq!(
         cache
-            .query_row("SELECT count(*) FROM files", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM files WHERE candidates='private'", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         0
+    );
+    assert_eq!(
+        cache.query_row("SELECT path FROM files", [], |r| r.get::<_, String>(0)).unwrap(),
+        sibling.to_string_lossy()
     );
     let undo = adapter.undo(res.undo_token.as_deref().unwrap());
     assert_eq!(undo.status, DeleteStatus::Undone, "{}", undo.message);

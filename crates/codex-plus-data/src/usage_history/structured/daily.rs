@@ -86,7 +86,7 @@ impl DailyCache {
             let state = index.files.entry(path.clone()).or_default();
             state.bytes_read = 0;
             budget.replace(Usage::of(state), Usage::default());
-            let complete = state.read_with_budget(path, cutoff, &mut budget)?;
+            let (complete, _) = state.read_source_batch(path, cutoff, &mut budget)?;
             bytes += state.bytes_read;
             park_plain_reader(state, path);
             budget.replace(Usage::default(), Usage::of(state));

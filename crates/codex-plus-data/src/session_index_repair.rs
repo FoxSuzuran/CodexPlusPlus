@@ -959,6 +959,30 @@ pub(crate) fn forget_thread(home: &Path, id: &str, files: &[Value]) -> anyhow::R
     cache.busy_timeout(Duration::from_secs(2))?;
     let tx = cache.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if crate::storage::has_table(&tx, "files")? {
+        // Windows 枚举归档目录会返回反斜杠，旧缓存的键可能混用两种分隔符。
+        // 只比较缓存键，保留原始键执行删除，不访问已移走的正文。
+        #[cfg(windows)]
+        {
+            let targets: std::collections::HashSet<&Path> = files.iter()
+                .filter_map(|file| file["path"].as_str().map(Path::new))
+                .collect();
+            if !targets.is_empty() {
+                let mut stmt = tx.prepare("SELECT path FROM files")?;
+                let mut keys = Vec::new();
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let key = row.get_ref(0)?.as_str()?;
+                    if targets.contains(Path::new(key)) {
+                        keys.push(key.to_owned());
+                    }
+                }
+                drop(rows);
+                for key in keys {
+                    tx.execute("DELETE FROM files WHERE path = ?1", [key])?;
+                }
+            }
+        }
+        #[cfg(not(windows))]
         for path in files.iter().filter_map(|file| file["path"].as_str()) {
             tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
         }

@@ -6000,7 +6000,7 @@ fn sync_rebuild_uses_real_archived_file_and_ignores_other_hosts_and_independent_
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
         )
         .unwrap();
-    assert_eq!(row, (archived.to_string_lossy().into_owned(), 1));
+    assert_eq!((Path::new(&row.0), row.1), (archived.as_path(), 1));
     assert_eq!(
         state
             .query_row(

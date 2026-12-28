@@ -16,6 +16,12 @@
     :is([data-app-shell-surface-backing], [data-app-shell-page-header].bg-surface) {
     background: transparent !important;
   }
+  /* 26.1218 把主栏底色移到 ::before。保留 body 上随主题和透明度变化的单层遮罩。 */
+  html[data-dream-skin="active"][data-dream-art-wide="true"]:is(
+    [data-dream-task-mode="ambient"], [data-dream-task-mode="full"], [data-dream-task-mode="banner"]
+  ) [data-app-shell-surface-backing]::before {
+    background: transparent !important;
+  }
   /* Codex 26.1117 会话页顶部与 header 相交处的白色渐变蒙层，宽图模式下清除（#3228）。 */
   html[data-dream-skin="active"][data-dream-art-wide="true"]
     :is([data-app-shell-frame], main:is(.main-surface, [data-app-shell-main-surface], [class*="_MainContentSurface_"]))

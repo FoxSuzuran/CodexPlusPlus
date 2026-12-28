@@ -17,6 +17,25 @@
 .skin-library .skin-header { justify-content: space-between; gap: 12px; }
 .skin-library h2 { font-size: var(--fs-title); margin: 3px 0 0; }
 .skin-library small { color: hsl(var(--muted-foreground)); font-size: var(--fs-small); }
+.skin-library .skin-transparency {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 12px 14px;
+  border-radius: var(--cx-radius);
+  background: hsl(var(--card));
+}
+.skin-transparency label { font-weight: 500; }
+.skin-transparency input[type=range] { flex: 1 1 120px; min-width: 80px; accent-color: hsl(var(--primary)); cursor: pointer; }
+.skin-transparency output { min-width: 4em; font-variant-numeric: tabular-nums; text-align: center; }
+.skin-transparency small { flex: 1 0 100%; }
+.skin-library .skin-filters { max-width: 100%; }
+.skin-library .skin-filters .app-select { width: 122px; max-width: 100%; }
+.skin-library .skin-filters input[type=search] { width: 170px; flex: 1 1 140px; }
+.skin-library .skin-stats, .skin-stats span { display: flex; align-items: center; gap: 4px; }
+.skin-library .skin-stats { flex-wrap: wrap; column-gap: 10px; margin-top: 3px; font-variant-numeric: tabular-nums; }
+.skin-stats svg { flex: none; }
 .skin-library .skin-tabs { background: hsl(var(--muted)); padding: 3px; gap: 2px; border-radius: 10px; }
 .skin-tabs button { padding: 6px 10px; border-radius: 8px; color: hsl(var(--muted-foreground)); }
 .skin-tabs button[aria-pressed=true] { background: hsl(var(--background)); color: hsl(var(--foreground)); box-shadow: 0 1px 3px #0001; }

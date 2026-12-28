@@ -179,6 +179,7 @@ test("conversation targets resolve from the rebuilt DOM and restore replaced ele
     conversationViewFindContentEl: () => replacement,
     conversationViewFindComposerEl: () => composer,
     conversationViewScrollContainer: () => host,
+    conversationViewLayoutHost: (node: typeof composer | null) => node?.parentElement,
     conversationViewRestoreElement: (node: unknown) => restored.push(node),
     conversationViewObserveIfNeeded: (node: unknown) => { if (node) observed.push(node); },
     document: { documentElement: {}, body: {} },

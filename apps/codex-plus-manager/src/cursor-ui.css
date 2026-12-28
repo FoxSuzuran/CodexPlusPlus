@@ -263,6 +263,8 @@
 }
 
 :root .shell .cx-side-search-button {
+  gap: 6px;
+  padding-inline: 8px;
   cursor: pointer;
 }
 
@@ -280,6 +282,10 @@
 
 :root .shell .cx-side-search span {
   flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   text-align: left;
 }
 
@@ -300,6 +306,8 @@
 }
 
 :root .shell .cx-side-search kbd {
+  flex: none;
+  white-space: nowrap;
   padding: 1px 5px;
   border: 1px solid hsl(var(--border));
   border-radius: var(--radius-xs);

@@ -97,7 +97,11 @@ async function run() {
       };
       for (const [key, value] of Object.entries(values)) runtime = runtime.replaceAll(key, () => JSON.stringify(value));
       await page.setContent(`
-        <style>#backdrop {background:rgb(12,34,56)}</style>
+        <style>#backdrop {background:rgb(12,34,56)}
+          @layer properties, theme, base, components, utilities;
+          @layer components { [data-app-shell-surface-backing]::before { content:""; background:rgba(240,255,241,.7) !important } }
+        </style>
+        <div data-app-shell-surface-backing></div>
         <aside class="app-shell-left-panel"><button aria-label="切换模式">Codex</button></aside>
         <header class="app-header-tint"></header>
         <main data-app-shell-main-surface>
@@ -117,6 +121,13 @@ async function run() {
         ({id, marker, expected}) => document.getElementById(id).hasAttribute(marker) === expected,
         {id, marker, expected});
       await marked("footer", timelineMarker, true);
+      for (const mode of ["ambient", "banner", "full"]) {
+        const background = await page.evaluate(mode => {
+          document.documentElement.dataset.dreamTaskMode = mode;
+          return getComputedStyle(document.querySelector("[data-app-shell-surface-backing]"), "::before").backgroundColor;
+        }, mode);
+        assert.equal(background, "rgba(0, 0, 0, 0)", `duplicate backing in ${mode}`);
+      }
       assert.equal(await page.$eval('button[aria-label="切换模式"]', n =>
         getComputedStyle(n, "::after").content), "none", "mode switch should not paint a decoration");
       assert.equal(await page.$eval("#decoy", n => n.hasAttribute("data-dream-has-timeline-composer")), false);

@@ -26,7 +26,8 @@ const result = buildSync({
     await page.setContent('<style>*{box-sizing:border-box}body{margin:10px}</style><div id="root"></div>');
     await page.evaluate(() => {
       const item = { name: "山水", id: "mountain", key: "stored:mountain" };
-      const local = {status: "ok", moduleInstalled: true, enhancementsEnabled: true, themes: []};
+      const local = {status: "ok", moduleInstalled: true, enhancementsEnabled: true, themes: [],
+        transparencySupported: true, userTransparency: null};
       window.requests = [];
       window.__TAURI_INTERNALS__ = { invoke: async (command, {payload}) => {
         if (command !== "manager_skin_request") throw Error(command);
@@ -36,8 +37,13 @@ const result = buildSync({
           case "market": return new Promise(resolve => {
             window.finishMarket = () => resolve({status: "ok", themes: [{id: "late", name: "旧响应"}]});
           });
-          case "community": return {status: "ok", pages: 2, items: payload.page ? [item] :
-            Array.from({length: 15}, (_, i) => ({name: "a".repeat(100) + i, id: String(i)}))};
+          case "community": return {status: "ok", pages: 2, total: 49, items: payload.page ? [item] :
+            Array.from({length: 15}, (_, i) => ({name: "a".repeat(100) + i, id: String(i),
+              downloadCount: 0, favoriteCount: 12, packageBytes: 128 * 1024}))};
+          case "transparency": {
+            local.userTransparency = payload.value;
+            return {...local, status: payload.value === 0 ? "pending_restart" : "ok"};
+          }
           case "installCommunity": return new Promise(resolve => {
             window.finishInstall = () => resolve({...local, themes: [item]});
           });
@@ -63,6 +69,33 @@ const result = buildSync({
     }
     await click("下一页");
     await page.getByText("山水", {exact:true}).waitFor({timeout:5000});
+    const sort = page.getByRole("combobox",{name:"社区排序"});
+    await sort.click();
+    await page.getByRole("option",{name:"下载量最高"}).click();
+    await page.getByText("0 次下载",{exact:true}).first().waitFor({timeout:5000});
+    assert.equal(await page.getByText("12 收藏",{exact:true}).count(),12);
+    assert.equal(await page.getByText("128 KiB",{exact:true}).count(),12);
+    await sort.click();
+    await page.getByRole("option",{name:"收藏量最高"}).click();
+    await click("下一页");
+    assert.deepEqual(await page.evaluate(()=>window.requests.slice(-3)),[
+      {action:"community",sort:"popular",page:0},
+      {action:"community",sort:"favorites",page:0},
+      {action:"community",sort:"favorites",page:1},
+    ]);
+    const slider = page.getByRole("slider");
+    for (const value of [0, 65, 100]) {
+      await slider.fill(String(value));
+      await click("应用透明度");
+      assert.equal(await page.locator("output").innerText(),`${value}%`);
+      assert.equal(await page.getByRole("button",{name:"应用透明度"}).isDisabled(),true);
+      if (value === 0) assert.match(await page.locator(".skin-note").innerText(), /重启/);
+    }
+    await click("跟随主题");
+    assert.deepEqual(await page.evaluate(()=>window.requests.slice(-4)),[0,65,100,null].map(value=>({action:"transparency",value})));
+    assert.equal(await page.locator("output").innerText(),"跟随主题");
+    assert.equal(await sort.innerText(),"收藏量最高");
+    assert.equal(await page.getByText("2 / 2",{exact:true}).isVisible(),true);
     await click("下载安装");
     assert.equal(await page.getByText("下载安装", {exact:true}).isDisabled(), true);
     await page.evaluate(() => window.finishInstall());
@@ -72,7 +105,7 @@ const result = buildSync({
       {action:"installCommunity", id:"mountain"}, {action:"activate", key:"stored:mountain"},
     ]);
     assert.deepEqual(errors, []);
-    console.log("PASS launcher skins: stale responses, pagination, 300/520/1140px, install lock and separate activation");
+    console.log("PASS launcher skins: stale responses, sort across pages, counts, transparency/reset, 300/520/1140px, install lock and separate activation");
   } finally {
     await browser.close();
   }

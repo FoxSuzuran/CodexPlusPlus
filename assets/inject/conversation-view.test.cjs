@@ -9,7 +9,7 @@ assert.ok(start >= 0 && end > start);
 const source = renderer.slice(start, end);
 const restoreStart = renderer.indexOf("  function conversationViewRememberOriginals(");
 const restoreEnd = renderer.indexOf("  function conversationViewResetOwnOffset(", restoreStart);
-const resolveStart = renderer.indexOf("  function conversationViewObserveIfNeeded(");
+const resolveStart = renderer.indexOf("  function conversationViewLayoutHost(");
 const resolveEnd = renderer.indexOf("  function conversationViewAlignNow(", resolveStart);
 assert.ok(restoreStart >= 0 && restoreEnd > restoreStart && resolveStart >= 0 && resolveEnd > resolveStart);
 const contentClasses = "mx-auto w-full max-w-(--thread-content-max-width) px-toolbar relative flex shrink-0 flex-col pb-8";

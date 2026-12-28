@@ -15,6 +15,8 @@ pub const COMMUNITY_STUDIO_URL: &str = "https://dreamskin.cc/studio";
 const CACHE_FILE: &str = "dream-skin/community/catalog.json";
 const PENDING_LINK_FILE: &str = "dream-skin/community/pending-apply.json";
 const PAGE_SIZE: usize = 48;
+// 在线分页只请求一页，不能用整库下载的 500 条预算截断后续页。
+const PAGE_LIMIT: usize = 1000;
 const CATALOG_LIMIT: usize = 500;
 const CATALOG_BYTES_LIMIT: usize = 1024 * 1024;
 const METADATA_BYTES_LIMIT: usize = 65_536;
@@ -45,6 +47,8 @@ pub struct DreamSkinCommunityTheme {
     pub display_meta: serde_json::Value,
     #[serde(default)]
     pub download_count: usize,
+    #[serde(default)]
+    pub favorite_count: Option<usize>,
     pub id: String,
     pub license: String,
     pub name: String,
@@ -97,29 +101,67 @@ pub async fn load_community_catalog(state_dir: &Path) -> anyhow::Result<DreamSki
     }
 }
 
-async fn fetch_page(client: &reqwest::Client, offset: usize) -> anyhow::Result<CommunityPage> {
-    let url = format!("{COMMUNITY_API_ORIGIN}/v1/themes?limit={PAGE_SIZE}&offset={offset}&sort=recent");
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommunitySort {
+    Recent,
+    Popular,
+    Favorites,
+}
+
+impl CommunitySort {
+    fn query(self) -> &'static str {
+        match self {
+            Self::Recent => "recent",
+            Self::Popular => "popular",
+            Self::Favorites => "favorites",
+        }
+    }
+
+    fn sort_cache(self, items: &mut [DreamSkinCommunityTheme]) {
+        use std::cmp::Reverse;
+        match self {
+            Self::Recent => {}
+            Self::Popular => items.sort_by_key(|theme| Reverse(theme.download_count)),
+            Self::Favorites => items.sort_by_key(|theme| Reverse(theme.favorite_count)),
+        }
+    }
+}
+
+async fn fetch_page(client: &reqwest::Client, offset: usize, sort: CommunitySort) -> anyhow::Result<CommunityPage> {
+    let url = format!("{COMMUNITY_API_ORIGIN}/v1/themes?limit={PAGE_SIZE}&offset={offset}&sort={}", sort.query());
     let bytes = download_limited(client, &url, CATALOG_BYTES_LIMIT, "application/json").await?;
     serde_json::from_slice(&bytes).context("DreamSkin 社区清单不是有效 JSON")
 }
 
 /// 启动器只读取用户翻到的页，避免首屏等待整个社区目录。
 pub async fn load_community_page(state_dir: &Path, page: usize) -> anyhow::Result<DreamSkinCommunityCatalog> {
-    let offset = page.checked_mul(PAGE_SIZE).filter(|n| *n < CATALOG_LIMIT)
-        .context("社区页码超出范围")?;
+    load_sorted_community_page(state_dir, page, CommunitySort::Recent).await
+}
+
+pub async fn load_sorted_community_page(
+    state_dir: &Path,
+    page: usize,
+    sort: CommunitySort,
+) -> anyhow::Result<DreamSkinCommunityCatalog> {
+    anyhow::ensure!(page < PAGE_LIMIT, "社区页码超出范围");
+    let offset = page * PAGE_SIZE;
     let client = community_http_client(Duration::from_secs(30))?;
-    let mut catalog = match fetch_page(&client, offset).await {
+    let mut catalog = match fetch_page(&client, offset, sort).await {
         Ok(mut result) => {
-            result.items.truncate(PAGE_SIZE.min(CATALOG_LIMIT - offset));
+            anyhow::ensure!(page < community_page_count(result.total), "社区页码超出范围，请刷新后重试");
+            result.items.truncate(PAGE_SIZE);
             let mut catalog = normalized_catalog(result.items);
-            catalog.total = result.total.min(CATALOG_LIMIT);
+            catalog.total = result.total;
             catalog
         }
         Err(error) => {
             let mut cached = read_cached_catalog(state_dir).context(error)?;
+            anyhow::ensure!(offset < cached.total, "社区暂不可用，缓存不包含这一页");
+            sort.sort_cache(&mut cached.items);
             cached.items = cached.items.into_iter().skip(offset).take(PAGE_SIZE).collect();
             cached.cached = true;
-            append_warning(&mut cached.warning, "社区暂不可用，正在显示本地缓存。".into());
+            append_warning(&mut cached.warning, format!("社区暂不可用，仅对本地缓存的 {} 个主题排序。", cached.total));
             cached
         }
     };
@@ -128,7 +170,7 @@ pub async fn load_community_page(state_dir: &Path, page: usize) -> anyhow::Resul
 }
 
 pub fn community_page_count(total: usize) -> usize {
-    total.min(CATALOG_LIMIT).div_ceil(PAGE_SIZE).max(1)
+    total.div_ceil(PAGE_SIZE).clamp(1, PAGE_LIMIT)
 }
 
 pub async fn fetch_community_catalog() -> anyhow::Result<DreamSkinCommunityCatalog> {
@@ -136,7 +178,7 @@ pub async fn fetch_community_catalog() -> anyhow::Result<DreamSkinCommunityCatal
     let mut items = Vec::new();
     let mut offset = 0usize;
     loop {
-        let page = fetch_page(&client, offset).await?;
+        let page = fetch_page(&client, offset, CommunitySort::Recent).await?;
         let page_total = page.total.min(CATALOG_LIMIT);
         let count = page.items.len();
         items.extend(page.items);
@@ -518,6 +560,7 @@ mod tests {
             author_user_id: String::new(),
             display_meta: serde_json::Value::Null,
             download_count: 0,
+            favorite_count: None,
             id: id.to_string(),
             license: "MIT".to_string(),
             name: "Theme Name".to_string(),
@@ -533,6 +576,22 @@ mod tests {
             installed_version: String::new(),
             update_available: false,
         }
+    }
+
+    #[test]
+    fn launcher_sorts_the_full_cache_before_slicing_and_preserves_unknown_counts() {
+        assert_eq!(community_page_count(1042), 22);
+        assert_eq!(community_page_count(0), 1);
+        let mut themes = vec![valid_theme("one"), valid_theme("two"), valid_theme("three")];
+        themes[1].download_count = 3;
+        themes[1].favorite_count = Some(0);
+        themes[2].favorite_count = Some(12);
+        CommunitySort::Popular.sort_cache(&mut themes);
+        assert_eq!(themes[0].id, "two");
+        CommunitySort::Favorites.sort_cache(&mut themes);
+        assert_eq!(themes[0].id, "three");
+        assert_eq!(themes[1].favorite_count, Some(0));
+        assert_eq!(themes[2].favorite_count, None);
     }
 
     #[test]

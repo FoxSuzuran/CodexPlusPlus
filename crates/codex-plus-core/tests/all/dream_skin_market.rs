@@ -26,6 +26,29 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[tokio::test]
+#[ignore = "requires the live DreamSkin community"]
+async fn community_orders_downloads_and_favorites_before_paging() {
+    use codex_plus_core::dream_skin_community::{CommunitySort, load_sorted_community_page};
+
+    let state = tempdir().unwrap();
+    for sort in [CommunitySort::Popular, CommunitySort::Favorites] {
+        let page = load_sorted_community_page(state.path(), 0, sort).await.unwrap();
+        assert!(!page.cached && page.items.len() > 1);
+        let counts = page.items.iter().map(|theme| match sort {
+            CommunitySort::Popular => theme.download_count,
+            CommunitySort::Favorites => theme.favorite_count.unwrap(),
+            CommunitySort::Recent => unreachable!(),
+        }).collect::<Vec<_>>();
+        assert!(counts[0] > 0 && counts.windows(2).all(|pair| pair[0] >= pair[1]));
+        if page.total > 528 {
+            let later = load_sorted_community_page(state.path(), 11, sort).await.unwrap();
+            assert!(!later.items.is_empty());
+            assert_ne!(page.items[0].id, later.items[0].id);
+        }
+    }
+}
+
 fn market_theme(config: &[u8], image: &[u8]) -> DreamSkinMarketTheme {
     DreamSkinMarketTheme {
         id: "market-demo".to_string(),

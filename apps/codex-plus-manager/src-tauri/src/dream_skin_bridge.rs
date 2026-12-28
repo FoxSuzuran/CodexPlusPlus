@@ -77,8 +77,12 @@ async fn manager_request(payload: Value) -> anyhow::Result<Value> {
     match text_field(&payload, "action").as_str() {
         "community" => {
             let page = payload["page"].as_u64().and_then(|p| usize::try_from(p).ok()).context("社区页码无效")?;
-            let catalog = dream_skin_community::load_community_page(&state_dir, page).await?;
-            Ok(json!({"status":"ok", "items":catalog.items, "warning":catalog.warning,
+            let sort = match payload.get("sort") {
+                None => dream_skin_community::CommunitySort::Recent,
+                Some(value) => serde_json::from_value(value.clone()).context("社区排序方式无效")?,
+            };
+            let catalog = dream_skin_community::load_sorted_community_page(&state_dir, page, sort).await?;
+            Ok(json!({"status":"ok", "items":catalog.items, "warning":catalog.warning, "total":catalog.total,
                 "pages":dream_skin_community::community_page_count(catalog.total)}))
         }
         "installCommunity" => {
@@ -86,7 +90,7 @@ async fn manager_request(payload: Value) -> anyhow::Result<Value> {
             with_overview_async(json!({"status":"ok", "installedThemeId":theme.id, "message":"主题已安装到“我的主题”。"})).await
         }
         "overview" | "preview" | "market" | "installMarket" | "installModule" | "installSample"
-        | "activate" | "restore" | "import" | "rename" | "status" => bridge_request(payload).await,
+        | "activate" | "restore" | "import" | "rename" | "status" | "transparency" => bridge_request(payload).await,
         _ => anyhow::bail!("不支持的皮肤操作"),
     }
 }
@@ -687,9 +691,14 @@ mod tests {
         for action in ["save", "restart", "delete", "uninstallModule", "unknown"] {
             assert!(super::manager_request(serde_json::json!({"action":action})).await.is_err());
         }
-        for page in [-1, 11, 999] {
+        for page in [-1, 1000] {
             assert!(super::manager_request(serde_json::json!({"action":"community","page":page})).await.is_err());
         }
+        for sort in ["downloads", "recent&limit=500", ""] {
+            assert!(super::manager_request(serde_json::json!({"action":"community","page":0,"sort":sort})).await.is_err());
+        }
+        let bad = super::manager_request(serde_json::json!({"action":"transparency","value":"invalid"})).await.unwrap_err();
+        assert_eq!(bad.to_string(), transparency_patch_value(Some(&json!("invalid"))).unwrap_err().to_string());
     }
     use super::*;
 

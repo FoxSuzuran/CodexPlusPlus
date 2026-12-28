@@ -106,6 +106,39 @@ async function main() {
         if (width === 1600) assert.ok(Math.abs((rect.left + rect.right) / 2 - width / 2) <= 0.5);
       }
     }
+    // 26.1218 的 footer 内新增 display:contents。它没有宽度，不能作为居中边界。
+    await page.evaluate(() => {
+      const scroll = document.querySelector(".thread-scroll-container");
+      const footer = document.createElement("div");
+      footer.setAttribute("data-thread-scroll-footer", "");
+      const column = document.createElement("div");
+      column.className = "thread-composer-column";
+      column.style.display = "contents";
+      column.append(document.querySelector(".composer"));
+      footer.append(column);
+      scroll.append(footer);
+      document.querySelector("main").style.marginLeft = "340px";
+      scroll.firstElementChild.style.paddingInline = "16px";
+      column.firstElementChild.setAttribute("data-thread-composer-backdrop", "");
+    });
+    for (const [width, sidebar, inset] of [[1781,340,0], [1781,340,130], [1180,340,0], [1600,0,0], [1781,340,0]]) {
+      await page.setViewportSize({width, height:900});
+      const boxes = await page.evaluate(([sidebar, inset]) => {
+        document.querySelector("main").style.marginLeft = `${sidebar}px`;
+        document.querySelector("[data-thread-scroll-footer]").style.marginInline = `${inset}px`;
+        alignConversation();
+        const nodes = [document.querySelector("[data-thread-user-message-navigation-content]"), document.querySelector(".composer")];
+        const before = nodes.map(el => el.getAttribute("style"));
+        for (let n = 0; n < 12; n++) alignConversation();
+        return nodes.map((el, i) => {
+          const {x, width} = el.getBoundingClientRect();
+          return {x, width, stable: before[i] === el.getAttribute("style")};
+        });
+      }, [sidebar, inset]);
+      assert.ok(boxes.every(b => b.stable && b.x >= sidebar - .5 && b.x + b.width <= width + .5));
+      assert.ok(Math.abs(boxes[0].x - boxes[1].x) < .51 && boxes[0].width === boxes[1].width, JSON.stringify(boxes));
+      console.log("thread geometry", width, sidebar, inset, boxes);
+    }
     await page.evaluate(() => cleanupConversation());
     assert.deepEqual(errors, []);
     console.log("PASS conversation actual geometry, resize, stable writes and cleanup");

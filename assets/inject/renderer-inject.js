@@ -48794,15 +48794,22 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     if (el.style.marginRight !== "auto") el.style.marginRight = "auto";
   }
 
+  function conversationViewLayoutHost(el) {
+    // thread-composer-column 在新版中是 display:contents，本身没有布局盒。
+    let host = el?.parentElement;
+    while (host && getComputedStyle(host).display === "contents") host = host.parentElement;
+    return host;
+  }
+
   function conversationViewSessionRectFor(el) {
-    return el?.parentElement?.getBoundingClientRect() || null;
+    return conversationViewLayoutHost(el)?.getBoundingClientRect() || null;
   }
 
   // 容器可用宽度：取宿主节点的内容盒宽（rect.width 含内边距，减掉左右 padding 才是可用空间）。
   // 拿不到几何（离屏、display:none、父节点缺失）时返回 0，由 effectiveWidth 回落设置上限。
   function conversationViewAvailableWidth(el) {
-    const host = el?.parentElement;
-    const rect = conversationViewSessionRectFor(el);
+    const host = conversationViewLayoutHost(el);
+    const rect = host?.getBoundingClientRect();
     if (!host || !rect || !(rect.width > 0)) return 0;
     let inlinePadding = conversationViewSideInset * 2;
     try {
@@ -48842,7 +48849,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       document.documentElement,
       document.body,
       conversationViewScrollContainer(),
-      conversationViewState.composerEl?.parentElement,
+      conversationViewLayoutHost(conversationViewState.composerEl),
     ].filter((el) => el && el !== conversationViewState.contentEl && el !== conversationViewState.composerEl));
     for (const el of conversationViewState.observed) {
       if (hosts.has(el)) continue;
@@ -48876,27 +48883,25 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       conversationViewResetOwnTransform(el);
     });
     const htmlCenter = conversationViewHtmlCenter();
-    targets.forEach((el) => {
-      // 首页欢迎区按内容 pane 居中，输入框沿用同一轴线。
-      if (el === conversationViewState.composerEl && (el.closest?.('[data-composer-placement="home"]')
-          || el.querySelector?.('[data-composer-placement="home"]'))) {
-        conversationViewResetOwnOffset(el);
-        return;
-      }
-      const nativeRect = el.getBoundingClientRect();
-      const bounds = conversationViewSessionRectFor(el);
-      if (!conversationViewHasRoomForHtmlCenterAt(nativeRect, bounds, htmlCenter)) {
-        conversationViewResetOwnOffset(el);
-        return;
-      }
-      const targetLeft = htmlCenter - nativeRect.width / 2;
-      const delta = targetLeft - nativeRect.left;
-      if (Math.abs(delta) > 0.5) {
-        // rect 已包含当前 left；累计差值，避免每帧复位再写回造成样式抖动。
-        const currentLeft = Number.parseFloat(getComputedStyle(el).left) || 0;
-        const nextLeft = `${(currentLeft + delta).toFixed(2)}px`;
-        if (el.style.left !== nextLeft) el.style.left = nextLeft;
-      }
+    const composer = conversationViewState.composerEl;
+    const home = composer?.closest?.('[data-composer-placement="home"]')
+      || composer?.querySelector?.('[data-composer-placement="home"]');
+    // 正文和输入框共用一条轴线。任一侧放不下时一起退回原生栏内居中。
+    const offsets = targets.map((el) => {
+      if (home) return null;
+      const rect = el.getBoundingClientRect();
+      if (!conversationViewHasRoomForHtmlCenterAt(rect, conversationViewSessionRectFor(el), htmlCenter)) return null;
+      const delta = htmlCenter - rect.width / 2 - rect.left;
+      if (Math.abs(delta) <= 0.5) return el.style.left;
+      const currentLeft = Number.parseFloat(getComputedStyle(el).left) || 0;
+      return `${(currentLeft + delta).toFixed(2)}px`;
+    });
+    if (offsets.includes(null)) {
+      targets.forEach(conversationViewResetOwnOffset);
+      return;
+    }
+    targets.forEach((el, index) => {
+      if (el.style.left !== offsets[index]) el.style.left = offsets[index];
     });
   }
 

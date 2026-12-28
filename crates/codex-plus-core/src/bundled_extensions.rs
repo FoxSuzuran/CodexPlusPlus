@@ -3,7 +3,7 @@
 //! 包的文件嵌在程序里，第一次用到用户脚本管理器时写到配置目录的 `bundled_extensions/` 下（内容没变不重写），
 //! 之后和别的拓展包一样被扫描、启停、热重载。用户不能删，可以停用。
 //!
-//! 目前有五个，都是原来的内置功能整体改成的拓展，页面逻辑只用公开拓展接口：
+//! 页面逻辑只用公开拓展接口。
 //! - 「Agent 桌宠」（`agent-pet`）：图片桌宠 + 大肥鱼；Codex++ 核心只留数据服务（图片 / 音效下载、大肥鱼的余额、用量与图库）。
 //! - 「打字特效」（`typing-effects`）：纯页面功能，不用任何后端路由。
 //! - 「背景图」（`image-overlay`）：核心只留读图路由 `/image-overlay/image`（只读本拓展配置里的那张本机图片）。
@@ -11,6 +11,7 @@
 //!   解码速度走 `/request-log/recent`，完成消息角标在进入会话时读
 //!   `/thread-usage-history`；这些路由都走拓展白名单且只读。
 //! - 「请求状态条」（`proxy-request-status`）：取数走拓展白名单里的只读路由 `/proxy-status`。
+//! - 「原生图片路由」（`native-image-route`）：默认关闭，仅包含后台策略。
 use std::path::Path;
 
 use anyhow::Context;
@@ -18,6 +19,7 @@ use serde_json::{Map, Value, json};
 
 /// 官方拓展包的来源名，也是脚本 key 的前缀。
 pub const BUNDLED_SOURCE: &str = "bundled";
+pub const NATIVE_IMAGE_ROUTE_KEY: &str = "bundled:native-image-route";
 /// Agent 桌宠拓展包的目录名与脚本 key。
 pub const AGENT_PET_DIR: &str = "agent-pet";
 pub const AGENT_PET_KEY: &str = "bundled:agent-pet";
@@ -147,12 +149,20 @@ pub fn proxy_request_status_files() -> Vec<(&'static str, Vec<u8>)> {
 }
 
 type PackageFiles = Vec<(&'static str, Vec<u8>)>;
+fn native_image_route_files() -> PackageFiles {
+    vec![
+        ("codexpp.json", include_bytes!("../../../assets/extensions/native-image-route/codexpp.json").to_vec()),
+        ("backend/policy.mjs", include_bytes!("../../../assets/extensions/native-image-route/backend/policy.mjs").to_vec()),
+    ]
+}
+
 const BUNDLED_PACKAGES: &[(&str, fn() -> PackageFiles)] = &[
     (AGENT_PET_DIR, agent_pet_files),
     (TYPING_EFFECTS_DIR, typing_effects_files),
     (IMAGE_OVERLAY_DIR, image_overlay_files),
     (USAGE_STATUSLINE_DIR, usage_statusline_files),
     (PROXY_REQUEST_STATUS_DIR, proxy_request_status_files),
+    ("native-image-route", native_image_route_files),
 ];
 
 /// 全部官方拓展包：(目录名, 包内文件)。
@@ -182,7 +192,11 @@ pub(crate) fn ensure_materialized(directory: &Path) {
 
 fn materialize_pending(directory: &Path, installed: &mut std::collections::BTreeSet<&'static str>) -> anyhow::Result<()> {
     // 运行途中清掉目录或移走包时，下一次扫描也能重新补齐。
-    installed.retain(|name| directory.join(name).join("codexpp.json").is_file());
+    installed.retain(|name| {
+        let root = directory.join(name);
+        root.join("codexpp.json").is_file()
+            && (*name != "native-image-route" || root.join("backend/policy.mjs").is_file())
+    });
     if installed.len() == BUNDLED_PACKAGES.len() {
         return Ok(());
     }

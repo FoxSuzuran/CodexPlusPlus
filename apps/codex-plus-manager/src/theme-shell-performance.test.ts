@@ -12,14 +12,18 @@ for (const platform of ["windows"]) {
       await asset("dream-skin-native-shell-compat.css"),
       await asset("dream-skin-community-compat.css"),
     ].join("\n");
-    const start = renderer.indexOf("  const CSS_PREDICATES =");
+    const start = renderer.indexOf("  const liveAppearancePredicates =");
     const end = renderer.indexOf("  const ART =", start);
     assert.ok(start >= 0 && end > start);
     const compile = new Function("cssText", `${renderer.slice(start, end)}\nreturn cssText;`);
     const compiled = compile(css);
     // 不仅检查新规则：防止添加样式后遗漏预计算表，重新引入常驻依赖。
-    assert.doesNotMatch(compiled.replace(/\/\*[\s\S]*?\*\//g, "")
-      .replaceAll("[data-app-shell-main-content-top-fade]:not(:has(*))", ""), /:has\(/);
+    const remaining = compiled.replace(/\/\*[\s\S]*?\*\//g, "")
+      .replaceAll("[data-app-shell-main-content-top-fade]:not(:has(*))", "")
+      .replaceAll(':has([data-ds-part="composer"]:focus-within)', "")
+      .replaceAll(':has(> .w-90.rounded-xl > .h-toolbar)', "")
+      .replaceAll(':has([role="tooltip"][id])', "");
+    assert.equal(remaining.match(/:has\([^)]*\)/g)?.join(", ") ?? "", "");
   });
 }
 

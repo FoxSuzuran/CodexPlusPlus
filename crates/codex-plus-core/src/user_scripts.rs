@@ -2148,6 +2148,11 @@ impl UserScriptManager {
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_default();
             let key = format!("{source}:{name}");
+            // 已手动安装的版本保留原开关和配置，避免注册两份同名服务。
+            let native_image = key == crate::bundled_extensions::NATIVE_IMAGE_ROUTE_KEY;
+            if native_image && self.user_dir().join("native-image-route").exists() {
+                continue;
+            }
             let package = path.is_dir().then(|| {
                 let mut package = load_extension_package(&path);
                 package.config = resolve_extension_config(&package.config_schema, config.configs.get(&key));
@@ -2169,7 +2174,7 @@ impl UserScriptManager {
                 });
             scripts.push(UserScriptFile {
                 files_modified,
-                enabled: config.scripts.get(&key).copied().unwrap_or(true),
+                enabled: config.scripts.get(&key).copied().unwrap_or(!native_image),
                 key,
                 name: package
                     .as_ref()

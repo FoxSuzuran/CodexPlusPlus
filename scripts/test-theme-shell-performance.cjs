@@ -88,6 +88,7 @@ async function run() {
       let runtime = asset(`upstream/dream-skin/${platform}/renderer-inject.js`);
       const values = {
         __DREAM_SKIN_VERSION_JSON__: "shell-regression-test",
+        __DREAM_SKIN_APPEARANCE_PRESETS_JSON__: JSON.parse(asset(`upstream/dream-skin/${platform}/appearance-presets.json`)),
         __DREAM_SKIN_STYLE_REVISION_JSON__: platform,
         __DREAM_SKIN_PAYLOAD_REVISION_JSON__: platform,
         __DREAM_SKIN_CSS_JSON__: css,
@@ -129,9 +130,15 @@ async function run() {
         walk(window.__CODEX_DREAM_SKIN_STATE__.styleSheet.cssRules);
         return selectors;
       });
+      const live = [
+        "[data-app-shell-main-content-top-fade]:not(:has(*))",
+        '[data-tooltip-keyboard-navigation="true"][data-interactive="true"]:is(:has(> .w-90.rounded-xl > .h-toolbar)',
+        '[data-radix-popper-content-wrapper] > :is([data-default-side-offset], :has([role="tooltip"][id])',
+        ':has([data-ds-part="composer"]:focus-within)',
+      ];
       assert.deepEqual(nativeHas.filter(selector =>
-        selector.replaceAll("[data-app-shell-main-content-top-fade]:not(:has(*))", "").includes(":has(")),
-        [], `${platform}: only the rare native top-fade owner may use :has()`);
+        live.reduce((remaining, item) => remaining.replaceAll(item, ""), selector).includes(":has(")),
+        [], `${platform}: only top-fade, tooltip and live composer focus may use :has()`);
 
       // 条件属性、归属属性、动态类名变化均须由真实 observer 刷新。
       await page.$eval("#thread-chrome", n => n.className = "unrelated");

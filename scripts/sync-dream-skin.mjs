@@ -25,6 +25,7 @@ for (const platform of ["windows", "macos"]) {
   const sourcePrefix = `vendor/codex-dream-skin/${platform}/assets`;
   const baseCss = await read(`${sourcePrefix}/dream-skin.css`);
   const baseRenderer = await read(`${sourcePrefix}/renderer-inject.js`);
+  const presets = await read(`${sourcePrefix}/appearance-presets.json`);
   const compatibility = platform === "windows" ? await read("assets/inject/dream-skin-compat.windows.css") : "";
   // Native sidebar sizing writes root.style; alpha already has its own stable marker.
   const css = baseCss.replaceAll('[style*="--ds-upload-panel-alpha:"]', '[data-dream-upload-alpha="true"]')
@@ -39,7 +40,7 @@ for (const platform of ["windows", "macos"]) {
   const predicates = cssPredicateManifest(`${css}\n${runtimeCompatibility}`)
     .filter(({ selector }) => selector !== ":has(*)");
   if (platform === "windows") {
-    // The pinned skin removed the home :has(); scope the remaining timeline predicate.
+    // Only the timeline footer needs the composer marker.
     const timelineSelector = ':has(:is(.composer-surface-chrome, [class*="_ComposerLayoutRoot_"]))';
     const timelineIndex = predicates.findIndex(({ selector }) => selector === timelineSelector);
     if (timelineIndex < 0) throw new Error("Windows timeline predicate changed; review the adapter");
@@ -80,6 +81,10 @@ for (const platform of ["windows", "macos"]) {
   }
   // Include local compatibility CSS in the upstream manifest, never parse CSS in the renderer.
   const renderer = baseRenderer
+    // refreshParts runs immediately before refreshPredicates, so the home marker
+    // can be cached without making the html element watch the entire subtree.
+    // Keep focus and ephemeral tooltip predicates native.
+    .replace(`, ':has([data-ds-part="home"])',`, ",")
     .replace(declaration, () => `  const CSS_PREDICATES = ${JSON.stringify(predicates)}`)
     // A native hint hosts a separately positioned card. Blurring the host breaks its CSS anchor.
     .replace(dialogAnchor, dialogKey + JSON.stringify('[role="dialog"]:not([popover="hint"])'))
@@ -127,6 +132,7 @@ ${cleanupAnchor}`)
   for (const [name, source, content] of [
     ["dream-skin.css", baseCss, css],
     ["renderer-inject.js", baseRenderer, renderer],
+    ["appearance-presets.json", presets, presets],
   ]) {
     const file = `${target}/${platform}/${name}`;
     outputs.push({ file, content });

@@ -329,12 +329,21 @@ pub(super) fn allowed_headers(headers: &str) -> bool {
     allowed_headers_for("", "", headers)
 }
 
+fn policy_key(manager: &UserScriptManager) -> &'static str {
+    if manager.user_dir().join("native-image-route").exists() {
+        KEY
+    } else {
+        crate::bundled_extensions::NATIVE_IMAGE_ROUTE_KEY
+    }
+}
+
 fn mode(manager: &UserScriptManager) -> Option<String> {
     let config = manager.load_config();
-    if !config.enabled || config.extensions_skipped() || config.scripts.get(KEY) == Some(&false) {
+    let key = policy_key(manager);
+    if !config.enabled || config.extensions_skipped() || !config.scripts.get(key).copied().unwrap_or(key == KEY) {
         return None;
     }
-    let (id, _, settings) = manager.enabled_extension_backend(KEY).ok()?;
+    let (id, _, settings) = manager.enabled_extension_backend(key).ok()?;
     if id != "native-image-route" {
         return None;
     }
@@ -345,7 +354,7 @@ fn mode(manager: &UserScriptManager) -> Option<String> {
 }
 
 fn configured_model(manager: &UserScriptManager) -> Option<String> {
-    let (id, _, settings) = manager.enabled_extension_backend(KEY).ok()?;
+    let (id, _, settings) = manager.enabled_extension_backend(policy_key(manager)).ok()?;
     if id != "native-image-route" {
         return None;
     }
@@ -359,10 +368,7 @@ fn configured_model(manager: &UserScriptManager) -> Option<String> {
 }
 
 pub(super) fn enabled() -> bool {
-    user_scripts::default_user_scripts_config_dir()
-        .join("user_scripts/native-image-route/codexpp.json")
-        .is_file()
-        && matches!(mode(&user_scripts::default_user_script_manager()).as_deref(), Some("fixture" | "route"))
+    matches!(mode(&user_scripts::default_user_script_manager()).as_deref(), Some("fixture" | "route"))
 }
 pub(super) async fn handle<S: AsyncWrite + Unpin>(
     session: &Session,
@@ -454,7 +460,7 @@ async fn run(session: &Session, j: &Job, mid: &str, turn: &str) -> Result<Value>
     };
     let plan = crate::extension_backend::call(
         &manager,
-        KEY,
+        policy_key(&manager),
         "__service",
         json!({"name":SERVICE,"method":"plan","args":[summary]}),
         Duration::from_secs(12),

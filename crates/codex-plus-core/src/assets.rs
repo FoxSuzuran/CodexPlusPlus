@@ -152,7 +152,7 @@ const STEPWISE_SCRIPT: &str = concat!(
     "\n})();\n",
 );
 pub const DIAGNOSTIC_BUILD_ID: &str = "diag-20260518-1";
-const DREAM_SKIN_RENDERER_REVISION: &str = "34-wallpaper-media-preferences";
+const DREAM_SKIN_RENDERER_REVISION: &str = "35-dream-skin-1.6.0-beta.5";
 
 pub fn renderer_script() -> &'static str {
     crate::packed_assets::renderer()
@@ -308,6 +308,7 @@ fn dream_skin_runtime_with_art_signature(
         "window.__CODEX_PLUS_DREAM_SKIN_ART__".into()
     };
     let mut payload = renderer
+        .replace("__DREAM_SKIN_APPEARANCE_PRESETS_JSON__", include_str!("../../../assets/inject/upstream/dream-skin/windows/appearance-presets.json"))
         .replace("__DREAM_CSS_JSON__", &serde_json::to_string(&css).unwrap())
         .replace("__DREAM_ART_JSON__", &static_art)
         .replace(
@@ -1288,7 +1289,9 @@ mod tests {
             include_str!("../../../assets/inject/upstream/dream-skin/macos/renderer-inject.js"),
             include_str!("../../../assets/inject/upstream/dream-skin/windows/renderer-inject.js"),
         ] {
-            let start = renderer.find("const userAlpha =").expect("upstream userAlpha");
+            let start = renderer.find("const transparencyEnabled = appearanceEntry.").expect("upstream transparency");
+            let helpers = &renderer[renderer.find("const overrideNumber =").unwrap()..renderer.find("const selectorByKey =").unwrap()];
+            let entry = &renderer[renderer.find("let appearanceEntry =").unwrap()..renderer.find("let appearanceOverrides =").unwrap()];
             let end = renderer[start..].find("const backgroundAlpha").expect("upstream panelAlpha") + start;
             let formula = &renderer[start..end];
             let mut settings = BackendSettings::default();
@@ -1297,7 +1300,7 @@ mod tests {
             let test = format!(
                 r#"
                   const assert=require('node:assert/strict');
-                  const alpha=(THEME)=>{{const explicitAlpha=()=>null;{formula}return panelAlpha;}};
+                  const alpha=(THEME)=>{{const explicitAlpha=()=>null;const legacyPreset=null;{helpers}{entry}{formula}return panelAlpha;}};
                   assert.equal(alpha({set}),0.6);
                   assert.equal(alpha({{}}),0.7);
                 "#,

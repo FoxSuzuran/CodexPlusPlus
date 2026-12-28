@@ -5,6 +5,7 @@
 *.ps1 text eol=crlf
 
 *.sh text eol=lf
+patches/tokenlens-1.0.6-local.patch text eol=lf whitespace=-blank-at-eol
 .github/workflows/*.yml text eol=lf
 
 # Rust sources are read back by source-contract tests via include_str! and compared
@@ -36,6 +37,7 @@ assets/native-browser/inspector-NOTICE.txt text eol=lf
 # Keep every byte-exact upstream theme asset stable on all checkout platforms.
 assets/inject/upstream/**/*.js text eol=lf
 assets/inject/upstream/**/*.css text eol=lf
+assets/inject/upstream/dream-skin/**/*.json text eol=lf
 assets/inject/upstream/skin-packs/packs/*/theme.json text eol=lf
 
 # Keep the market patch applicable to the byte-exact LF script on Windows.

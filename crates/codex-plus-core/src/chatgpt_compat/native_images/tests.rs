@@ -1096,3 +1096,26 @@ fn folders_can_be_renamed_and_moved_but_not_into_themselves() {
     db.update_library_directory(&outer, Some("新名字"), None).unwrap();
     db.create_library_directory("目标", Some(&outer)).unwrap();
 }
+#[test]
+fn bundled_policy_is_opt_in_and_respects_disabled_user_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let bundled = root.path().join("bundled");
+    crate::bundled_extensions::materialize(&bundled).unwrap();
+    let manager = UserScriptManager::new(root.path().join("builtin"), root.path().join("user"), root.path().join("config.json"))
+        .with_bundled_dir(bundled.clone());
+    let key = crate::bundled_extensions::NATIVE_IMAGE_ROUTE_KEY;
+    assert!(manager.enabled_extension_backend(key).is_err());
+    assert_eq!(mode(&manager), None);
+    manager.set_script_enabled(key, true).unwrap();
+    assert_eq!(mode(&manager).as_deref(), Some("inspect"));
+    manager.set_extension_config(key, json!({"mode":"fixture"}).as_object().unwrap()).unwrap();
+    assert_eq!(mode(&manager).as_deref(), Some("fixture"));
+    let user = manager.user_dir().join("native-image-route");
+    std::fs::create_dir_all(user.join("backend")).unwrap();
+    for file in ["codexpp.json", "backend/policy.mjs"] {
+        std::fs::copy(bundled.join("native-image-route").join(file), user.join(file)).unwrap();
+    }
+    manager.set_script_enabled(KEY, false).unwrap();
+    assert!(manager.enabled_extension_backend(key).is_err());
+    assert_eq!(mode(&manager), None);
+}

@@ -1,0 +1,1724 @@
+--- a/market-tokenlens-for-codex.js
++++ b/market-tokenlens-for-codex.js
+@@ -27,6 +27,7 @@
+       .catch(() => {});
+   };
+   // 内置栏要继续活着：宿主的开关回调就是打给它的 sync 全局。
++  window.__codexPlusThroughputStatusLineRuntime?.dispose?.();
+   let codexPlusHostUsageSync = globalThis.__CODEX_PLUS_USAGE_STATUSLINE_SYNC__;
+   const codexPlusUsageStatusLineSync = () => {
+     codexPlusHostUsageSync?.();
+@@ -39,27 +40,13 @@
+     globalThis.__CODEX_PLUS_USAGE_STATUSLINE_SYNC__ = codexPlusUsageStatusLineSync;
+   };
+   codexPlusInstallUsageStatusLineSync();
+-  /**
+-   * 输入框下方吞吐状态栏。
+-   *
+-   * 主指标按自有口径：本轮输出 token 除以扣除首 token 等待与工具执行后的模型窗口。
+-   * 平均速度按已结算有效调用的 token 总量除以解码总时长，按 token 与时长加权。
+-   * 数据来自 Codex app-server 的本地通知，不读取会话正文，也不请求服务商：
+-   * - 首个非空助手或推理增量为首 token 时间；
+-   * - 首个输出 delta 开始解码，工具开始或消息完成时结束解码区间；
+-   * - token 用量通知与刚结束的解码区间配对结算，通知延迟不计入时长；
+-   * - 工具条目开始与完成之间的并集计为工具耗时；
+-   * - token 用量按线程累计输出增量计入当前轮；
+-   * - 中途安装时从宿主历史接口回填当前轮并去重。
+-   *
+-   * 悬停速度值可查看首 token、工具耗时以及本轮 token 用量。
+-   */
+-  window.__codexPlusThroughputStatusLineRuntime?.dispose?.();
++  // 和内置栏使用同一份会话快照；旧宿主保留本地尾部读取。
++  let codexPlusUsageExtensionContext = null;
+ 
+   const codexPlusUsageStatusLineId = "codex-plus-throughput-statusline";
+   const codexPlusUsagePopoverId = "codex-plus-throughput-popover";
+   const codexPlusUsageStyleId = "codex-plus-throughput-statusline-style";
+-  const codexPlusUsageVersion = 43;
++  const codexPlusUsageVersion = 46;
+   const codexPlusUsageThemeKey = "tokenlens-theme";
+   const codexPlusUsageGlobalApiKey = "__codexDailyTokenUsage";
+   const codexPlusUsageDailyLedgerKey = "tokenlens-daily-usage";
+@@ -80,12 +67,8 @@
+   const codexPlusUsageMaxChartBars = 200;
+   const codexPlusUsageChartAxisWindow = 20;
+   const codexPlusUsagePopoverHideMs = 120;
+-  // 模型真实峰值约 400 tok/s，仪表盘满偏刻度按此对齐。
++  // 仅为仪表盘刻度，展示数值保留实际读数。
+   const codexPlusUsageSpeedPeak = 400;
+-  // 用量通常按整次调用回传；短于此门槛的样本多是批量推送，不是持续解码速度。
+-  const codexPlusUsageSpeedWindowMs = 3000;
+-  const codexPlusUsageSpeedMinimumDecodeMs = 1000;
+-  const codexPlusUsageSpeedMinimumOutputTokens = 30;
+   const codexPlusUsageModelItemTypes = new Set([
+     "agentmessage", "plan", "reasoning", "usermessage", "hookprompt", "functioncalloutput",
+   ]);
+@@ -97,17 +80,19 @@
+     "item/started",
+     "item/completed",
+     "rawResponseItem/completed",
+-    "item/agentMessage/delta",
+-    "item/reasoning/textDelta",
+-    "item/reasoning/summaryTextDelta",
+     "thread/tokenUsage/updated",
+   ];
+ 
+   const codexPlusUsageState = {
+     disposed: false,
+     timer: 0,
++    renderFrame: 0,
++    positionFrame: 0,
++    pointerFrame: 0,
++    pointerX: 0,
++    pointerY: 0,
++    historyGeneration: 0,
+     node: null,
+-    card: null,
+     parts: null,
+     popover: null,
+     popoverParts: null,
+@@ -163,14 +148,25 @@
+   const codexPlusUsageMeterGaugePath = "M992.633263 971.829895a40.421053 40.421053 0 1 1-56.589474-57.344 477.776842 477.776842 0 0 0 141.850948-339.536842 485.052632 485.052632 0 0 0-970.105263 0 477.776842 477.776842 0 0 0 141.904842 339.536842 40.421053 40.421053 0 1 1-57.45179 56.966737A560.613053 560.613053 0 0 1 592.842105 13.473684c310.810947 0 563.469474 250.610526 565.894737 561.475369a557.810526 557.810526 0 0 1-166.103579 396.880842zM67.368421 660.210526a40.421053 40.421053 0 1 1 0-80.842105h80.842105a40.421053 40.421053 0 1 1 0 80.842105h-80.842105z m970.105263 0a40.421053 40.421053 0 1 1 0-80.842105h80.842105a40.421053 40.421053 0 1 1 0 80.842105h-80.842105zM200.380632 244.250947a40.582737 40.582737 0 1 1 57.344-57.344l40.421052 40.421053a40.582737 40.582737 0 1 1-57.344 57.344l-40.421052-40.421053z m687.157894 687.157895a40.582737 40.582737 0 0 1 57.344-57.344l40.421053 40.421053a40.582737 40.582737 0 0 1-57.344 57.344l-40.421053-40.421053z m40.421053-744.501895a40.582737 40.582737 0 1 1 57.344 57.344l-40.421053 40.421053a40.582737 40.582737 0 1 1-57.344-57.344l40.421053-40.421053z m-687.157895 687.157895a40.582737 40.582737 0 0 1 57.344 57.344l-40.421052 40.421053a40.582737 40.582737 0 0 1-57.344-57.344l40.421052-40.421053zM552.421053 94.315789a40.421053 40.421053 0 1 1 80.842105 0v80.842106a40.421053 40.421053 0 1 1-80.842105 0v-80.842106z";
+   const codexPlusUsageMeterNeedlePath = "m148.749473 436.924632l-40.421052 10.940632c-29.642105 7.006316-58.745263 16.330105-86.878316 27.917473a52.978526 52.978526 0 0 0-15.36 67.476211 35.947789 35.947789 0 0 0 52.11621 16.976842 837.093053 837.093053 0 0 0 88.549053-94.962526l9.701053-10.940632 20.156631-24.252632-27.863579 6.844632z m-61.44-67.47621l40.421053-10.940632c31.959579-8.084211 65.913263-16.168421 99.866947-23.821474l32.714106-7.653052 12.934736-2.856421a40.421053 40.421053 0 0 1 40.421053 64.673684c0 1.994105-4.042105 5.658947-8.08421 10.13221l-21.396211 26.677895c-22.635789 27.486316-45.271579 54.972632-67.098947 80.842105l-9.701053 11.317895a684.732632 684.732632 0 0 1-106.711579 110.69979 116.789895 116.789895 0 0 1-166.965895-47.696843 133.820632 133.820632 0 0 1 43.654737-173.379368 489.903158 489.903158 0 0 1 109.945263-37.995789z";
+ 
++  const usageTextByLocale = new Map();
+   function codexPlusUsageText() {
+     const language = (document.documentElement?.lang || navigator.language || "").toLowerCase();
+-    if (language.startsWith("zh")) {
++    const chinese = language.startsWith("zh");
++    if (!usageTextByLocale.has(chinese)) usageTextByLocale.set(chinese, buildUsageText(chinese));
++    return usageTextByLocale.get(chinese);
++  }
++
++  function buildUsageText(chinese) {
++    if (chinese) {
+       return {
+         speed: (value) => `${value} tok/s`,
++        approximateSpeed: (value) => `约 ${value}`,
+         aria: "吞吐状态栏",
+         labels: {
+-          title: "吞吐速度",
++          title: "用量与速度",
++          decode: "流式速度估算",
++          throughput: "轮内吞吐估算",
++          speedUnavailable: "生成速度",
+           tool: "工具执行",
+           toolKinds: {
+             memory: "记忆库",
+@@ -190,11 +186,14 @@
+             other: "其他工具",
+           },
+           toolCalls: (value) => `${value} 次`,
+-          input: "输入",
++          input: "未缓存输入",
+           output: "输出",
+           cacheRead: "缓存读取",
+           hitRate: "缓存命中",
++          latestCache: "最近调用缓存命中",
++          rangeCache: "所选范围缓存命中",
+           task: "任务消耗",
++          recordedTask: "已记录任务消耗",
+           today: "今天消耗",
+           yesterday: "昨天消耗",
+           week: "近7天消耗",
+@@ -215,8 +214,7 @@
+           end: "截止",
+           toolEmpty: "暂无工具明细",
+           loading: "加载中",
+-          contextWindow: "上下文窗口",
+-          context: "上下文",
++          context: "最近上报上下文",
+           samples: "模型调用",
+           running: "实时统计",
+           completed: "本轮已完成",
+@@ -225,21 +223,24 @@
+           themeLight: "切换到暗色主题",
+           turnCalls: "本轮调用：",
+           totalCalls: "总次数",
+-          averageSpeed: "平均速度",
+         },
+         calls: (value) => value + "次",
+         rounds: (value) => value + "轮",
+         wan: (value) => value + "万",
+         seconds: "秒",
+         minutes: "分",
+-        unavailable: "--",
++        unavailable: "—",
+       };
+     }
+     return {
+       speed: (value) => `${value} tok/s`,
++      approximateSpeed: (value) => `≈ ${value}`,
+       aria: "Throughput status line",
+       labels: {
+-        title: "Throughput",
++        title: "Usage and speed",
++        decode: "Estimated streaming rate",
++        throughput: "Estimated in-turn throughput",
++        speedUnavailable: "Generation speed",
+         tool: "Tools",
+         toolKinds: {
+           memory: "Memory",
+@@ -259,11 +260,14 @@
+           other: "Other tools",
+         },
+         toolCalls: (value) => `${value} call${value === 1 ? "" : "s"}`,
+-        input: "Input",
++        input: "Uncached input",
+         output: "Output",
+         cacheRead: "Cache read",
+         hitRate: "Cache hit",
+-        task: "Turn usage",
++        latestCache: "Last call cache hit",
++        rangeCache: "Range cache hit",
++        task: "Session usage",
++        recordedTask: "Recorded session usage",
+         today: "Today",
+         yesterday: "Yesterday",
+         week: "Last 7 days",
+@@ -284,8 +288,7 @@
+         end: "End",
+         toolEmpty: "No tool details",
+         loading: "Loading",
+-        contextWindow: "Context window",
+-        context: "context",
++        context: "Last reported context",
+         samples: "Model calls",
+         running: "Live",
+         completed: "Turn completed",
+@@ -294,14 +297,13 @@
+         themeLight: "Switch to dark theme",
+         turnCalls: "Calls this turn: ",
+         totalCalls: "Total calls",
+-        averageSpeed: "avg speed",
+       },
+       calls: (value) => value + (value === 1 ? " call" : " calls"),
+       rounds: (value) => value + (value === 1 ? " turn" : " turns"),
+       wan: (value) => (value * 10) + "k",
+       seconds: "s",
+       minutes: "min",
+-      unavailable: "--",
++      unavailable: "—",
+     };
+   }
+ 
+@@ -310,10 +312,15 @@
+   }
+ 
+   function codexPlusUsageReadTheme() {
++    const root = document.documentElement;
++    const current = root?.dataset.dreamShell || root?.dataset.theme;
++    const fallback = current === "dark" || current === "light"
++      ? current
++      : window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light";
+     try {
+-      return codexPlusUsageNormalizeTheme(localStorage.getItem(codexPlusUsageThemeKey));
++      return codexPlusUsageNormalizeTheme(localStorage.getItem(codexPlusUsageThemeKey) || fallback);
+     } catch {
+-      return "dark";
++      return fallback;
+     }
+   }
+ 
+@@ -366,16 +373,39 @@
+       #${codexPlusUsageStatusLineId} .codex-plus-usage-speed [data-role="needle"]{transform-box:view-box;transform-origin:592.842105px 575.157895px;transition:transform .3s cubic-bezier(.22,1,.36,1);will-change:transform}
+       #${codexPlusUsageStatusLineId} .codex-plus-usage-hit{display:inline-flex;align-items:center;gap:3px;opacity:1;white-space:nowrap}
+       #${codexPlusUsageStatusLineId} .codex-plus-usage-hit::before{content:"·";margin-right:5px;opacity:.55}
+-      #codex-plus-throughput-popover{position:fixed;z-index:2147483400;box-sizing:border-box;width:min(280px,calc(100vw - 24px));max-height:min(76vh,560px);overflow:auto;padding:12px 10px 10px;border:1px solid #28243a;border-radius:4px;background:#181524;color:#e2e8f0;box-shadow:0 14px 38px rgba(0,0,0,.32);font:12px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;pointer-events:auto;scrollbar-width:thin;color-scheme:dark;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
++      #codex-plus-throughput-popover {
++        --tokenlens-surface: #181524;
++        --tokenlens-muted: #b8b2ca;
++        --tokenlens-border: #3c3650;
++        position: fixed;
++        z-index: 2147483400;
++        box-sizing: border-box;
++        width: min(310px, calc(100vw - 24px));
++        max-height: min(76vh, 560px, calc(100vh - 24px));
++        overflow: auto;
++        overscroll-behavior: contain;
++        padding: 12px;
++        border: 1px solid var(--tokenlens-border);
++        border-radius: 12px;
++        /* Dream Skin 同样给 role=dialog 着色，面板文字必须与自己的主题底色配对。 */
++        background-color: var(--tokenlens-surface) !important;
++        backdrop-filter: none !important;
++        color: #f0edf6;
++        box-shadow: 0 12px 32px rgba(16, 12, 28, .3);
++        font: 12px/1.5 system-ui, "Segoe UI", sans-serif;
++        font-variant-numeric: tabular-nums;
++        pointer-events: auto;
++        scrollbar-width: thin;
++        color-scheme: dark;
++      }
+       #codex-plus-throughput-popover[hidden]{display:none}
+-      .codex-plus-throughput-popover-head{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:10px;min-height:20px;margin-bottom:8px;line-height:normal}
+-      .codex-plus-throughput-popover-head-left{display:flex;align-items:center;min-width:0;gap:6px}
+-      .codex-plus-throughput-popover-head-right{display:flex;align-items:baseline;justify-content:flex-start;gap:4px;min-width:0;overflow:hidden;text-align:left;white-space:nowrap}
+-      .codex-plus-throughput-popover-title{font-size:13px;font-weight:700;color:#f1f5f9}
+-      .codex-plus-throughput-popover-value{font-size:15px;font-weight:800;color:#fff;white-space:nowrap}
+-      .codex-plus-throughput-average-separator{color:#6f668d;font-size:12px;font-weight:700}
+-      .codex-plus-throughput-average-label{color:#8c84a8;font-size:10.5px;font-weight:500}
+-      .codex-plus-throughput-average-value{color:#fff;font-size:12px;font-weight:700;font-variant-numeric:tabular-nums}
++      .codex-plus-throughput-popover-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
++      .codex-plus-throughput-popover-title{font-size:14px;font-weight:650}
++      .codex-plus-throughput-popover-value{font-size:18px;line-height:1.25;font-weight:720;white-space:nowrap}
++      .codex-plus-throughput-metric{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:2px 12px;min-height:23px}
++      .codex-plus-throughput-metric > span:first-child{color:var(--tokenlens-muted)}
++      .codex-plus-throughput-metric-counts{color:var(--tokenlens-muted);font-size:11px;text-align:right;margin-top:1px;overflow-wrap:anywhere}
++      .codex-plus-throughput-metric-counts:empty{display:none}
+       .codex-plus-throughput-theme-toggle{display:inline-flex;flex:0 0 auto;align-items:center;justify-content:center;width:34px;height:18px;padding:0;border:0;border-radius:9px;background:transparent;color:inherit;cursor:pointer;outline:none}
+       .codex-plus-throughput-theme-toggle:focus-visible{outline:2px solid #60a5fa;outline-offset:2px}
+       .codex-plus-throughput-theme-track{position:relative;display:flex;box-sizing:border-box;align-items:center;justify-content:space-between;width:34px;height:18px;padding:0 4px;border:1px solid #3c3557;border-radius:9px;background:#211c33;color:#8f86b1;transition:background-color .15s ease,border-color .15s ease}
+@@ -385,25 +415,23 @@
+       #codex-plus-throughput-popover[data-theme="dark"] .codex-plus-throughput-theme-moon{color:#e0f2fe}
+       #codex-plus-throughput-popover[data-theme="dark"] .codex-plus-throughput-theme-thumb{transform:translateX(16px)}
+       #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-theme-sun{color:#1d4ed8}
+-      .codex-plus-throughput-context{display:flex;align-items:center;gap:7px;margin:8px 0 10px}
+-      .codex-plus-throughput-context-track{flex:1;height:6px;overflow:hidden;border-radius:2px;background:#2a263c}
++      .codex-plus-throughput-context{margin:7px 0 8px}
++      .codex-plus-throughput-context-track{height:5px;margin-top:5px;overflow:hidden;border-radius:3px;background:#3b3550}
+       .codex-plus-throughput-context-fill{display:block;width:0;height:100%;border-radius:inherit;background:linear-gradient(90deg,#2563eb,#3b82f6,#818cf8);transition:width .18s ease}
+-      .codex-plus-throughput-context-value{min-width:68px;color:#60a5fa;font-size:10.5px;font-weight:700;line-height:normal;text-align:right;white-space:nowrap}
++      .codex-plus-throughput-context-value{color:#91c6ff;font-weight:680;white-space:nowrap}
+       .codex-plus-throughput-popover-rows{display:grid;gap:0}
+-      .codex-plus-throughput-popover-row{display:grid;grid-template-columns:5px minmax(0,1fr) auto;align-items:center;gap:6px;box-sizing:border-box;width:100%;min-height:23px;padding:3.5px 2px;line-height:normal}
++      .codex-plus-throughput-popover-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;box-sizing:border-box;width:100%;min-height:24px;padding:3px 0}
+       .codex-plus-throughput-popover-row[data-interactive="true"]{margin:0;border:0;border-radius:2px;background:transparent;color:inherit;font:inherit;line-height:normal;text-align:left;cursor:pointer}
+       .codex-plus-throughput-popover-row[data-interactive="true"]:hover{background:color-mix(in srgb,currentColor 7%,transparent)}
+       .codex-plus-throughput-popover-row[data-interactive="true"]:focus-visible{outline:2px solid color-mix(in srgb,currentColor 28%,transparent);outline-offset:0}
+-      .codex-plus-throughput-popover-row[data-interactive="true"]:disabled{cursor:default;opacity:.72}
++      .codex-plus-throughput-popover-row[data-interactive="true"]:disabled{cursor:default}
+       .codex-plus-throughput-popover-row[data-interactive="true"]:disabled:hover{background:transparent}
+-      .codex-plus-throughput-popover-dot{width:5px;height:5px;border-radius:50%;background:#38bdf8;box-shadow:0 0 5px rgba(56,189,248,.85)}
+-      .codex-plus-throughput-popover-row[data-row="tool"] .codex-plus-throughput-popover-dot{background:#38bdf8}
+       .codex-plus-throughput-popover-label{min-width:0;color:#cbd5e1;font-size:12px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+       .codex-plus-throughput-popover-number-group{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}
+       .codex-plus-throughput-popover-number{color:#fff;font-size:12px;font-weight:700;white-space:nowrap}
+       .codex-plus-throughput-popover-arrow{width:7px;height:7px;margin-top:-2px;border-right:1.6px solid currentColor;border-bottom:1.6px solid currentColor;transform:rotate(45deg);transition:transform .2s ease;opacity:.72}
+       .codex-plus-throughput-popover-row[aria-expanded="true"] .codex-plus-throughput-popover-arrow{margin-top:3px;transform:rotate(225deg)}
+-      .codex-plus-throughput-popover-rule{height:1px;margin:5px 0;background:#262137}
++      .codex-plus-throughput-popover-rule{height:1px;margin:7px 0;background:var(--tokenlens-border)}
+       .codex-plus-throughput-popover-panel{display:block;box-sizing:border-box;margin:2px 0 4px;padding:5px 6px;border:1px solid #28233d;border-radius:3px;background:#141120;font-size:10.5px;line-height:normal}
+       .codex-plus-throughput-popover-panel[hidden]{display:none}
+       .codex-plus-throughput-tool-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;padding:2.5px 0;border-bottom:1px dashed rgba(255,255,255,.05);color:#94a3b8;font-size:10.5px;line-height:normal}
+@@ -413,7 +441,7 @@
+       .codex-plus-throughput-presets{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:3px;margin-bottom:4px;padding:0;border-radius:0;background:transparent}
+       .codex-plus-throughput-preset{min-width:0;height:auto;padding:2.5px 0;border:1px solid #312b4d;border-radius:2px;background:#1f1a32;color:#cbd5e1;font:inherit;font-size:9.5px;line-height:normal;text-align:center;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+       .codex-plus-throughput-preset:hover{background:#27203d}
+-      .codex-plus-throughput-preset[aria-pressed="true"]{border-color:#60a5fa;background:#3b82f6;color:#fff;font-weight:700}
++      .codex-plus-throughput-preset[aria-pressed="true"]{border-color:#82b9ff;background:#254370;color:#f0f6ff;font-weight:700}
+       .codex-plus-throughput-preset:focus-visible{outline:2px solid color-mix(in srgb,currentColor 28%,transparent);outline-offset:0}
+       .codex-plus-throughput-custom{display:grid;gap:3px;margin-top:0}
+       .codex-plus-throughput-time{display:grid;grid-template-columns:minmax(0,1fr) 130px;align-items:center;gap:5px;min-height:19px;color:#94a3b8;font-size:9.5px;line-height:normal}
+@@ -441,14 +469,14 @@
+       .codex-plus-throughput-day[data-selected="true"] .codex-plus-throughput-day-amount{color:#93c5fd}
+       .codex-plus-throughput-day:disabled .codex-plus-throughput-day-amount{visibility:hidden}
+       .codex-plus-throughput-analytics{box-sizing:border-box;margin-top:6px;padding-top:6px;border-top:1px solid #28233d}
+-      .codex-plus-throughput-turn-status{display:flex;align-items:center;justify-content:flex-start;gap:10px;width:100%;padding:0 1px 4px;color:#e2e8f0;font-size:11.4px;line-height:1}
++      .codex-plus-throughput-turn-status{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:3px 12px;width:100%;padding:0 1px 4px;color:#e2e8f0;font-size:11.5px;line-height:1.45}
+       .codex-plus-throughput-turn-left,.codex-plus-throughput-turn-right{display:flex;align-items:baseline;gap:2px}
+-      .codex-plus-throughput-turn-label{color:#8c84a8;font-weight:500}
++      .codex-plus-throughput-turn-label{color:var(--tokenlens-muted);font-weight:500}
+       .codex-plus-throughput-turn-call{color:#38bdf8;font-weight:700;font-variant-numeric:tabular-nums}
+       .codex-plus-throughput-turn-slash{color:#554e70;margin:0 1px;font-weight:700}
+       .codex-plus-throughput-turn-round{color:#cbd5e1;font-weight:700;font-variant-numeric:tabular-nums}
+       .codex-plus-throughput-turn-total{color:#fff;font-weight:700;font-variant-numeric:tabular-nums}
+-      .codex-plus-throughput-top{display:flex;align-items:baseline;justify-content:space-between;width:100%;padding:0 1px 7px;font-size:11.04px;line-height:1;white-space:nowrap}
++      .codex-plus-throughput-top{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:3px 6px;width:100%;padding:0 1px 7px;font-size:11px;line-height:1.35;white-space:nowrap}
+       .codex-plus-throughput-top-segment{display:flex;align-items:baseline;gap:1.5px;font-variant-numeric:tabular-nums}
+       .codex-plus-throughput-top-label{font-weight:700}
+       .codex-plus-throughput-top-segment:nth-child(1) .codex-plus-throughput-top-label{color:#fbbf24}
+@@ -483,19 +511,22 @@
+       .codex-plus-throughput-x-index{min-width:0;text-align:center;color:#b8b2cf;font-size:8.5px;font-weight:700;font-variant-numeric:tabular-nums}
+       .codex-plus-throughput-x-index.current{color:#c084fc;font-weight:700}
+       .codex-plus-throughput-popover-footer{display:flex;align-items:center;justify-content:space-between;gap:14px;color:var(--color-token-text-tertiary,rgba(200,200,210,.62));font-size:11px}
+-      #codex-plus-throughput-popover[data-theme="light"]{border-color:#d5dbe6;background:#f7f8fb;color:#1f2937;box-shadow:0 14px 38px rgba(15,23,42,.16);color-scheme:light}
++      #codex-plus-throughput-popover[data-theme="light"] {
++        --tokenlens-surface: #f7fbf8;
++        --tokenlens-muted: #435b50;
++        --tokenlens-border: #ccded3;
++        color: #152d23;
++        box-shadow: 0 12px 32px rgba(21, 45, 35, .2);
++        color-scheme: light;
++      }
+       #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-title{color:#111827}
+       #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-value{color:#0f172a}
+-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-average-separator{color:#94a3b8}
+-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-average-label{color:#64748b}
+-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-average-value{color:#0f172a}
+       #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-theme-track{border-color:#bfc9d8;background:#e7edf5}
+       #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-theme-icon{color:#64748b}
+       #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-theme-thumb{background:#2563eb;box-shadow:0 1px 4px rgba(37,99,235,.32)}
+       #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-context-track{background:#dfe5ee}
+       #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-context-value{color:#2563eb}
+       #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-row[data-interactive="true"]:hover{background:rgba(37,99,235,.06)}
+-      #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-dot{background:#2563eb;box-shadow:none}
+       #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-label{color:#475569}
+       #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-number{color:#111827}
+       #codex-plus-throughput-popover[data-theme="light"] .codex-plus-throughput-popover-rule{background:#e1e6ee}
+@@ -575,6 +606,7 @@
+   }
+ 
+   function codexPlusUsageNumber(value) {
++    if (value == null || typeof value === "boolean" || (typeof value === "string" && !value.trim())) return null;
+     const number = Number(value);
+     return Number.isFinite(number) && number >= 0 ? number : null;
+   }
+@@ -604,10 +636,18 @@
+     const output = codexPlusUsageFieldNumber(source, ["outputTokens", "output_tokens", "completionTokens", "completion_tokens"]);
+     const explicitTotal = codexPlusUsageFieldNumber(source, ["totalTokens", "total_tokens"]);
+     if ([input, explicitInput, cached, cacheWrite, output, explicitTotal].every((value) => value == null)) return null;
+-    const inputFromTotal = explicitTotal != null && output != null ? Math.max(0, explicitTotal - output) : null;
+-    const inputTotal = Math.max(0, ...[input, explicitInput, cached, cacheWrite, inputFromTotal].filter((value) => value != null));
+-    const total = Math.max(explicitTotal ?? 0, (input ?? 0) + (output ?? 0), (cached ?? 0) + (cacheWrite ?? 0) + (output ?? 0));
+-    return { input: inputTotal, cached: cached ?? 0, output: output ?? 0, total };
++    const separateCache = cacheWrite != null || source.cache_read_input_tokens != null || source.cacheReadInputTokens != null;
++    const billedInput = input != null ? input + (separateCache ? (cached ?? 0) + (cacheWrite ?? 0) : 0) : null;
++    const inputFromTotal = explicitTotal != null && output != null && explicitTotal >= output ? explicitTotal - output : null;
++    const inputTotal = explicitInput ?? billedInput ?? inputFromTotal;
++    const total = explicitTotal ?? (inputTotal ?? 0) + (output ?? 0);
++    return {
++      input: inputTotal ?? 0,
++      cached: cached ?? 0,
++      output: output ?? 0,
++      total,
++      hasCache: cached != null && inputTotal != null && cached <= inputTotal,
++    };
+   }
+ 
+   function codexPlusUsageClamp(value, minimum, maximum) {
+@@ -662,10 +702,11 @@
+   }
+ 
+   function codexPlusUsageFirstString(source, keys) {
+-    const value = keys
+-      .map((key) => source?.[key])
+-      .find((candidate) => typeof candidate === "string" && candidate.trim());
+-    return String(value || "").trim();
++    for (const key of keys) {
++      const value = source?.[key];
++      if (typeof value === "string" && value.trim()) return value.trim();
++    }
++    return "";
+   }
+ 
+   function codexPlusUsageBaseName(value) {
+@@ -687,15 +728,12 @@
+       ? item.commandActions
+       : Array.isArray(item?.command_actions) ? item.command_actions : [];
+     const parsed = Array.isArray(item?.parsed_cmd) ? item.parsed_cmd : [];
++    if (!actions.length && !parsed.length && !item?.command) return "";
+     return [
+       Array.isArray(item?.command) ? item.command.join(" ") : item?.command,
+       ...actions.map((entry) => codexPlusUsageFirstString(entry, ["command", "cmd"])),
+       ...parsed.map((entry) => codexPlusUsageFirstString(entry, ["path", "cmd", "name"])),
+     ].filter((value) => typeof value === "string" && value.trim()).join("\n");
+-  }
+-
+-  function codexPlusUsageSkillNamesFromCommand(item) {
+-    return codexPlusUsageSkillNamesFromText(codexPlusUsageCommandText(item));
+   }
+ 
+   function codexPlusUsageSkillNames(item) {
+@@ -719,7 +757,7 @@
+     };
+   }
+ 
+-  function codexPlusUsageToolKind(item) {
++  function codexPlusUsageToolKind(item, command) {
+     const typeRaw = String(item?.type || "").trim();
+     const type = codexPlusUsageItemType(typeRaw);
+     const server = codexPlusUsageFirstString(item, ["server", "serverName", "server_name", "mcpServer", "mcp_server"]);
+@@ -728,7 +766,6 @@
+     const plugin = codexPlusUsageFirstString(item, ["pluginId", "plugin_id"]);
+     const script = codexPlusUsageFirstString(item, ["scriptPath", "script_path"]);
+     const label = codexPlusUsageFirstString(item, ["label", "title"]);
+-    const command = codexPlusUsageCommandText(item);
+     const identity = [typeRaw, server, tool, namespace, plugin, script, label].join(" ").toLowerCase();
+     const fallback = (tool || label || namespace || server || typeRaw || "tool").slice(0, 80);
+     const result = (key, name = "") => {
+@@ -768,9 +805,10 @@
+   }
+ 
+   function codexPlusUsageAttributedToolKind(turn, item) {
+-    const hintedSkills = codexPlusUsageSkillNamesFromCommand(item);
++    const command = codexPlusUsageCommandText(item);
++    const hintedSkills = command ? codexPlusUsageSkillNamesFromText(command) : [];
+     if (hintedSkills.length) turn.activeSkills = hintedSkills;
+-    const base = codexPlusUsageToolKind(item);
++    const base = codexPlusUsageToolKind(item, command);
+     if (["hook", "mcp", "memory"].includes(base.key)) return base;
+     const skill = String(turn?.activeSkills?.at(-1) || "").trim();
+     return skill ? codexPlusUsageSkillKind(skill) : base;
+@@ -825,14 +863,7 @@
+       totalInputSeen: Number.isFinite(totalUsageSeen?.input) ? totalUsageSeen.input : null,
+       totalCachedInputSeen: Number.isFinite(totalUsageSeen?.cached) ? totalUsageSeen.cached : null,
+       totalTokenSeen: Number.isFinite(totalUsageSeen?.total) ? totalUsageSeen.total : null,
+-      contextTokens: null,
+-      contextWindow: null,
+-      firstTokenAt: null,
+-      decodeStartedAt: null,
+-      decodeMs: 0,
+-      pendingDecodeMs: 0,
+-      pendingOutput: 0,
+-      settledCalls: [],
++      measurement: null,
+       activeSkills: [],
+       historySeeded: false,
+       observedFromStart: false,
+@@ -847,28 +878,6 @@
+     };
+   }
+ 
+-  function codexPlusUsageFlushDecode(turn, at) {
+-    if (!turn || turn.decodeStartedAt == null) return;
+-    const duration = Math.max(0, at - turn.decodeStartedAt);
+-    turn.decodeMs += duration;
+-    turn.pendingDecodeMs += duration;
+-    turn.decodeStartedAt = null;
+-    codexPlusUsageSettleCall(turn, at);
+-  }
+-
+-  // 输出 token 与它的解码时长要成对结算；用量通知晚于调用结束也不会拉低分母。
+-  function codexPlusUsageSettleCall(turn, at) {
+-    if (!turn || !(turn.pendingDecodeMs > 0) || !(turn.pendingOutput > 0)) return;
+-    const call = { output: turn.pendingOutput, decodeMs: turn.pendingDecodeMs };
+-    if (Number.isFinite(at)) call.observedAt = at;
+-    turn.settledCalls.push(call);
+-    if (turn.settledCalls.length > codexPlusUsageMaxLiveSamples) {
+-      turn.settledCalls.splice(0, turn.settledCalls.length - codexPlusUsageMaxLiveSamples);
+-    }
+-    turn.pendingDecodeMs = 0;
+-    turn.pendingOutput = 0;
+-  }
+-
+   function codexPlusUsageCloseActiveTools(turn, at) {
+     if (!turn?.activeTools?.size) return;
+     for (const [id, tool] of turn.activeTools) {
+@@ -880,7 +889,7 @@
+   function codexPlusUsageCallSample(turn, previous, deltas, at, current) {
+     const value = (key) => {
+       const lastCall = Number(previous?.[key]);
+-      if (Number.isFinite(lastCall) && lastCall > 0) return lastCall;
++      if (Number.isFinite(lastCall) && (lastCall > 0 || (key === "cached" && previous.hasCache))) return lastCall;
+       return Math.max(0, Number(deltas?.[key]) || 0);
+     };
+     const sample = {
+@@ -890,7 +899,8 @@
+       cached: value("cached"),
+       output: value("output"),
+       total: value("total"),
+-      contextTokens: Number(current?.total) > 0 ? current.total : Number(previous?.total) || 0,
++      cumulativeTokens: current?.total,
++      hasCache: previous.hasCache === true,
+     };
+     return sample.total > 0 ? sample : null;
+   }
+@@ -932,16 +942,6 @@
+     const data = codexPlusUsageEventData(payload);
+     turn.lastEventAt = at;
+ 
+-    if (method === "item/agentMessage/delta"
+-        || method === "item/reasoning/textDelta"
+-        || method === "item/reasoning/summaryTextDelta") {
+-      if (typeof data.delta === "string" && data.delta.length > 0) {
+-        if (turn.firstTokenAt == null) turn.firstTokenAt = at;
+-        if (turn.decodeStartedAt == null) turn.decodeStartedAt = at;
+-      }
+-      return turn;
+-    }
+-
+     if (method === "hook/started" || method === "hook/completed") {
+       const run = data.run || {};
+       const id = `hook:${run.id || `${run.eventName || "hook"}:${run.startedAt || at}`}`;
+@@ -976,7 +976,6 @@
+     if (method === "item/started") {
+       const item = data.item;
+       if (item?.id && codexPlusUsageIsToolItem(item.type)) {
+-        codexPlusUsageFlushDecode(turn, at);
+         if (!turn.activeTools.has(item.id)) {
+           const kind = codexPlusUsageAttributedToolKind(turn, item);
+           turn.activeTools.set(item.id, { ...kind, startedAt: at });
+@@ -1013,25 +1012,33 @@
+           });
+         }
+       }
+-      if (["agentmessage", "plan"].includes(codexPlusUsageItemType(item?.type))) codexPlusUsageFlushDecode(turn, at);
+       return turn;
+     }
+ 
+     if (method === "thread/tokenUsage/updated") {
+       const usage = data.tokenUsage || data.token_usage || {};
+       const total = usage.total || usage;
+-      const last = usage.last || total;
++      const last = usage.last;
+       const current = codexPlusUsageTokenTotals(total);
+       if (!current) return turn;
+       const previous = codexPlusUsageTokenTotals(last)
+         ?? { input: 0, cached: 0, output: 0, total: 0 };
+-      const contextWindow = codexPlusUsageNumber(usage.modelContextWindow ?? usage.model_context_window);
+-      if (contextWindow && contextWindow > 0) turn.contextWindow = contextWindow;
+-      const contextTokens = previous.total ?? current.total;
+-      if (contextTokens != null) turn.contextTokens = contextTokens;
+-      // 同一累计值已经计入过就整条丢弃，重放的旧通知不再重复累加。
+-      if (current.total != null && turn.appliedTotals?.has(current.total)) {
++      // 累计计数未增长时，重复通知不回写缓存或上下文。
++      if ((turn.appliedTotals.size && current.total < turn.totalTokenSeen) || turn.appliedTotals.has(current.total)) {
+         return turn;
++      }
++      if (last) {
++        turn.measurement = {
++          ...codexPlusUsageMeasurement({
++            total_tokens: last.totalTokens ?? last.total_tokens,
++            input_tokens: last.inputTokens ?? last.input_tokens,
++            cached_input_tokens: last.cachedInputTokens ?? last.cached_input_tokens,
++            output_tokens: last.outputTokens ?? last.output_tokens,
++            context_window: usage.modelContextWindow ?? usage.model_context_window,
++          }),
++          cumulativeOutput: current.output,
++          turnId: turn.turnId,
++        };
+       }
+       const samples = [
+         ["inputTokens", "totalInputSeen", current.input, previous.input],
+@@ -1079,11 +1086,6 @@
+         );
+         const lastCallTokens = previous.total > 0 ? previous.total : outputDelta;
+         if (lastCallTokens > 0) turn.lastCallTokens = lastCallTokens;
+-        const output = previous.output > 0 ? previous.output : outputDelta;
+-        if (output > 0) {
+-          turn.pendingOutput += output;
+-          codexPlusUsageSettleCall(turn, at);
+-        }
+       }
+       turn.skipMatchingUsage = false;
+       turn.lastHistorySample = null;
+@@ -1094,7 +1096,6 @@
+       const completedAt = codexPlusUsageNumber(data.turn?.completedAt);
+       const durationMs = codexPlusUsageNumber(data.turn?.durationMs);
+       const end = completedAt != null ? completedAt * 1000 : (durationMs != null ? turn.startedAt + durationMs : at);
+-      codexPlusUsageFlushDecode(turn, end);
+       codexPlusUsageCloseActiveTools(turn, end);
+       turn.completedAt = Math.max(turn.startedAt, end);
+       turn.status = String(data.turn?.status || "completed");
+@@ -1104,159 +1105,106 @@
+     return turn;
+   }
+ 
+-  function codexPlusUsageDecodeSpeed(outputTokens, decodeMs) {
+-    return outputTokens > 0 && decodeMs > 0 ? outputTokens / (decodeMs / 1000) : null;
+-  }
+-
+-  function codexPlusUsageSettledSpeed(calls, now = null, windowMs = 0) {
+-    const valid = [];
+-    for (const call of Array.isArray(calls) ? calls : []) {
+-      const tokens = codexPlusUsageNumber(call?.output);
+-      const duration = codexPlusUsageNumber(call?.decodeMs);
+-      if (tokens < codexPlusUsageSpeedMinimumOutputTokens
+-          || duration < codexPlusUsageSpeedMinimumDecodeMs) {
+-        continue;
+-      }
+-      const rate = codexPlusUsageDecodeSpeed(tokens, duration);
+-      if (rate == null || rate > codexPlusUsageSpeedPeak) continue;
+-      valid.push({
+-        output: tokens,
+-        decodeMs: duration,
+-        observedAt: Number.isFinite(call?.observedAt) ? call.observedAt : null,
+-      });
+-    }
+-    if (!valid.length) return null;
+-    let selected = valid;
+-    if (Number.isFinite(now) && windowMs > 0) {
+-      const timed = valid.filter((call) => call.observedAt != null);
+-      if (timed.length) {
+-        const recent = timed.filter((call) => call.observedAt >= now - windowMs);
+-        // 空闲时保持最后一个有效读数，不能让速度自己衰减成假值。
+-        selected = recent.length ? recent : [timed[timed.length - 1]];
+-      }
+-    }
+-    let output = 0;
+-    let decodeMs = 0;
+-    for (const call of selected) {
+-      output += call.output;
+-      decodeMs += call.decodeMs;
+-    }
+-    return codexPlusUsageDecodeSpeed(output, decodeMs);
+-  }
+-
+-  // 主指标优先使用逐调用解码窗口；整轮墙钟只在历史数据缺少调用时间轴时兜底。
+-  function codexPlusUsageModelWindowSpeed(turn, now) {
+-    if (!turn) return null;
+-    const end = turn.completedAt ?? (Number.isFinite(now) ? now : Date.now());
+-    const settledCalls = Array.isArray(turn.settledCalls) ? turn.settledCalls : [];
+-    if (settledCalls.length) {
+-      const settled = codexPlusUsageSettledSpeed(
+-        settledCalls,
+-        end,
+-        codexPlusUsageSpeedWindowMs,
+-      );
+-      return settled == null ? null : Math.min(settled, codexPlusUsageSpeedPeak);
+-    }
+-    const wallMs = Math.max(0, end - turn.startedAt);
+-    const ttftMs = turn.firstTokenAt == null
+-      ? 0
+-      : codexPlusUsageClamp(turn.firstTokenAt - turn.startedAt, 0, wallMs);
+-    // 进行中的工具也要扣掉，否则工具跑多久速度就掉多久。
+-    const intervals = turn.toolIntervals.slice();
+-    for (const tool of turn.activeTools?.values?.() ?? []) {
+-      if (Number.isFinite(tool?.startedAt)) intervals.push([tool.startedAt, end]);
+-    }
+-    const toolMs = codexPlusUsageMergedDuration(intervals);
+-    const windowMs = Math.max(0, wallMs - ttftMs - Math.min(toolMs, wallMs - ttftMs));
+-    const outputTokens = codexPlusUsageNumber(turn.outputTokens);
+-    if (outputTokens < codexPlusUsageSpeedMinimumOutputTokens) return null;
+-    const windowSpeed = windowMs >= codexPlusUsageSpeedMinimumDecodeMs
+-      ? codexPlusUsageDecodeSpeed(outputTokens, windowMs)
+-      : null;
+-    // shortcut: 历史回填或工具覆盖整个窗口时用墙钟近似，宿主恢复 decode 事件后应优先走逐调用窗口。
+-    const speed = windowSpeed
+-      ?? (wallMs >= codexPlusUsageSpeedMinimumDecodeMs
+-        ? codexPlusUsageDecodeSpeed(outputTokens, wallMs)
+-        : null);
+-    // 统计窗口刚跨过一个工具时可能只剩几毫秒；真实峰值约 400 tok/s，超出即视为分母失真。
+-    return speed == null ? null : Math.min(speed, codexPlusUsageSpeedPeak);
+-  }
+-
+   function codexPlusUsageNeedsHistoryRefresh(turn) {
+     if (!turn) return false;
+     if (!(turn.usageSamples > 0) || !(turn.outputTokens > 0)) return true;
+-    if (turn.historySeeded) return false;
+-    return !turn.observedFromStart;
+-  }
+-
+-  function codexPlusUsageAverageSpeed(calls) {
+-    return codexPlusUsageSettledSpeed(calls);
+-  }
+-
+-  function codexPlusUsageFormatSpeed(value) {
+-    const clamped = Math.max(0, Number(value) || 0);
+-    return clamped >= 10 ? String(Math.round(clamped)) : String(Math.round(clamped * 10) / 10);
+-  }
+-
+-  function codexPlusUsageContextSnapshot(turn, liveContext) {
+-    const currentWindow = codexPlusUsageNumber(
+-      liveContext?.contextWindow
+-      ?? liveContext?.modelContextWindow
+-      ?? liveContext?.context_window,
+-    );
+-    const currentTokens = codexPlusUsageNumber(
+-      liveContext?.contextTokens
+-      ?? liveContext?.contextUsed
+-      ?? liveContext?.context_used
+-      ?? liveContext?.totalTokens,
+-    );
+-    const window = currentWindow > 0 ? currentWindow : turn?.contextWindow;
+-    const tokens = currentTokens ?? codexPlusUsageNumber(turn?.contextTokens);
+-    const percent = window > 0 && tokens != null
+-      ? codexPlusUsageClamp(tokens / window * 100, 0, 100)
+-      : null;
+-    return { percent, window, tokens };
+-  }
+-
+-  function codexPlusUsageLatestLiveContext(events) {
+-    if (!Array.isArray(events)) return null;
+-    let contextTokens = null;
+-    let contextWindow = null;
+-    for (const event of events) {
+-      const tokens = codexPlusUsageNumber(
+-        event?.total_tokens
+-        ?? event?.totalTokens
+-        ?? event?.context_tokens
+-        ?? event?.contextTokens,
+-      );
+-      const window = codexPlusUsageNumber(
+-        event?.context_window
+-        ?? event?.contextWindow
+-        ?? event?.model_context_window
+-        ?? event?.modelContextWindow,
+-      );
+-      if (tokens != null) contextTokens = tokens;
+-      if (window > 0) contextWindow = window;
+-    }
+-    return contextTokens != null || contextWindow != null
+-      ? { contextTokens, contextWindow }
+-      : null;
++    return !turn.historySeeded && !turn.observedFromStart;
++  }
++
++  function codexPlusUsageMeasurement(event) {
++    const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
++    const input = count(event?.input_tokens);
++    const cached = count(event?.cached_input_tokens);
++    const output = count(event?.output_tokens);
++    const tokens = count(event?.total_tokens) ?? (input != null && output != null ? input + output : null);
++    const window = count(event?.context_window);
++    const cacheCounts = input > 0 && cached != null && cached <= input ? { input, cached } : null;
++    return {
++      cache: cacheCounts ? cached / input : null,
++      cacheCounts,
++      context: { percent: tokens != null && window > 0 ? tokens / window * 100 : null, tokens, window },
++    };
++  }
++
++  function codexPlusUsageLatestLiveMeasurement(events) {
++    const latest = Array.isArray(events) ? events.at(-1) : null;
++    if (!latest) return null;
++    let start = events.length - 1;
++    while (latest.turn_id && start > 0 && events[start - 1]?.turn_id === latest.turn_id) start -= 1;
++    let tokens = 0;
++    let seconds = 0;
++    let previousOutput = null;
++    let previousTime = NaN;
++    for (let index = start; index < events.length; index += 1) {
++      const current = events[index];
++      const output = current.turn_output_tokens;
++      const time = Date.parse(current.t);
++      if (!Number.isSafeInteger(output) || output < 0 || !Number.isFinite(time) || output === previousOutput) continue;
++      const delta = previousOutput == null ? 0 : output - previousOutput;
++      const interval = (time - previousTime) / 1000;
++      previousOutput = output;
++      previousTime = time;
++      if (delta < 0) {
++        tokens = 0;
++        seconds = 0;
++        continue;
++      }
++      if (!(interval >= 0.5 && interval <= 120) || delta / interval > 5000) continue;
++      tokens += delta;
++      seconds += interval;
++    }
++    return {
++      ...codexPlusUsageMeasurement(latest),
++      cumulativeOutput: latest.turn_output_tokens,
++      turnId: latest.turn_id,
++      speed: seconds > 0 ? tokens / seconds : null,
++      speedSource: seconds > 0 ? "throughput" : "none",
++    };
++  }
++
++  function codexPlusUsageSharedService() {
++    const service = codexPlusUsageExtensionContext?.get("codexpp.usage");
++    return service?.measurementVersion === 1 ? service : null;
++  }
++
++  function codexPlusUsageCurrentMetrics() {
++    const id = codexPlusUsageState.threadId;
++    const service = codexPlusUsageSharedService();
++    if (service) {
++      const snapshot = id ? service.cached(id) : null;
++      return {
++        speed: snapshot?.decodeSpeed ?? snapshot?.outputThroughput,
++        speedSource: snapshot?.decodeSpeed != null ? "decode" : snapshot?.outputThroughput != null ? "throughput" : "none",
++        cache: snapshot?.cache == null ? null : snapshot.cache / 100,
++        cacheCounts: snapshot?.cacheCounts,
++        context: { percent: snapshot?.context, window: snapshot?.modelContextWindow, tokens: snapshot?.contextTokens },
++      };
++    }
++    const tail = codexPlusUsageState.liveContextByThread.get(id);
++    const native = codexPlusUsageState.turns.get(id)?.measurement;
++    if (native && (!tail || (Number.isFinite(tail.cumulativeOutput) && native.cumulativeOutput > tail.cumulativeOutput))) {
++      return native.turnId && native.turnId === tail?.turnId
++        ? { ...native, speed: tail.speed, speedSource: tail.speedSource }
++        : native;
++    }
++    return tail ?? { context: {} };
++  }
++
++  function codexPlusUsageFormatSpeed(metrics, text) {
++    if (!Number.isFinite(metrics.speed)) return text.unavailable;
++    const rate = text.speed(Math.round(metrics.speed));
++    return metrics.speedSource === "throughput" ? text.approximateSpeed(rate) : rate;
+   }
+ 
+   function codexPlusUsageTurnSnapshot(turn, now) {
+     if (!turn) return null;
+     const at = Number.isFinite(now) ? now : Date.now();
+     const end = turn.completedAt ?? at;
+-    const turnMs = Math.max(0, end - turn.startedAt);
+-    let decodeMs = turn.decodeMs;
+-    if (turn.decodeStartedAt != null) decodeMs += Math.max(0, end - turn.decodeStartedAt);
+     const intervals = turn.toolIntervals.slice();
+     for (const tool of turn.activeTools.values()) {
+       if (Number.isFinite(tool?.startedAt)) intervals.push([tool.startedAt, end]);
+     }
+     const toolMs = codexPlusUsageMergedDuration(intervals);
+-    const ttftMs = turn.firstTokenAt == null ? null : codexPlusUsageClamp(turn.firstTokenAt - turn.startedAt, 0, turnMs);
+-    const otherMs = Math.max(0, turnMs - (ttftMs || 0) - decodeMs - toolMs);
+     const toolCalls = new Map();
+     const addToolCall = (detail, detailEnd = end) => {
+       if (!detail) return;
+@@ -1302,33 +1250,15 @@
+       .sort((left, right) => right.durationMs - left.durationMs
+         || right.count - left.count
+         || left.label.localeCompare(right.label));
+-    const context = codexPlusUsageContextSnapshot(
+-      turn,
+-      codexPlusUsageState.liveContextByThread.get(turn.threadId),
+-    );
+     return {
+-      speed: codexPlusUsageModelWindowSpeed(turn, end),
+-      averageSpeed: codexPlusUsageAverageSpeed(turn.settledCalls),
+-      ttftMs,
+-      decodeMs,
+       toolMs,
+-      otherMs,
+-      turnMs,
+       startedAt: turn.startedAt,
+       endedAt: end,
+       outputTokens: turn.outputTokens,
++      totalTokens: turn.totalTokens,
+       lastCallTokens: turn.lastCallTokens,
+       callSamples: turn.callSamples.slice(-codexPlusUsageMaxLiveSamples),
+-      contextPercent: context.percent,
+-      contextWindow: context.window,
+       toolDetails,
+-      usage: {
+-        input: turn.inputTokens,
+-        output: turn.outputTokens,
+-        cached: turn.cachedInputTokens,
+-        hitRate: turn.inputTokens > 0 ? Math.min(1, turn.cachedInputTokens / turn.inputTokens) : null,
+-        total: turn.totalTokens,
+-      },
+       samples: turn.usageSamples,
+       completed: turn.completedAt != null,
+       status: turn.status,
+@@ -1342,6 +1272,7 @@
+     const cumulatives = new Set();
+     for (const row of rows) {
+       const observedAt = Date.parse(row?.observed_at || row?.observedAt || row?.timestamp || row?.created_at || "");
++      if (row?.usage?.hasBreakdown === false) continue;
+       const usage = codexPlusUsageTokenTotals(row?.usage || row?.tokenUsage || row?.token_usage || row);
+       if (!Number.isFinite(observedAt) || !usage) continue;
+       const turnId = String(row?.turn_id || row?.turnId || "");
+@@ -1357,13 +1288,7 @@
+       const key = [observedAt, turnId, usage.input, usage.cached, usage.output, usage.total].join("|");
+       if (seen.has(key)) continue;
+       seen.add(key);
+-      const contextWindow = codexPlusUsageNumber(
+-        row?.usage?.contextLimit
+-        ?? row?.usage?.context_limit
+-        ?? row?.usage?.modelContextWindow
+-        ?? row?.usage?.model_context_window,
+-      );
+-      samples.push({ observedAt, turnId, ...usage, contextTokens: cumulative ?? usage.total, contextWindow });
++      samples.push({ observedAt, turnId, ...usage, cumulativeTokens: cumulative });
+     }
+     return samples.sort((left, right) => left.observedAt - right.observedAt);
+   }
+@@ -1374,7 +1299,7 @@
+     for (const collection of collections) {
+       for (const sample of Array.isArray(collection) ? collection : []) {
+         const turnId = String(sample?.turnId || "");
+-        const cumulative = codexPlusUsageNumber(sample?.contextTokens ?? sample?.contextUsed);
++        const cumulative = codexPlusUsageNumber(sample?.cumulativeTokens);
+         const key = cumulative != null
+           ? [turnId, cumulative, sample.input, sample.cached, sample.output, sample.total].join("|")
+           : [
+@@ -1423,8 +1348,6 @@
+     turn.skipMatchingUsage = true;
+     const latest = attempts[attempts.length - 1];
+     if (latest.total > 0) turn.lastCallTokens = latest.total;
+-    if (latest.contextTokens != null) turn.contextTokens = latest.contextTokens;
+-    if (latest.contextWindow && latest.contextWindow > 0) turn.contextWindow = latest.contextWindow;
+     if (!live || live.turnId !== turnId) {
+       turn.startedAt = attempts[0].observedAt;
+       turn.completedAt = attempts[attempts.length - 1].observedAt;
+@@ -1960,19 +1883,20 @@
+ 
+   function codexPlusUsageNormalizeGlobalDay(snapshot, source = "daily") {
+     if (!snapshot || !Number.isFinite(codexPlusUsageNumber(snapshot.total))) return null;
+-    const rawInput = codexPlusUsageNumber(snapshot.input) ?? 0;
+-    const cached = codexPlusUsageNumber(snapshot.cached) ?? codexPlusUsageNumber(snapshot.cache_read) ?? 0;
++    const rawInput = codexPlusUsageNumber(snapshot.input);
++    const cached = codexPlusUsageNumber(snapshot.cached) ?? codexPlusUsageNumber(snapshot.cache_read);
+     const output = codexPlusUsageNumber(snapshot.output) ?? 0;
+     const magpie = source === "magpie"
+       || snapshot.usageSource === "magpie"
+       || snapshot.source === "magpie";
+     // Magpie 的 input 是非缓存输入；本地日报的 input 是含缓存的总输入。
+-    const input = magpie ? rawInput : Math.max(0, rawInput - cached);
++    const cacheKnown = rawInput != null && cached != null && (magpie || cached <= rawInput);
++    const input = cacheKnown ? rawInput - (magpie ? 0 : cached) : null;
+     return {
+       input,
+-      cached,
++      cached: cacheKnown ? cached : null,
+       output,
+-      inputTotal: input + cached,
++      inputTotal: cacheKnown ? input + cached : null,
+       total: codexPlusUsageNumber(snapshot.total),
+       calls: codexPlusUsageNumber(snapshot.calls) ?? 0,
+     };
+@@ -2152,6 +2076,7 @@
+     let magpieDays = 0;
+     let ledgerDays = 0;
+     let dailyDays = 0;
++    let cacheKnown = true;
+     for (const key of keys) {
+       const day = codexPlusUsageGlobalDayUsage(key, dayOptions);
+       if (!day) continue;
+@@ -2165,14 +2090,20 @@
+       aggregate.cached += day.cached;
+       aggregate.inputTotal += day.inputTotal;
+       aggregate.calls += day.calls;
++      cacheKnown &&= day.inputTotal != null;
+     }
+     codexPlusUsageState.globalUsageCoverage = { available, total: keys.length };
+     codexPlusUsageState.globalUsageSourceCoverage = { magpie: magpieDays, ledger: ledgerDays, daily: dailyDays };
+     const result = available ? aggregate : null;
+     if (result) {
+-      result.hitRate = result.inputTotal > 0
+-        ? Math.min(1, result.cached / result.inputTotal)
++      result.hitRate = cacheKnown && result.inputTotal > 0
++        ? result.cached / result.inputTotal
+         : null;
++      if (!cacheKnown) {
++        result.input = null;
++        result.cached = null;
++        result.inputTotal = null;
++      }
+     }
+     codexPlusUsageState.globalUsageAggregate = result;
+     return result;
+@@ -2395,14 +2326,13 @@
+       codexPlusUsageState.globalUsageLoading = false;
+       codexPlusUsageState.globalUsagePromise = null;
+       if (!codexPlusUsageState.disposed) {
+-        codexPlusUsageRender(codexPlusUsageTurnSnapshot(codexPlusUsageState.turns.get(codexPlusUsageState.threadId), Date.now()));
++        codexPlusUsageQueueRender();
+       }
+     });
+     return codexPlusUsageState.globalUsagePromise;
+   }
+ 
+   function codexPlusUsageTaskUsage(snapshot, now = Date.now()) {
+-    const local = snapshot?.usage || null;
+     const state = codexPlusUsageState;
+     const maxAge = Number.isFinite(state.magpieUsageMaxAgeMs)
+       ? state.magpieUsageMaxAgeMs
+@@ -2412,27 +2342,32 @@
+       && now - state.magpieUsage.fetchedAt <= maxAge
+       && typeof state.magpieUsage.sessions?.get === "function";
+     const session = fresh ? state.magpieUsage.sessions.get(state.threadId) : null;
+-    if (!local && !session) return null;
+-    const localCached = codexPlusUsageNumber(local?.cached) ?? 0;
+-    const localInput = Math.max(0, (codexPlusUsageNumber(local?.input) ?? 0) - localCached);
+-    const input = Math.max(localInput, codexPlusUsageNumber(session?.input) ?? 0);
+-    const cached = Math.max(localCached, codexPlusUsageNumber(session?.cached) ?? 0);
+-    const output = Math.max(
+-      codexPlusUsageNumber(local?.output) ?? 0,
+-      codexPlusUsageNumber(session?.output) ?? 0,
+-    );
+-    const inputTotal = input + cached;
++    if (session && [session.input, session.cached, session.output].every(Number.isFinite)) {
++      const inputTotal = session.input + session.cached;
++      return { ...session, inputTotal, hitRate: inputTotal > 0 ? session.cached / inputTotal : null, source: "magpie" };
++    }
++    const history = state.historyThreadId === state.threadId ? state.historySamples : [];
++    const samples = codexPlusUsageMergeHistorySamples(history, snapshot?.callSamples);
++    if (!samples.length) return null;
++    let inputTotal = 0;
++    let cached = 0;
++    let output = 0;
++    let cacheKnown = true;
++    for (const sample of samples) {
++      inputTotal += sample.input;
++      cached += sample.cached;
++      output += sample.output;
++      if (sample.input > 0 && !sample.hasCache) cacheKnown = false;
++    }
+     return {
+-      input,
+-      cached,
++      input: cacheKnown ? inputTotal - cached : null,
++      inputTotal,
++      cached: cacheKnown ? cached : null,
+       output,
+       total: inputTotal + output,
+-      hitRate: inputTotal > 0 ? Math.min(1, cached / inputTotal) : null,
+-      calls: Math.max(
+-        codexPlusUsageNumber(snapshot?.samples) ?? 0,
+-        codexPlusUsageNumber(session?.calls) ?? 0,
+-      ),
+-      source: session ? "magpie" : "local",
++      hitRate: cacheKnown && inputTotal > 0 ? cached / inputTotal : null,
++      calls: samples.length,
++      source: "local",
+     };
+   }
+ 
+@@ -2445,7 +2380,7 @@
+     const text = codexPlusUsageText();
+     const usage = codexPlusUsageSelectedUsage(snapshot);
+     if (codexPlusUsageState.range === "task") {
+-      return { label: text.labels.task, value: usage?.total ?? null, usage };
++      return { label: usage?.source === "local" ? text.labels.recordedTask : text.labels.task, value: usage?.total ?? null, usage };
+     }
+     const base = text.labels[codexPlusUsageState.range] || text.labels.custom;
+     const coverage = codexPlusUsageState.globalUsageCoverage;
+@@ -2475,7 +2410,7 @@
+   function codexPlusUsageRefreshLiveContext(threadId, force = false) {
+     const id = codexPlusUsageNormalizeThreadId(threadId);
+     const bridge = window.__codexSessionDeleteBridge;
+-    if (!id || typeof bridge !== "function" || codexPlusUsageState.disposed) {
++    if (!id || typeof bridge !== "function" || codexPlusUsageState.disposed || codexPlusUsageSharedService()) {
+       return Promise.resolve(false);
+     }
+     const existing = codexPlusUsageState.liveContextPromises.get(id);
+@@ -2488,20 +2423,11 @@
+     const promise = Promise.resolve(bridge("/thread-usage-live", { session_id: id }))
+       .then((result) => {
+         if (codexPlusUsageState.disposed || result?.status !== "ok") return false;
+-        const live = codexPlusUsageLatestLiveContext(result.events);
++        const live = codexPlusUsageLatestLiveMeasurement(result.events);
+         if (!live) return false;
+-        const previous = codexPlusUsageState.liveContextByThread.get(id) || {};
+-        codexPlusUsageState.liveContextByThread.set(id, {
+-          contextTokens: live.contextTokens ?? previous.contextTokens,
+-          contextWindow: live.contextWindow > 0 ? live.contextWindow : previous.contextWindow,
+-        });
++        codexPlusUsageState.liveContextByThread.set(id, live);
+         codexPlusUsageTrimMap(codexPlusUsageState.liveContextByThread, codexPlusUsageMaxTurns, id);
+         codexPlusUsageTrimMap(codexPlusUsageState.liveContextFetchedAt, codexPlusUsageMaxTurns, id);
+-        const turn = codexPlusUsageState.turns.get(id);
+-        if (turn) {
+-          if (live.contextTokens != null) turn.contextTokens = live.contextTokens;
+-          if (live.contextWindow > 0) turn.contextWindow = live.contextWindow;
+-        }
+         return true;
+       })
+       .catch(() => false)
+@@ -2517,13 +2443,16 @@
+       && Date.now() - codexPlusUsageState.historyFetchedAt < 15_000;
+     if (!force && fresh) return;
+     if (codexPlusUsageState.historyPromise) return codexPlusUsageState.historyPromise;
++    const generation = ++codexPlusUsageState.historyGeneration;
++    const current = () => !codexPlusUsageState.disposed && codexPlusUsageState.threadId === threadId
++      && codexPlusUsageState.historyGeneration === generation;
+     codexPlusUsageState.historyLoading = true;
+     codexPlusUsageState.historyError = "";
+-    codexPlusUsageRender(codexPlusUsageTurnSnapshot(codexPlusUsageState.turns.get(threadId), Date.now()));
++    codexPlusUsageQueueRender();
+     codexPlusUsageState.historyPromise = (async () => {
+       try {
+-        const result = await window.codexPlus.call("/thread-usage-history", { session_id: threadId });
+-        if (codexPlusUsageState.disposed || codexPlusUsageState.threadId !== threadId) return;
++        const result = await Promise.resolve().then(() => window.codexPlus.call("/thread-usage-history", { session_id: threadId }));
++        if (!current()) return;
+         const latestSamples = codexPlusUsageHistorySamples(result);
+         // 换线程必须从空白开始累积，否则上一个线程的调用会混进本轮统计。
+         const previousSamples = codexPlusUsageState.historyThreadId === threadId
+@@ -2539,14 +2468,14 @@
+         codexPlusUsageState.historyFetchedAt = Date.now();
+         codexPlusUsageSeedHistoryTurn(threadId);
+       } catch (error) {
+-        if (codexPlusUsageState.threadId === threadId) {
++        if (current()) {
+           codexPlusUsageState.historyError = String(error?.message || error);
+         }
+       } finally {
+-        if (!codexPlusUsageState.disposed) {
++        if (current()) {
+           codexPlusUsageState.historyLoading = false;
+           codexPlusUsageState.historyPromise = null;
+-          codexPlusUsageRender(codexPlusUsageTurnSnapshot(codexPlusUsageState.turns.get(codexPlusUsageState.threadId), Date.now()));
++          codexPlusUsageQueueRender();
+         }
+       }
+     })();
+@@ -2559,7 +2488,7 @@
+     }
+     codexPlusUsageState.historyRetryTimer = window.setTimeout(() => {
+       codexPlusUsageState.historyRetryTimer = 0;
+-      if (codexPlusUsageState.disposed || codexPlusUsageState.threadId !== threadId) return;
++      if (codexPlusUsageState.disposed || document.hidden || codexPlusUsageState.threadId !== threadId) return;
+       if (!codexPlusUsageNeedsHistoryRefresh(codexPlusUsageState.turns.get(threadId))) return;
+       void codexPlusUsageLoadHistory(true);
+     }, 1200);
+@@ -2569,7 +2498,7 @@
+     const cards = [...document.querySelectorAll("[data-composer-surface-variant]")];
+     let fallback = null;
+     for (const card of cards) {
+-      if (!visibleElement(card) || card.closest("[data-codex-plus-ext]")) continue;
++      if (card.closest('[data-codex-plus-ext], [data-app-shell-active-page="false"]') || !visibleElement(card)) continue;
+       fallback = card;
+       if (card.querySelector('.ProseMirror[contenteditable="true"], textarea:not(:disabled):not([readonly]), [role="textbox"][contenteditable="true"]')) {
+         return card;
+@@ -2584,7 +2513,7 @@
+       ?.querySelector("[data-above-composer-conversation-id]")
+       ?.getAttribute("data-above-composer-conversation-id");
+     const inThread = composerRoot?.getAttribute("data-composer-placement") === "thread";
+-    const fromSidebar = inThread
++    const fromSidebar = inThread && !fromComposer
+       ? document
+         .querySelector('[data-app-action-sidebar-thread-selected="true"][data-app-action-sidebar-thread-id]')
+         ?.getAttribute("data-app-action-sidebar-thread-id")
+@@ -2634,13 +2563,20 @@
+     if (method === "turn/started") turn.observedFromStart = true;
+     turn = codexPlusUsageApplyEvent(turn, method, data, Date.now());
+     codexPlusUsageRememberTurn(turn);
++    if (codexPlusUsageState.threadId !== threadId) return;
+     if (method === "turn/completed" && codexPlusUsageNeedsHistoryRefresh(turn)) {
++      if (document.hidden) {
++        codexPlusUsageState.historyThreadId = "";
++        return;
++      }
+       void codexPlusUsageLoadHistory(true);
+       codexPlusUsageScheduleHistoryRetry(threadId);
+     }
+-    if (codexPlusUsageState.threadId === threadId) {
+-      codexPlusUsageRender(codexPlusUsageTurnSnapshot(turn, Date.now()));
+-      codexPlusUsageSchedule(codexPlusUsageActiveTickMs);
++    // 工具开始与结束仍逐笔记账，收起的药丸只显示速度、命中率与完成状态。
++    if (method === "turn/started" || method === "turn/completed" || method === "thread/tokenUsage/updated"
++        || codexPlusUsageState.popover?.hidden === false) {
++      codexPlusUsageQueueRender();
++      if (method === "turn/started") codexPlusUsageSchedule(codexPlusUsageActiveTickMs);
+     }
+   }
+ 
+@@ -2704,7 +2640,6 @@
+   function codexPlusUsageEnsureNode(card, footerHost = codexPlusUsageComposerFooterHost(card)) {
+     const fallbackHost = card?.parentElement;
+     if (!fallbackHost) return null;
+-    codexPlusUsageState.card = card;
+     let node = codexPlusUsageState.node;
+     if (node && codexPlusUsageNodePlaced(node, card, footerHost)) return node;
+     if (!node) {
+@@ -2815,7 +2750,7 @@
+     popover.hidden = true;
+     popover.innerHTML = `
+       <div class="codex-plus-throughput-popover-head">
+-        <div class="codex-plus-throughput-popover-head-left">
++        <span class="codex-plus-throughput-popover-title" data-label="title"></span>
+           <button class="codex-plus-throughput-theme-toggle" type="button" role="switch" aria-checked="false" data-role="theme-toggle">
+             <span class="codex-plus-throughput-theme-track" aria-hidden="true">
+               <span class="codex-plus-throughput-theme-icon codex-plus-throughput-theme-sun"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg></span>
+@@ -2823,22 +2758,27 @@
+               <span class="codex-plus-throughput-theme-icon codex-plus-throughput-theme-moon"><svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg></span>
+             </span>
+           </button>
+-          <span class="codex-plus-throughput-popover-title" data-label="title"></span>
+-        </div>
+-        <div class="codex-plus-throughput-popover-head-right">
+-          <span class="codex-plus-throughput-popover-value" data-role="value"></span>
+-          <span class="codex-plus-throughput-average-separator">/</span>
+-          <span class="codex-plus-throughput-average-label" data-label="averageSpeed"></span>
+-          <span class="codex-plus-throughput-average-value" data-role="average-value"></span>
+-        </div>
++      </div>
++      <div class="codex-plus-throughput-metric">
++        <span data-role="speed-label"></span>
++        <strong class="codex-plus-throughput-popover-value" data-role="value"></strong>
+       </div>
+       <div class="codex-plus-throughput-context">
++        <div class="codex-plus-throughput-metric">
++          <span data-label="context"></span>
++          <strong class="codex-plus-throughput-context-value" data-field="context"></strong>
++        </div>
++        <div class="codex-plus-throughput-metric-counts" data-field="contextCounts"></div>
+         <div class="codex-plus-throughput-context-track" aria-hidden="true"><span class="codex-plus-throughput-context-fill" data-role="context-fill"></span></div>
+-        <span class="codex-plus-throughput-context-value" data-field="context">--</span>
+       </div>
++      <div class="codex-plus-throughput-metric">
++        <span data-label="latestCache"></span>
++        <strong class="codex-plus-throughput-context-value" data-field="latestCache"></strong>
++      </div>
++      <div class="codex-plus-throughput-metric-counts" data-field="cacheCounts"></div>
++      <div class="codex-plus-throughput-popover-rule"></div>
+       <div class="codex-plus-throughput-popover-rows">
+         <button class="codex-plus-throughput-popover-row" type="button" data-row="tool" data-interactive="true" data-role="tool-toggle" aria-expanded="false">
+-          <span class="codex-plus-throughput-popover-dot"></span>
+           <span class="codex-plus-throughput-popover-label" data-label="tool"></span>
+           <span class="codex-plus-throughput-popover-number-group"><span class="codex-plus-throughput-popover-number" data-field="tool"></span><span class="codex-plus-throughput-popover-arrow" aria-hidden="true"></span></span>
+         </button>
+@@ -2846,12 +2786,11 @@
+       <div class="codex-plus-throughput-popover-panel" data-role="tool-panel" hidden></div>
+       <div class="codex-plus-throughput-popover-rule"></div>
+       <div class="codex-plus-throughput-popover-rows">
+-        <div class="codex-plus-throughput-popover-row" data-row="input"><span class="codex-plus-throughput-popover-dot"></span><span class="codex-plus-throughput-popover-label" data-label="input"></span><span class="codex-plus-throughput-popover-number" data-field="input"></span></div>
+-        <div class="codex-plus-throughput-popover-row" data-row="output"><span class="codex-plus-throughput-popover-dot"></span><span class="codex-plus-throughput-popover-label" data-label="output"></span><span class="codex-plus-throughput-popover-number" data-field="output"></span></div>
+-        <div class="codex-plus-throughput-popover-row" data-row="cacheRead"><span class="codex-plus-throughput-popover-dot"></span><span class="codex-plus-throughput-popover-label" data-label="cacheRead"></span><span class="codex-plus-throughput-popover-number" data-field="cacheRead"></span></div>
+-        <div class="codex-plus-throughput-popover-row" data-row="hitRate"><span class="codex-plus-throughput-popover-dot"></span><span class="codex-plus-throughput-popover-label" data-label="hitRate"></span><span class="codex-plus-throughput-popover-number" data-field="hitRate"></span></div>
++        <div class="codex-plus-throughput-popover-row" data-row="input"><span class="codex-plus-throughput-popover-label" data-label="input"></span><span class="codex-plus-throughput-popover-number" data-field="input"></span></div>
++        <div class="codex-plus-throughput-popover-row" data-row="output"><span class="codex-plus-throughput-popover-label" data-label="output"></span><span class="codex-plus-throughput-popover-number" data-field="output"></span></div>
++        <div class="codex-plus-throughput-popover-row" data-row="cacheRead"><span class="codex-plus-throughput-popover-label" data-label="cacheRead"></span><span class="codex-plus-throughput-popover-number" data-field="cacheRead"></span></div>
++        <div class="codex-plus-throughput-popover-row" data-row="hitRate"><span class="codex-plus-throughput-popover-label" data-label="rangeCache"></span><span class="codex-plus-throughput-popover-number" data-field="hitRate"></span></div>
+         <button class="codex-plus-throughput-popover-row" type="button" data-row="consumption" data-interactive="true" data-role="token-toggle" aria-expanded="false">
+-          <span class="codex-plus-throughput-popover-dot"></span>
+           <span class="codex-plus-throughput-popover-label" data-role="consumption-label"></span>
+           <span class="codex-plus-throughput-popover-number-group"><span class="codex-plus-throughput-popover-number" data-field="consumption"></span><span class="codex-plus-throughput-popover-arrow" aria-hidden="true"></span></span>
+         </button>
+@@ -2913,7 +2852,7 @@
+     const parts = {
+       popover,
+       value: popover.querySelector('[data-role="value"]'),
+-      averageValue: popover.querySelector('[data-role="average-value"]'),
++      speedLabel: popover.querySelector('[data-role="speed-label"]'),
+       themeToggle: popover.querySelector('[data-role="theme-toggle"]'),
+       chartScroll: popover.querySelector('[data-role="chart-scroll"]'),
+       chartTrack: popover.querySelector('[data-role="chart-track"]'),
+@@ -3010,14 +2949,6 @@
+     return Number.isFinite(value) ? Math.max(0, Math.round(value)).toLocaleString() : codexPlusUsageText().unavailable;
+   }
+ 
+-  function codexPlusUsageFormatM(value) {
+-    if (!Number.isFinite(value)) return codexPlusUsageText().unavailable;
+-    const tokens = Math.max(0, value);
+-    // 小量保留有效数字，避免 1096 tokens 显示成 0.00 M。
+-    if (tokens < 10_000) return String(Math.round(tokens));
+-    return `${(tokens / 1_000_000).toFixed(2)} M`;
+-  }
+-
+   function codexPlusUsageFormatPercent(value) {
+     return Number.isFinite(value) ? `${(Math.max(0, value) * 100).toFixed(1)}%` : codexPlusUsageText().unavailable;
+   }
+@@ -3099,9 +3030,9 @@
+       const current = groups.get(liveKey) || { turnId: liveKey, calls: 0, tokens: 0, lastAt: now };
+       current.calls = Math.max(current.calls, Number.isFinite(snapshot.samples) ? snapshot.samples : 0);
+       if (maximum && current.tokens <= 0 && (snapshot.samples ?? 0) <= 1) {
+-        current.tokens = Math.max(0, Number(snapshot.usage?.total) || 0);
++        current.tokens = Math.max(0, Number(snapshot.totalTokens) || 0);
+       } else if (!maximum) {
+-        current.tokens = Math.max(current.tokens, Number.isFinite(snapshot.usage?.total) ? snapshot.usage.total : 0);
++        current.tokens = Math.max(current.tokens, Number.isFinite(snapshot.totalTokens) ? snapshot.totalTokens : 0);
+       }
+       current.lastAt = Math.max(current.lastAt, now);
+       groups.set(liveKey, current);
+@@ -3142,7 +3073,7 @@
+     const liveKey = String(liveTurnId || "live");
+     const lastCallTokens = Number.isFinite(snapshot.lastCallTokens) && snapshot.lastCallTokens > 0
+       ? snapshot.lastCallTokens
+-      : (snapshot.samples ?? 0) <= 1 ? Number(snapshot.usage?.total) : null;
++      : (snapshot.samples ?? 0) <= 1 ? Number(snapshot.totalTokens) : null;
+     if (!Number.isFinite(lastCallTokens) || lastCallTokens <= 0) return calls;
+ 
+     let latest = null;
+@@ -3267,42 +3198,31 @@
+     codexPlusUsagePinChartToLatest(parts);
+   }
+ 
+-  function codexPlusUsageUpdatePopover(snapshot) {
++  function codexPlusUsageUpdatePopover(snapshot, metrics = codexPlusUsageCurrentMetrics(), consumption = codexPlusUsageSelectedConsumption(snapshot)) {
+     const parts = codexPlusUsageState.popoverParts;
+     if (!parts) return;
+     const text = codexPlusUsageText();
+     const unavailable = text.unavailable;
+-    const value = snapshot?.speed == null
+-      ? text.speed(unavailable)
+-      : text.speed(Math.max(0, Math.round(snapshot.speed)));
++    const value = codexPlusUsageFormatSpeed(metrics, text);
+     parts.value.textContent = value;
+-    parts.averageValue.textContent = snapshot?.averageSpeed == null
+-      ? unavailable
+-      : codexPlusUsageFormatSpeed(snapshot.averageSpeed);
+-    const context = codexPlusUsageContextSnapshot(
+-      codexPlusUsageState.turns.get(codexPlusUsageState.threadId),
+-      codexPlusUsageState.liveContextByThread.get(codexPlusUsageState.threadId),
+-    );
+-    parts.contextFill.style.width = `${context.percent == null ? 0 : context.percent}%`;
+-    parts.fields.context.textContent = codexPlusUsageFormatContext(
+-      context.percent,
+-      context.window,
+-    );
+-    parts.fields.context.title = context.window > 0
+-      ? `${text.labels.contextWindow} ${codexPlusUsageFormatCount(context.window)}`
+-      : "";
++    parts.speedLabel.textContent = text.labels[metrics.speedSource] || text.labels.speedUnavailable;
++    const { context, cacheCounts } = metrics;
++    const numberPair = (used, limit) => `${codexPlusUsageFormatCount(used)} / ${codexPlusUsageFormatCount(limit)} tokens`;
++    parts.contextFill.style.width = `${codexPlusUsageClamp(context.percent ?? 0, 0, 100)}%`;
++    parts.fields.context.textContent = Number.isFinite(context.percent) ? `${context.percent.toFixed(1)}%` : unavailable;
++    parts.fields.contextCounts.textContent = context.window > 0 && context.tokens != null ? numberPair(context.tokens, context.window) : "";
++    parts.fields.latestCache.textContent = codexPlusUsageFormatPercent(metrics.cache);
++    parts.fields.cacheCounts.textContent = cacheCounts ? numberPair(cacheCounts.cached, cacheCounts.input) : "";
+     parts.toolToggle.disabled = !snapshot?.toolDetails?.length;
+     parts.fields.tool.textContent = codexPlusUsageFormatDuration(snapshot?.toolMs);
+-    const consumption = codexPlusUsageSelectedConsumption(snapshot);
+     const usage = consumption.usage;
+-    parts.fields.input.textContent = codexPlusUsageFormatM(usage?.input);
+-    parts.fields.output.textContent = codexPlusUsageFormatM(usage?.output);
+-    parts.fields.cacheRead.textContent = codexPlusUsageFormatM(usage?.cached);
++    parts.fields.input.textContent = codexPlusUsageFormatCount(usage?.input);
++    parts.fields.output.textContent = codexPlusUsageFormatCount(usage?.output);
++    parts.fields.cacheRead.textContent = codexPlusUsageFormatCount(usage?.cached);
+     parts.fields.hitRate.textContent = codexPlusUsageFormatPercent(usage?.hitRate);
+     const globalRange = codexPlusUsageState.range !== "task";
+-    const consumptionLoading = globalRange
+-      ? codexPlusUsageState.globalUsageLoading && consumption.value == null
+-      : codexPlusUsageState.range !== "task" && codexPlusUsageState.historyLoading;
++    const consumptionLoading = consumption.value == null
++      && (globalRange ? codexPlusUsageState.globalUsageLoading : codexPlusUsageState.historyLoading);
+     parts.consumptionLabel.textContent = consumption.label;
+     parts.fields.consumption.textContent = consumptionLoading
+       ? text.labels.loading
+@@ -3348,7 +3268,8 @@
+     const anchor = codexPlusUsageState.parts?.speed?.item;
+     if (!popover || popover.hidden || !anchor) return;
+     const anchorRect = anchor.getBoundingClientRect();
+-    const cardRect = codexPlusUsageState.card?.getBoundingClientRect();
++    const card = anchor.closest("[data-composer-surface-variant]") || codexPlusUsageState.node?.previousElementSibling;
++    const cardRect = card?.getBoundingClientRect();
+     const popoverRect = popover.getBoundingClientRect();
+     const margin = 8;
+     const left = codexPlusUsageClamp(
+@@ -3376,11 +3297,11 @@
+       popover.style.left = `${left}px`;
+     }
+     popover.style.bottom = "auto";
+-    popover.style.top = `${Math.max(12, top)}px`;
++    popover.style.top = `${codexPlusUsageClamp(top, 12, Math.max(12, window.innerHeight - popoverRect.height - 12))}px`;
+   }
+ 
+   function codexPlusUsageShowPopover() {
+-    if (!codexPlusUsageEnabled()) return;
++    if (document.hidden || !codexPlusUsageEnabled()) return;
+     clearTimeout(codexPlusUsageState.hideTimer);
+     codexPlusUsageState.hideTimer = 0;
+     if (codexPlusUsageState.historyThreadId !== codexPlusUsageState.threadId) {
+@@ -3428,24 +3349,29 @@
+ 
+   // 药丸与面板之间的空隙也算悬停区，慢速上移不会被提前隐藏。
+   function codexPlusUsagePopoverPointerMove(event) {
+-    const popover = codexPlusUsageState.popover;
+-    if (!popover || popover.hidden || !event) return;
+-    if (codexPlusUsagePointInRect(event.clientX, event.clientY, codexPlusUsagePopoverHoverZone())) {
+-      clearTimeout(codexPlusUsageState.hideTimer);
+-      codexPlusUsageState.hideTimer = 0;
+-      return;
+-    }
+-    if (!codexPlusUsageState.hideTimer) codexPlusUsageHidePopoverSoon();
++    const state = codexPlusUsageState;
++    if (state.popover?.hidden !== false || !event || document.hidden) return;
++    state.pointerX = event.clientX;
++    state.pointerY = event.clientY;
++    if (state.pointerFrame) return;
++    state.pointerFrame = requestAnimationFrame(() => {
++      state.pointerFrame = 0;
++      if (state.disposed || state.popover?.hidden !== false || document.hidden) return;
++      if (codexPlusUsagePointInRect(state.pointerX, state.pointerY, codexPlusUsagePopoverHoverZone())) {
++        clearTimeout(state.hideTimer);
++        state.hideTimer = 0;
++      } else if (!state.hideTimer) codexPlusUsageHidePopoverSoon();
++    });
+   }
+ 
+   function codexPlusUsageHidePopover() {
+     clearTimeout(codexPlusUsageState.hideTimer);
+     codexPlusUsageState.hideTimer = 0;
+-    if (codexPlusUsageState.popover) codexPlusUsageState.popover.hidden = true;
++    if (codexPlusUsageState.popover?.hidden === false) codexPlusUsageState.popover.hidden = true;
+   }
+ 
+   function codexPlusUsageHide() {
+-    if (codexPlusUsageState.node) codexPlusUsageState.node.dataset.hidden = "true";
++    if (codexPlusUsageState.node && codexPlusUsageState.node.dataset.hidden !== "true") codexPlusUsageState.node.dataset.hidden = "true";
+     codexPlusUsageHidePopover();
+     codexPlusUsageState.lastFingerprint = "";
+   }
+@@ -3456,96 +3382,62 @@
+     codexPlusUsageState.lastFingerprint = "";
+   }
+ 
+-  function codexPlusUsageRenderFingerprint(snapshot, context) {
+-    if (!snapshot) {
+-      const consumption = codexPlusUsageSelectedConsumption(null);
+-      const usage = consumption.usage;
+-      return [
+-        "empty",
+-        context.percent,
+-        context.window,
+-        usage?.input,
+-        usage?.output,
+-        usage?.cached,
+-        usage?.hitRate,
+-        usage?.source,
+-        consumption.label,
+-        consumption.value,
+-        codexPlusUsageState.range,
+-        codexPlusUsageState.historyLoading,
+-        codexPlusUsageState.historyError,
+-        codexPlusUsageState.globalUsageLoading,
+-        codexPlusUsageState.globalUsageError,
+-        codexPlusUsageState.magpieUsageError,
+-        codexPlusUsageState.globalUsageCoverage.available,
+-        codexPlusUsageState.globalUsageCoverage.total,
+-        codexPlusUsageState.globalUsageSourceCoverage.magpie,
+-        codexPlusUsageState.globalUsageSourceCoverage.ledger,
+-        codexPlusUsageState.globalUsageSourceCoverage.daily,
+-      ].join("|");
+-    }
+-    const speed = snapshot.speed == null ? "--" : codexPlusUsageFormatSpeed(snapshot.speed);
+-    const consumption = codexPlusUsageSelectedConsumption(snapshot);
+-    const usage = consumption.usage;
+-    const hitRate = codexPlusUsageFormatPercent(usage?.hitRate);
+-    const toolDetails = (snapshot.toolDetails || []).map((detail) => `${detail.label}:${detail.durationMs}`).join(",");
+-    return [
+-      speed,
+-      snapshot.averageSpeed,
+-      snapshot.turnMs,
+-      context.percent,
+-      context.window,
+-      snapshot.toolMs,
+-      toolDetails,
+-      usage?.input,
+-      usage?.output,
+-      usage?.cached,
+-      usage?.hitRate,
+-      usage?.source,
+-      hitRate,
+-      consumption.label,
+-      consumption.value,
+-      codexPlusUsageState.range,
+-      codexPlusUsageState.historyLoading,
+-      codexPlusUsageState.historyError,
+-      codexPlusUsageState.globalUsageLoading,
+-      codexPlusUsageState.globalUsageError,
+-      codexPlusUsageState.magpieUsageError,
+-      codexPlusUsageState.globalUsageSourceCoverage.magpie,
+-      codexPlusUsageState.globalUsageSourceCoverage.ledger,
+-      codexPlusUsageState.globalUsageSourceCoverage.daily,
+-      codexPlusUsageState.historyFetchedAt,
+-      codexPlusUsageState.toolExpanded,
+-      codexPlusUsageState.tokenExpanded,
+-      snapshot.samples,
+-      snapshot.completed,
+-    ].join("|");
+-  }
+-
+-  function codexPlusUsageRender(snapshot) {
++  function codexPlusUsageQueueRender() {
++    const state = codexPlusUsageState;
++    if (document.hidden || !codexPlusUsageEnabled() || state.renderFrame) return;
++    state.renderFrame = requestAnimationFrame(() => {
++      state.renderFrame = 0;
++      codexPlusUsageRender();
++    });
++  }
++
++  function codexPlusUsageRender() {
++    if (document.hidden || !codexPlusUsageEnabled() || !codexPlusUsageState.threadId) return;
+     const node = codexPlusUsageState.node;
+     if (!node?.isConnected) return;
+     const parts = codexPlusUsageState.parts || codexPlusUsageBuild(node);
+     const text = codexPlusUsageText();
+-    const speed = snapshot?.speed == null ? "--" : codexPlusUsageFormatSpeed(snapshot.speed);
+-    const consumption = codexPlusUsageSelectedConsumption(snapshot);
+-    const hitRate = codexPlusUsageFormatPercent(consumption.usage?.hitRate);
+-    const context = codexPlusUsageContextSnapshot(
+-      codexPlusUsageState.turns.get(codexPlusUsageState.threadId),
+-      codexPlusUsageState.liveContextByThread.get(codexPlusUsageState.threadId),
+-    );
+-    const fingerprint = codexPlusUsageRenderFingerprint(snapshot, context);
+-    if (fingerprint !== codexPlusUsageState.lastFingerprint) {
+-      codexPlusUsageState.lastFingerprint = fingerprint;
+-      parts.speed.value.textContent = text.speed(speed);
+-      parts.speed.hitRateValue.textContent = hitRate;
+-      const needleRatio = codexPlusUsageClamp((snapshot?.speed || 0) / codexPlusUsageSpeedPeak, 0, 1);
+-      parts.speed.needle.style.transform = `rotate(${-75 + needleRatio * 150}deg)`;
+-      node.dataset.state = snapshot?.completed ? "completed" : "running";
+-      node.setAttribute("aria-label", `${text.aria}：${text.speed(speed)}，${text.labels.hitRate} ${hitRate}`);
+-      codexPlusUsageUpdatePopover(snapshot);
+-    }
+-    if (!codexPlusUsageState.popover?.hidden) codexPlusUsagePositionPopover();
++    const metrics = codexPlusUsageCurrentMetrics();
++    const speed = codexPlusUsageFormatSpeed(metrics, text);
++    const hitRate = codexPlusUsageFormatPercent(metrics.cache);
++    const showDetails = codexPlusUsageState.popover?.hidden === false;
++    const turn = codexPlusUsageState.turns.get(codexPlusUsageState.threadId);
++    const snapshot = showDetails ? codexPlusUsageTurnSnapshot(turn, Date.now())
++      : turn ? { completed: turn.completedAt != null } : null;
++    const consumption = showDetails ? codexPlusUsageSelectedConsumption(snapshot) : null;
++    const usage = consumption?.usage;
++    const fingerprint = [
++      codexPlusUsageState.threadId, text.aria, speed, metrics.speedSource, hitRate, metrics.cacheCounts?.cached, metrics.cacheCounts?.input,
++      metrics.context.tokens, metrics.context.window, snapshot?.completed, showDetails,
++      showDetails && snapshot?.toolMs,
++      showDetails && snapshot?.toolDetails?.map((detail) => `${detail.label}:${detail.count}:${detail.durationMs}`).join(","),
++      usage?.input, usage?.output, usage?.cached, usage?.hitRate, usage?.source,
++      consumption?.label, consumption?.value,
++      showDetails && codexPlusUsageState.range,
++      showDetails && codexPlusUsageState.historyFetchedAt,
++      showDetails && codexPlusUsageState.historyLoading,
++      showDetails && codexPlusUsageState.historyError,
++      showDetails && codexPlusUsageState.globalUsageLoading,
++      showDetails && codexPlusUsageState.globalUsageError,
++      showDetails && codexPlusUsageState.magpieUsageError,
++      showDetails && codexPlusUsageState.toolExpanded,
++      showDetails && codexPlusUsageState.tokenExpanded,
++      showDetails && snapshot?.samples,
++    ].join("|");
++    if (fingerprint === codexPlusUsageState.lastFingerprint) return;
++    codexPlusUsageState.lastFingerprint = fingerprint;
++    const speedLabel = text.labels[metrics.speedSource] || text.labels.speedUnavailable;
++    parts.speed.value.textContent = speed;
++    parts.speed.hitRateValue.textContent = hitRate;
++    parts.speed.item.title = `${speedLabel} · ${text.labels.latestCache} ${hitRate}`;
++    parts.speed.hitRate.title = metrics.cacheCounts
++      ? `${text.labels.latestCache} · ${codexPlusUsageFormatCount(metrics.cacheCounts.cached)} / ${codexPlusUsageFormatCount(metrics.cacheCounts.input)}`
++      : text.labels.latestCache;
++    const needleRatio = codexPlusUsageClamp((metrics.speed || 0) / codexPlusUsageSpeedPeak, 0, 1);
++    parts.speed.needle.style.transform = `rotate(${-75 + needleRatio * 150}deg)`;
++    node.dataset.state = snapshot?.completed ? "completed" : "running";
++    node.setAttribute("aria-label", `${text.aria}：${speedLabel} ${speed}，${text.labels.latestCache} ${hitRate}`);
++    if (showDetails) codexPlusUsageUpdatePopover(snapshot, metrics, consumption);
+   }
+ 
+   function codexPlusUsageEnabled() {
+@@ -3554,6 +3446,7 @@
+   }
+ 
+   function codexPlusUsageSyncPlacement() {
++    if (document.hidden) return null;
+     // 宿主重注入会覆盖 sync 全局，这里补挂一次，保证开关仍然能通知到本脚本。
+     codexPlusInstallUsageStatusLineSync();
+     const card = codexPlusUsageEnabled() ? codexPlusUsageComposerCard() : null;
+@@ -3574,6 +3467,7 @@
+       codexPlusUsageState.threadId = threadId;
+       codexPlusUsageState.lastFingerprint = "";
+       if (threadChanged) {
++        codexPlusUsageState.historyGeneration++;
+         codexPlusUsageState.toolExpanded = false;
+         codexPlusUsageState.tokenExpanded = false;
+         codexPlusUsageState.range = "task";
+@@ -3590,7 +3484,7 @@
+       }
+     }
+     codexPlusUsageShow(node);
+-    codexPlusUsageRender(codexPlusUsageTurnSnapshot(codexPlusUsageState.turns.get(threadId), Date.now()));
++    codexPlusUsageRender();
+     return { card, threadId, changed, threadChanged };
+   }
+ 
+@@ -3598,6 +3492,7 @@
+     if (!document.body || typeof MutationObserver !== "function") return;
+     const selector = "[data-codex-composer-root], [data-composer-surface-variant], [data-above-composer-conversation-id]";
+     codexPlusUsageState.observer = new MutationObserver((records) => {
++      if (document.hidden) return;
+       const relevant = records.some((record) => {
+         if (record.target?.closest?.("[data-codex-plus-ext]")) return false;
+         if (record.type === "attributes") return true;
+@@ -3612,20 +3507,20 @@
+       childList: true,
+       attributes: true,
+       attributeFilter: [
+-        "data-above-composer-conversation-id", "data-composer-placement",
++        "data-above-composer-conversation-id", "data-composer-placement", "data-app-shell-active-page",
+         "data-app-action-sidebar-thread-selected", "data-app-action-sidebar-thread-id",
+       ],
+     });
+   }
+ 
+   function codexPlusUsageSchedule(delay) {
+-    if (codexPlusUsageState.disposed) return;
++    if (codexPlusUsageState.disposed || document.hidden) return;
+     clearTimeout(codexPlusUsageState.timer);
+     codexPlusUsageState.timer = window.setTimeout(codexPlusUsageTick, delay);
+   }
+ 
+   function codexPlusUsageTick() {
+-    if (codexPlusUsageState.disposed) return;
++    if (codexPlusUsageState.disposed || document.hidden) return;
+     if (!codexPlusUsageEnabled()) {
+       codexPlusUsageHide();
+       codexPlusUsageSchedule(codexPlusUsageIdleTickMs);
+@@ -3634,17 +3529,13 @@
+     codexPlusUsageEnsureSubscriptions();
+     const placement = codexPlusUsageSyncPlacement();
+     const turn = placement ? codexPlusUsageState.turns.get(placement.threadId) : null;
+-    codexPlusUsageRender(codexPlusUsageTurnSnapshot(turn, Date.now()));
+     if (placement) {
+       void codexPlusUsageRefreshLiveContext(placement.threadId, placement.threadChanged).then((updated) => {
+         if (!updated || codexPlusUsageState.disposed || codexPlusUsageState.threadId !== placement.threadId) return;
+-        codexPlusUsageRender(codexPlusUsageTurnSnapshot(
+-          codexPlusUsageState.turns.get(placement.threadId),
+-          Date.now(),
+-        ));
++        codexPlusUsageQueueRender();
+       });
+     }
+-    const liveUsageRange = !codexPlusUsageState.popover?.hidden;
++    const liveUsageRange = codexPlusUsageState.popover?.hidden === false;
+     if (placement && liveUsageRange) void codexPlusUsageRefreshGlobalUsage();
+     codexPlusUsageSchedule(liveUsageRange
+       ? codexPlusUsageMagpieRefreshMs
+@@ -3653,7 +3544,30 @@
+         : codexPlusUsageIdleTickMs);
+   }
+ 
++  function codexPlusUsageCancelFrames() {
++    const state = codexPlusUsageState;
++    if (state.renderFrame) cancelAnimationFrame(state.renderFrame);
++    if (state.positionFrame) cancelAnimationFrame(state.positionFrame);
++    if (state.pointerFrame) cancelAnimationFrame(state.pointerFrame);
++    state.renderFrame = state.positionFrame = state.pointerFrame = 0;
++  }
++
++  function codexPlusUsageVisibilityChanged() {
++    if (document.hidden) {
++      clearTimeout(codexPlusUsageState.timer);
++      clearTimeout(codexPlusUsageState.historyRetryTimer);
++      codexPlusUsageCancelFrames();
++      codexPlusUsageHidePopover();
++    } else {
++      codexPlusUsageSchedule(0);
++    }
++  }
++
+   codexPlusUsageInstallStyle();
++  window.codexPlus?.extension?.((ctx) => {
++    codexPlusUsageExtensionContext = ctx;
++    return () => { codexPlusUsageExtensionContext = null; };
++  });
+   codexPlusUsageObserve();
+   codexPlusUsageState.nativeMessageHandler = (event) => {
+     const nativeLocal = event?.source == null && !event?.origin
+@@ -3668,7 +3582,12 @@
+   window.addEventListener("message", codexPlusUsageState.nativeMessageHandler, true);
+   window.addEventListener("codex-message-from-view", codexPlusUsageState.nativeViewHandler, true);
+   codexPlusUsageState.resizeHandler = () => {
+-    if (!codexPlusUsageState.popover?.hidden) codexPlusUsagePositionPopover();
++    const state = codexPlusUsageState;
++    if (document.hidden || state.popover?.hidden !== false || state.positionFrame) return;
++    state.positionFrame = requestAnimationFrame(() => {
++      state.positionFrame = 0;
++      if (!document.hidden && !state.disposed) codexPlusUsagePositionPopover();
++    });
+   };
+   codexPlusUsageState.scrollHandler = codexPlusUsageState.resizeHandler;
+   window.addEventListener("resize", codexPlusUsageState.resizeHandler);
+@@ -3682,13 +3601,18 @@
+   };
+   document.addEventListener("pointermove", codexPlusUsageState.pointerMoveHandler, true);
+   document.addEventListener("pointerdown", codexPlusUsageState.pointerDownHandler, true);
++  document.addEventListener("visibilitychange", codexPlusUsageVisibilityChanged);
++  codexPlusUsageEnsureSubscriptions();
+   codexPlusUsageSyncPlacement();
+   codexPlusUsageSchedule(300);
+-  window.__codexPlusThroughputStatusLineRuntime = {
++  const runtime = window.__codexPlusThroughputStatusLineRuntime = {
+     version: codexPlusUsageVersion,
+     sync: () => codexPlusUsageSchedule(0),
+     dispose() {
++      if (codexPlusUsageState.disposed) return;
+       codexPlusUsageState.disposed = true;
++      codexPlusUsageCancelFrames();
++      document.removeEventListener("visibilitychange", codexPlusUsageVisibilityChanged);
+       clearTimeout(codexPlusUsageState.timer);
+       clearTimeout(codexPlusUsageState.hideTimer);
+       clearTimeout(codexPlusUsageState.historyRetryTimer);
+@@ -3710,7 +3634,6 @@
+       codexPlusUsageState.liveContextFetchedAt.clear();
+       codexPlusUsageState.liveContextPromises.clear();
+       codexPlusUsageState.node = null;
+-      codexPlusUsageState.card = null;
+       codexPlusUsageState.parts = null;
+       codexPlusUsageState.popover = null;
+       codexPlusUsageState.popoverParts = null;
+@@ -3736,5 +3659,5 @@
+   globalThis.__CODEX_PLUS_THROUGHPUT_STATUSLINE_SYNC__ = () => codexPlusUsageSchedule(0);
+   codexPlusRefreshUsageStatusLineSetting();
+ 
+-  window.codexPlus?.onCleanup?.(() => window.__codexPlusThroughputStatusLineRuntime?.dispose?.());
++  window.codexPlus?.onCleanup?.(() => runtime.dispose());
+ })();

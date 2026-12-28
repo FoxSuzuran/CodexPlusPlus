@@ -6,7 +6,7 @@ Codex++ 后台扩展包，为 ChatGPT 原生图片页提供受控的图片路由
 
 此包需要带原生图片路由宿主的 Windows 版 Codex++、受管的 Microsoft Store 桌面应用和本地虚拟登录。仅安装扩展到官方旧版 Codex++ 不会改变原生图片页行为。
 
-安装整个 `native-image-route` 目录到 `%APPDATA%\Codex++\user_scripts\native-image-route`，再从 Codex++ 的扩展设置启用。包默认处于 `inspect`，不会发送请求。停用扩展即可立即关闭宿主接管；移除时先停用，再删除该目录。
+在 Codex++ 的拓展设置中启用随程序提供的包。随附版本默认关闭，启用后默认处于 `inspect`，不会发送请求。已有 `%APPDATA%\Codex++\user_scripts\native-image-route` 目录时，优先使用该目录中的版本及其原有设置。停用拓展即可关闭宿主接管。
 
 ## 模式
 

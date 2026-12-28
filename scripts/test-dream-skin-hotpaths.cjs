@@ -15,6 +15,7 @@ const mentionPredicate = JSON.parse(renderer.match(/^  const CSS_PREDICATES = (.
 assert.ok(mentionPredicate);
 const payload = renderer
   .replace("__DREAM_SKIN_CSS_JSON__", JSON.stringify(css))
+  .replace("__DREAM_SKIN_APPEARANCE_PRESETS_JSON__", () => read(prefix + "appearance-presets.json"))
   .replace("__DREAM_SKIN_ART_JSON__", '""')
   .replace("__DREAM_SKIN_THEME_JSON__", JSON.stringify({
     id: "hotpaths-test", appearance: "light", art: { taskMode: "full" }, artMetadata: { wide: true },

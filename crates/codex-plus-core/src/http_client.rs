@@ -1,6 +1,7 @@
 use anyhow::Context;
 
 /// 仅用于固定的回环 HTTP 地址，不加载系统 TLS 根证书或系统代理。
+#[cfg(test)]
 pub(crate) fn loopback_client(timeout: std::time::Duration) -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .no_proxy()

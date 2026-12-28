@@ -6201,6 +6201,37 @@ pub(crate) async fn open_responses_proxy_request_with_settings_and_user_agent(
     live_request_id: Option<&str>,
     forced: Option<ForcedRelay>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
+    open_responses_body(ResponsesBody::Text(body.into()), settings, original_user_agent,
+        request_path, beta_features, session_headers, live_request_id, forced).await
+}
+
+// WS 已解析过一次，而且响应过滤器仍需要原始请求。直接借用该值作为重试源，
+// 避免给长会话再构造一份 JSON 字符串，随后又解析回来。
+pub(crate) enum ResponsesBody<'a> {
+    Text(std::borrow::Cow<'a, str>),
+    Parsed(&'a Value),
+}
+
+impl ResponsesBody<'_> {
+    fn to_value(&self) -> anyhow::Result<Value> {
+        match self {
+            Self::Text(text) => Ok(serde_json::from_str(text)?),
+            Self::Parsed(value) => Ok((*value).clone()),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_responses_body(
+    body: ResponsesBody<'_>,
+    settings: crate::settings::BackendSettings,
+    original_user_agent: Option<&str>,
+    request_path: &str,
+    beta_features: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
+    live_request_id: Option<&str>,
+    forced: Option<ForcedRelay>,
+) -> anyhow::Result<UpstreamProxyResponse> {
     // 网关在候选循环外层处理取消，避免把取消算成供应商失败并换 Key。
     let gateway_attempt = forced.as_ref().is_some_and(|relay| relay.gateway_retry.is_some());
     // 拓展中间件加的请求头只在这一次请求里有效。
@@ -6227,7 +6258,7 @@ pub(crate) async fn open_responses_proxy_request_with_settings_and_user_agent(
 
 #[allow(clippy::too_many_arguments)]
 async fn open_responses_proxy_request_with_extensions(
-    body: &str,
+    body: ResponsesBody<'_>,
     settings: crate::settings::BackendSettings,
     original_user_agent: Option<&str>,
     request_path: &str,
@@ -6238,7 +6269,7 @@ async fn open_responses_proxy_request_with_extensions(
 ) -> anyhow::Result<UpstreamProxyResponse> {
     // 拓展的网关请求中间件：在 Codex++ 自己的转换之前改写原始 Responses 请求，每个请求只跑一次
     // （失败重试不再重跑）。没有拓展声明时零开销。
-    let mut request_json: Value = serde_json::from_str(body)?;
+    let mut request_json = body.to_value()?;
     let session = [
         session_headers.thread_id,
         session_headers.session_id,
@@ -6274,21 +6305,21 @@ fn restrict_auto_retries(settings: &mut crate::settings::BackendSettings, remain
 /// 首次请求移交已解析的 JSON。只在拓展明确要求重试时重新解析，避免在等响应头时
 /// 同时保留两棵 JSON 和额外的序列化正文（#3362）。失败降级选择的模型沿用到后续尝试。
 struct RequestReplay<'a> {
-    body: std::borrow::Cow<'a, str>,
+    body: ResponsesBody<'a>,
     model: Option<String>,
 }
 
 impl<'a> RequestReplay<'a> {
     /// 拷贝重放用的正文走可失败序列化（#3362）：申请不到内存时回 503，而不是 abort。
-    fn new(request: &Value, original: Option<&'a str>) -> Result<Self, LocalMemoryPressure> {
+    fn new(request: &Value, original: Option<ResponsesBody<'a>>) -> Result<Self, LocalMemoryPressure> {
         let body = match original {
-            Some(body) => std::borrow::Cow::Borrowed(body),
+            Some(body) => body,
             None => {
                 let bytes = serialize_json_fallible(request, 0)?;
                 // serde_json 只写出合法 UTF-8；from_utf8 只校验、不复制。
                 let text = String::from_utf8(bytes)
                     .map_err(|error| LocalMemoryPressure { written_bytes: error.as_bytes().len() })?;
-                std::borrow::Cow::Owned(text)
+                ResponsesBody::Text(text.into())
             }
         };
         Ok(Self { body, model: None })
@@ -6298,7 +6329,7 @@ impl<'a> RequestReplay<'a> {
         if model.is_some() {
             self.model = model;
         }
-        let mut body = serde_json::from_str::<Value>(&self.body)?;
+        let mut body = self.body.to_value()?;
         if let Some(model) = &self.model {
             anyhow::ensure!(body.is_object(), "重试换模型需要 JSON 对象");
             body["model"] = Value::String(model.clone());
@@ -6310,7 +6341,7 @@ impl<'a> RequestReplay<'a> {
 #[allow(clippy::too_many_arguments)]
 async fn open_with_request_limits(
     mut request_json: Value,
-    original: Option<&str>,
+    original: Option<ResponsesBody<'_>>,
     settings: crate::settings::BackendSettings,
     original_user_agent: Option<&str>,
     request_path: &str,
@@ -22792,9 +22823,12 @@ mod proxy_auto_retry_tests {
     fn request_replay_borrows_plain_bodies_and_preserves_modified_output_and_fallback() {
         let plain = r#"{"model":"model-a","input":[{"type":"function_call_output","output":"before"}]}"#;
         let mut request: Value = serde_json::from_str(plain).unwrap();
-        let mut replay = RequestReplay::new(&request, Some(plain)).unwrap();
-        assert!(std::ptr::eq(replay.body.as_ref(), plain));
+        let mut replay = RequestReplay::new(&request, Some(ResponsesBody::Text(plain.into()))).unwrap();
+        assert!(matches!(&replay.body, ResponsesBody::Text(text) if std::ptr::eq(text.as_ref(), plain)));
         assert_eq!(replay.retry(None).unwrap(), request);
+        let mut parsed = RequestReplay::new(&request, Some(ResponsesBody::Parsed(&request))).unwrap();
+        assert_eq!(parsed.retry(Some("model-z".into())).unwrap()["model"], "model-z");
+        assert_eq!(request["model"], "model-a");
 
         request["input"][0]["output"] = json!("after");
         let mut changed = RequestReplay::new(&request, None).unwrap();

@@ -1719,19 +1719,20 @@ async fn open_request(
         log.entry.stream = true;
         let session = crate::protocol_proxy::ProxySessionHeaders { session_id: headers.session.as_deref(), thread_id: headers.thread.as_deref(),
             opencode_session: headers.opencode.as_deref(), client_identity: &headers.identity };
-        let body_text = body.to_string();
         // 两条上游准备路径都包含较大的异步状态，避免把它们嵌入每个 WS 请求的栈帧。
         let result = match &opener {
-            crate::launcher::ProxyOpener::Legacy => Box::pin(
-                crate::protocol_proxy::open_responses_proxy_request_for_path_with_session_headers_and_live_id(
-                    &body_text,
+            crate::launcher::ProxyOpener::Legacy => Box::pin(async {
+                crate::protocol_proxy::open_responses_body(
+                    crate::protocol_proxy::ResponsesBody::Parsed(&body),
+                    crate::settings::SettingsStore::default().load_for_proxy().await?,
                     headers.user_agent.as_deref(),
                     &path,
                     headers.beta.as_deref(),
                     session,
                     Some(&log.entry.id),
-                ),
-            )
+                    None,
+                ).await
+            })
             .await
             .map(|r| (r, None)),
             crate::launcher::ProxyOpener::Gateway(agent) => {
@@ -1739,7 +1740,7 @@ async fn open_request(
                 Box::pin(crate::gateway::server::open_responses_for_agent(
                     agent,
                     &path,
-                    &body_text,
+                    &body.to_string(),
                     headers.user_agent.as_deref(),
                     session,
                     Some(&log.entry.id),

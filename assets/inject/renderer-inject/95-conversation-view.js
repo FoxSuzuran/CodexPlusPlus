@@ -6,9 +6,12 @@
     conversationViewState.mo = conversationViewState.mo || new MutationObserver((records) => {
       const relevant = records.some((record) => {
         const target = record.target;
-        if (target?.closest?.("[data-codex-plus-ext]")) return false;
         if ([conversationViewState.contentEl, conversationViewState.composerEl]
           .some((el) => el && el !== target && el.contains(target))) return false;
+        // 缓存页切换可能只改属性，不挂载新节点。侧栏行和后台页内部的更新不影响当前列宽。
+        const pageChange = record.attributeName === "data-app-shell-active-page"
+          || record.attributeName === "data-codex-inactive-chat-pane";
+        if (!pageChange && target?.closest?.('[data-codex-plus-ext], [data-app-action-sidebar-thread-row], [data-app-shell-active-page="false"], [data-codex-inactive-chat-pane]')) return false;
         if (record.type === "childList") {
           const nodes = [...(record.addedNodes || []), ...(record.removedNodes || [])];
           return !nodes.length || nodes.some((node) => node.nodeType === 1
@@ -25,7 +28,7 @@
         subtree: true,
         attributes: true,
         attributeOldValue: true,
-        attributeFilter: ["class", "hidden", "data-state", "aria-hidden"],
+        attributeFilter: ["class", "hidden", "data-state", "aria-hidden", "data-app-shell-active-page", "data-codex-inactive-chat-pane"],
       });
       conversationViewState.moObserved = true;
     }

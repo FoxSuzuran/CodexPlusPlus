@@ -5,6 +5,7 @@ const path = require("node:path");
 const { chromium } = require("playwright");
 
 const dist = path.resolve(__dirname, "../apps/codex-plus-manager/dist");
+const managerVersion = require("../apps/codex-plus-manager/package.json").version;
 const screenshots = process.env.CODEX_LAYOUT_SCREENSHOTS;
 const catalog = process.env.CODEX_LAYOUT_CATALOG
   ? JSON.parse(fs.readFileSync(process.env.CODEX_LAYOUT_CATALOG, "utf8"))
@@ -28,7 +29,7 @@ async function main() {
         return route.abort();
       return route.fulfill({ path:path.join(dist, pathname === "/" ? "index.html" : pathname) });
     });
-    await page.addInitScript(catalog => {
+    await page.addInitScript(({ catalog, version }) => {
       const local = {status:"ok",moduleInstalled:true,enabled:true,enhancementsEnabled:true,
         activeName:"丛雨",transparencySupported:true,userTransparency:null,themes:[]};
       window.__TAURI_INTERNALS__ = {
@@ -49,11 +50,11 @@ async function main() {
             return local;
           }
           if (cmd === "load_settings") return {status:"ok",settings:{enhancementsEnabled:true}};
-          if (cmd === "plugin:app|version") return "2.9.22";
+          if (cmd === "plugin:app|version") return version;
           return new Promise(()=>{});
         },
       };
-    },catalog);
+    }, { catalog, version: managerVersion });
     async function capture(name) {
       if (!screenshots) return;
       await page.screenshot({path:path.join(screenshots,`${name}.png`),animations:"disabled"});

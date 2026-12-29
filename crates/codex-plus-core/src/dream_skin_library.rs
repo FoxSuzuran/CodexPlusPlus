@@ -197,7 +197,7 @@ pub fn prepare_instance_theme_snapshot(
     if std::fs::symlink_metadata(&target).is_ok() {
         bail!("instance theme snapshot already exists");
     }
-    std::fs::rename(&staging, &target).context("failed to publish instance theme snapshot")?;
+    rename_theme_directory(&staging, &target).context("failed to publish instance theme snapshot")?;
     Ok(DreamSkinActivation {
         config,
         active_image_path: target
@@ -888,13 +888,13 @@ impl PreparedActivation {
         let existing = self.target.try_exists()?;
         if existing {
             activation_files(&self.target)?;
-            std::fs::rename(&self.target, &backup)?;
+            rename_theme_directory(&self.target, &backup)?;
         }
         if !self.activation.active_image_path.is_empty()
-            && let Err(error) = std::fs::rename(&self.staging, &self.target)
+            && let Err(error) = rename_theme_directory(&self.staging, &self.target)
         {
             if existing {
-                std::fs::rename(&backup, &self.target)
+                rename_theme_directory(&backup, &self.target)
                     .with_context(|| format!("恢复原皮肤失败，文件保留在 {}", backup.display()))?;
             }
             return Err(error).context("替换托管皮肤目录失败");
@@ -1150,9 +1150,28 @@ fn unique_suffix() -> String {
     format!("{}-{nanos}", std::process::id())
 }
 
+fn rename_theme_directory(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        // 新写入的图片可能被索引器短暂占用。仅重试原子改名，目标出现时立即停止。
+        for delay in [8, 16, 32, 64] {
+            match std::fs::rename(from, to) {
+                Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                    if !matches!(to.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                        return Err(error);
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+    std::fs::rename(from, to)
+}
+
 fn replace_theme_directory(staging: &Path, target: &Path, suffix: &str) -> anyhow::Result<()> {
     if !target.exists() {
-        std::fs::rename(staging, target)
+        rename_theme_directory(staging, target)
             .with_context(|| format!("failed to install Dream Skin theme {}", target.display()))?;
         return Ok(());
     }
@@ -1166,13 +1185,46 @@ fn replace_theme_directory(staging: &Path, target: &Path, suffix: &str) -> anyho
         .and_then(|value| value.to_str())
         .context("Dream Skin theme target has invalid id")?;
     let backup = parent.join(format!(".backup-{id}-{suffix}"));
-    std::fs::rename(target, &backup)
+    rename_theme_directory(target, &backup)
         .with_context(|| format!("failed to back up Dream Skin theme {id}"))?;
-    if let Err(error) = std::fs::rename(staging, target) {
-        let _ = std::fs::rename(&backup, target);
+    if let Err(error) = rename_theme_directory(staging, target) {
+        rename_theme_directory(&backup, target)
+            .with_context(|| format!("恢复原皮肤失败，文件保留在 {}", backup.display()))?;
         return Err(error).context("failed to replace Dream Skin theme directory");
     }
     remove_known_theme_directory(&backup)?;
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn dream_skin_rename_recovers_when_a_directory_handle_is_released() -> anyhow::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("theme");
+    let dest = root.path().join("published");
+    std::fs::create_dir(&source)?;
+    std::fs::write(source.join("theme.json"), b"{}")?;
+    // FILE_FLAG_BACKUP_SEMANTICS 允许打开目录，故意不共享删除权限。
+    let handle = std::fs::File::options()
+        .read(true)
+        .share_mode(3)
+        .custom_flags(0x02000000)
+        .open(&source)?;
+    let blocked = std::fs::rename(&source, &dest).unwrap_err();
+    assert!(matches!(blocked.raw_os_error(), Some(5 | 32 | 33)));
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        drop(handle);
+    });
+    let published = rename_theme_directory(&source, &dest);
+    release.join().unwrap();
+    published?;
+    assert_eq!(std::fs::read(dest.join("theme.json"))?, b"{}");
+    std::fs::create_dir(&source)?;
+    assert!(rename_theme_directory(&source, &dest).is_err());
+    assert!(source.is_dir() && dest.join("theme.json").is_file());
     Ok(())
 }
 

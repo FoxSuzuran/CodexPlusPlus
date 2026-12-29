@@ -86,7 +86,7 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
   </tr>
   <tr>
     <td valign="top"><strong>✨ 输入与阅读</strong><br>语音输入、输入预测、粘贴修复、下一步建议、打字特效、消息书签。</td>
-    <td valign="top"><strong>📈 用量状态栏</strong><br>输出吞吐、缓存命中与上下文占用。</td>
+    <td valign="top"><strong>📈 用量状态栏</strong><br>输出吞吐、缓存命中与上下文占用。由社区拓展提供，需另外安装。</td>
   </tr>
   <tr>
     <td valign="top"><strong>⚡ API Key 原生 Fast</strong><br>纯 API Key 也能用 Standard / Fast 控件。</td>
@@ -220,6 +220,8 @@ Codex++ 自带的 Codex 增强（插件市场解锁、模型白名单、原生 F
 
 ### 用量状态栏
 
+由社区拓展提供，不随 Codex++ 安装：在「万物皆拓展」的社区栏搜索「用量状态栏」安装。
+
 <p align="center">
   <img src="docs/images/usage-statusline.png" alt="输入框下方的用量状态栏：输出吞吐、缓存命中与上下文占用" width="100%">
 </p>
@@ -295,6 +297,8 @@ Windows 便携版请按设备架构选择 `windows-x64.zip` 或 `windows-arm64.z
 **3. 选连接方式**：页面顶部选「聚合」或「直连」。聚合时打开要用的几家、在顶部选默认模型（可以选模型组）；直连时在要用的那家点「使用」。Claude Code 在它自己的「供应商」页同样操作；Grok 等其他 Agent 在「本地服务 → 服务与接入」接入，接入后照常在终端里用。
 
 **4. 启动 Codex**：点 Codex 页右上角的「启动 Codex」或侧栏 Codex 行的启动按钮。依赖注入的设置（大部分增强、Fast 解锁等）改完后需从 Codex++ 重启 Codex 才生效。
+
+如需单独为 Codex 指定代理，在「设置 → Codex → 高级 → Codex 启动代理」填写可访问的 HTTP(S) 代理地址（例如 `http://proxy.example:8080`），完全退出 Codex 后从 Codex++ 重新启动。使用远程代理无需在本机运行代理软件，填写本机地址则需要对应服务正在运行。地址会出现在进程参数中，不支持账号和密码。此设置优先于额外启动参数中的代理选择，仅影响 Codex 及其子进程，不改系统或 Codex++ 网关的代理。清空并重启即可恢复。
 
 完整步骤见官网 [使用教程](https://codexpp.cc/guide.html)。
 

@@ -513,11 +513,13 @@
         background: var(--color-secondary-ghost-hover, var(--codex-plus-bg-selected));
       }
       button[data-codex-plus-more] {
-        display: flex; justify-content: flex-start; align-items: center; width: 100%; text-align: start;
-        padding-inline-start: var(--plus-menu-inset, 12px);
+        display: grid !important; grid-template-columns: minmax(0, 1fr);
+        align-items: center; width: 100% !important; box-sizing: border-box;
+        text-align: start !important; padding-inline-start: var(--plus-menu-inset, 12px) !important;
       }
       button[data-codex-plus-more] > span {
-        display: flex; flex: 1; justify-content: flex-start; gap: var(--plus-menu-gap, 8px);
+        display: grid !important; grid-template-columns: 16px minmax(0, 1fr);
+        justify-self: stretch; align-items: center; column-gap: var(--plus-menu-gap, 8px) !important;
       }
       .sidebar-navigation[style*="--codex-plus-sidebar-rows"]:has([data-codex-plus-customize]) {
         --sidebar-customization-row-count: var(--codex-plus-sidebar-rows) !important;
@@ -3410,7 +3412,7 @@
     // 引用 prelude 常量会直接 ReferenceError。与 00-prelude.js 里
     // capacityAutoRetryDefaultMaxAttempts / capacityAutoRetryDefaultIntervalSeconds 的一致性
     // 由 capacity-auto-retry.test.ts 的防漂移用例守住。
-    return { sideChatSave: false, pluginMarketplaceUnlock: true, modelWhitelistUnlock: true, sessionDelete: true, sessionDeleteSkipConfirm: false, markdownExport: true, pasteFix: false, promptArgs: true, slashSkillsBar: true, offlineAutoReview: false, statsigOverrides: false, reportedUsageCompaction: false, threadIdBadge: false, conversationView: false, conversationViewMaxWidth: conversationViewDefaultWidth, threadScrollRestore: true, historyTurnRecovery: false, nativeMenuPlacement: true, nativeFastUnlock: false, petRealMouseLook: false, activityOverlayRight: false, stepwise: false, answerOutline: false, turnRewind: false, capacityAutoRetry: false, quotaAutoContinue: false, capacityAutoRetryMaxAttempts: 15, capacityAutoRetryIntervalSeconds: 0, dreamSkinEnabled: false, dreamSkinPaused: false, dreamSkinThemeConfig: window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {}, dreamSkinImagePath: "" };
+    return { sideChatSave: false, pluginMarketplaceUnlock: true, modelWhitelistUnlock: true, sessionDelete: true, sessionDeleteSkipConfirm: false, markdownExport: true, pasteFix: false, promptArgs: true, slashSkillsBar: true, offlineAutoReview: false, offlinePersonalChat: false, statsigOverrides: false, reportedUsageCompaction: false, threadIdBadge: false, conversationView: false, conversationViewMaxWidth: conversationViewDefaultWidth, threadScrollRestore: true, historyTurnRecovery: false, nativeMenuPlacement: true, nativeFastUnlock: false, petRealMouseLook: false, activityOverlayRight: false, stepwise: false, answerOutline: false, turnRewind: false, capacityAutoRetry: false, quotaAutoContinue: false, capacityAutoRetryMaxAttempts: 15, capacityAutoRetryIntervalSeconds: 0, dreamSkinEnabled: false, dreamSkinPaused: false, dreamSkinThemeConfig: window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {}, dreamSkinImagePath: "" };
   }
 
   const codexPlusBackendSettingMap = {
@@ -3437,6 +3439,7 @@
     promptArgs: "codexAppPromptArgs",
     slashSkillsBar: "codexAppSlashSkillsBar",
     offlineAutoReview: "codexAppOfflineAutoReview",
+    offlinePersonalChat: "codexAppOfflinePersonalChat",
     statsigOverrides: "codexAppStatsigOverrides",
     reportedUsageCompaction: "codexAppReportedUsageCompaction",
     dreamSkinEnabled: "codexAppDreamSkinEnabled",
@@ -3476,6 +3479,7 @@
         pasteFix: "paste-fix",
         promptArgs: "prompt-args",
         offlineAutoReview: "offline-auto-review",
+        offlinePersonalChat: "offline-personal-chat",
         statsigOverrides: "statsig-overrides",
         reportedUsageCompaction: "reported-usage-compaction",
         stepwise: "stepwise",
@@ -3500,6 +3504,7 @@
         promptArgs: false,
         slashSkillsBar: false,
         offlineAutoReview: false,
+        offlinePersonalChat: false,
         statsigOverrides: false,
         reportedUsageCompaction: false,
         threadIdBadge: false,

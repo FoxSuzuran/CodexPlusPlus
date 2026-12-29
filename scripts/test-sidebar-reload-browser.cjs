@@ -14,6 +14,8 @@ function runtime(filename) {
     "sessionInlineActionsMissing", "pruneSessionMoreMenus", "pruneRemovedSessionActions",
     "closeSessionMoreMenus", "installSessionMoreMenuKeydown", "toggleSessionMoreMenu",
     "installSessionMoreMenuAutoClose", "installActionButtonEvents",
+    "sessionActionStrokeIconSvg", "trashIconSvg", "ellipsisIconSvg", "configureSvgActionButton",
+    "isSafeCodexPlusSvgMarkup", "sessionRowActionIconMarkup",
     ...(source.includes("function refreshActionButton(") ? ["refreshActionButton"] : []),
     "sessionRefFromRow", "sessionRowActionContext", "isClientNewThreadId", "normalizedCodexThreadUuid",
     "attachButton", "tryAttachButton", "refreshExtensionSessionRows",
@@ -49,6 +51,12 @@ async function replay(browser, before, size) {
     <main>${"<div><span>reply</span></div>".repeat(1500)}</main>`);
     await page.evaluate(source=>{
       const callbacks = [], events = [], mounted = new WeakSet();
+      let parses = 0;
+      const parse = DOMParser.prototype.parseFromString;
+      DOMParser.prototype.parseFromString = function (...args) {
+        parses++;
+        return parse.apply(this, args);
+      };
       let items=[], menuQueries=0, hostLookups=0, cleanups=0, scheduled=0, notifications=0;
       const query=document.querySelectorAll.bind(document);
       document.querySelectorAll=selector=>{
@@ -63,11 +71,10 @@ async function replay(browser, before, size) {
         sessionRows:rows, sessionRowActionItems:()=>items,
         sessionHostIdFromRow(row){hostLookups++;return row.dataset.host;},
         installMoreButtonEvents(row,button,fn){button.addEventListener("click",fn);},
-        configureSvgActionButton(button,label){button.textContent=label;},
+        sessionActionIconStrokeWidth:"1.05",
         applyNativeSessionActionStyle(){}, syncNativeSessionActionStyle(){}, installNativeSessionActionStyleSync(){},
         stopActionButtonEvent(){}, releaseDeleteFocus(){}, showActionButtonTooltip(){}, hideActionButtonTooltip(){},
         positionSessionMoreMenu(){}, updateSessionMoreMenuDirection(){},
-        ellipsisIconSvg:()=>"",sessionRowActionIconMarkup:()=>"",
         runCodexPlusExtensionCallback:(key,method,fn)=>fn(),
         archivedPageRows:()=>[],attachArchivedPageDeleteButton(){},
         appendCodexPlusExtensionRowActions(menu){
@@ -78,13 +85,13 @@ async function replay(browser, before, size) {
         },
       };
       const api=new Function(...Object.keys(helpers),`${source}
-        return {refreshExtensionSessionRows,pruneRemovedSessionActions,closeSessionMoreMenus};`)(...Object.values(helpers));
+        return {refreshExtensionSessionRows,pruneRemovedSessionActions,closeSessionMoreMenus,trashIconSvg,sessionRowActionIconMarkup};`)(...Object.values(helpers));
       const observer=new MutationObserver(records=>{
         notifications++;
         api.pruneRemovedSessionActions(records);
       });
       observer.observe(document.body,{childList:true,subtree:true});
-      const inline={id:"delete",label:"D",placement:"inline",onMount:({button})=>mounted.add(button),onActivate:({row,button,session_id,title})=>{
+      const inline={id:"delete",label:"D",icon:api.trashIconSvg(),placement:"inline",onMount:({button})=>mounted.add(button),onActivate:({row,button,session_id,title})=>{
         events.push({connected:button.isConnected,matched:row.contains(button),mounted:mounted.has(button),session_id,title});
       }};
       const more={id:"export",label:"E"};
@@ -93,7 +100,7 @@ async function replay(browser, before, size) {
           if (mode==="attach") items=[inline,more];
           if (mode==="rebuild") items=[inline,more,{id:"move",label:"M"}];
           if (mode==="dispose") items=[];
-          scheduled=menuQueries=hostLookups=notifications=0;
+          parses=scheduled=menuQueries=hostLookups=notifications=0;
           const t=performance.now();
           api.refreshExtensionSessionRows();
           const syncMs=performance.now()-t;
@@ -105,12 +112,15 @@ async function replay(browser, before, size) {
           const ms=performance.now()-t;
           return {
             syncMs:+syncMs.toFixed(2),ms:+ms.toFixed(2),scheduled,menuQueries,hostLookups,notifications,cleanups,
+            parses,icons:query('[data-codex-plus-row-action="delete"] svg').length,
             groups:query(".actions").length,menus:query(".menu").length,
             stable:query('.actions[data-codex-action-layout-stable="true"]').length,
             failures:window.__codexSessionDeleteAttachButtonFailures?.length||0,
           };
         },
         interact(){
+          const changedIcon = inline.icon.replace("<path", "<unknown");
+          if (!api.sessionRowActionIconMarkup(changedIcon).includes("&lt;svg")) throw Error("changed SVG was not checked");
           const [row,other]=rows();
           const changed="00000000-1111-2222-3333-555555555555";
           row.dataset.appActionSidebarThreadId="local:"+changed;
@@ -141,12 +151,14 @@ async function replay(browser, before, size) {
       assert.equal(row.menus,row.groups);
       assert.equal(row.stable,row.groups);
       if (!before) {
+        assert.equal(row.icons,row.groups);
+        assert.equal(row.parses,stage==="attach"?1:0,"validate the same SVG once across all rows");
         assert.ok(row.layouts<=10,JSON.stringify(row));
         assert.ok(row.menuQueries<=3);
         assert.equal(row.scheduled,0,"mounted buttons must not be replaced by delayed clones");
         assert.equal(row.hostLookups,0);
       }
-      if (before && stage==="attach") assert.ok(row.layouts>size);
+      if (before && stage==="attach" && runtime(baseline).includes("function refreshActionButton(")) assert.ok(row.layouts>size);
       results[stage]=row;
       if (stage==="rebuild") {
         const {first,second,closed,restored,events,changed,openWrites}=await page.evaluate(()=>window.reloadTest.interact());

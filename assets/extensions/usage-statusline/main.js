@@ -3,6 +3,7 @@
   // 解码速度来自请求日志；缓存和上下文仍来自 rollout 尾部。
   // 提供同一会话的快照，避免用量拓展再轮询一次日志。
   codexPlus.extension((ctx) => {
+    codexPlusUsageState.sidebarScrollOptimization = codexPlus.constants?.sidebarScrollOptimization !== false;
     codexPlusUsageHost.call = (route, payload) => ctx.call(route, payload);
     codexPlusUsageHost.diagnose = (event, detail) => ctx.call("/diagnostics/log", { event, detail: detail || {} }).catch(() => {});
     codexPlusUsageHost.legacySessionId = () => codexPlus.currentSession().id;

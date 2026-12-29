@@ -26,6 +26,10 @@
     actionGroupClass,
     moreMenuClass,
     toastClass: "codex-delete-toast",
+    // 公开只读的侧栏滚动策略，拓展不直接依赖宿主的内部诊断开关。
+    get sidebarScrollOptimization() {
+      return typeof window === "undefined" || window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false;
+    },
     // 拓展自己插入的节点必须带这个属性，值是该脚本的 key。
     // 扫描调度靠它把拓展的写入排除在自喂循环之外（issue #1960）。
     extensionAttribute: "data-codex-plus-ext",

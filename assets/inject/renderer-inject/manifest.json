@@ -8,12 +8,12 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3358
+      "lines": 3479
     },
     {
       "name": "01-i18n-tw.generated.js",
       "description": "注入页繁体中文词典（由 assemble-inject-i18n-tw.mjs 生成）",
-      "lines": 3470
+      "lines": 3478
     },
     {
       "name": "01-registry.js",
@@ -33,7 +33,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 3620
+      "lines": 3625
     },
     {
       "name": "11-native-style-cache.js",
@@ -74,6 +74,11 @@
       "name": "34-statsig-overrides.js",
       "description": "Statsig 界面增强：升级推销、网络超时、记忆开关的客户端覆盖",
       "lines": 568
+    },
+    {
+      "name": "35-offline-personal-chat.js",
+      "description": "个人账号服务连接失败时保留原窗口新建聊天能力",
+      "lines": 135
     },
     {
       "name": "35-virtual-account-work.js",
@@ -143,7 +148,7 @@
     {
       "name": "60-plugin-marketplace.js",
       "description": "插件市场请求/响应补丁、本地兜底与合并",
-      "lines": 2321
+      "lines": 2343
     },
     {
       "name": "62-plugin-market-adapter.js",
@@ -153,17 +158,17 @@
     {
       "name": "70-model-catalog.js",
       "description": "全局状态、模型目录、模型白名单与解锁",
-      "lines": 2689
+      "lines": 2788
     },
     {
       "name": "71-model-picker-groups.js",
       "description": "原生模型选择器供应商图标与折叠列表双视图、有效默认身份展示",
-      "lines": 3004
+      "lines": 3169
     },
     {
       "name": "80-session-share.js",
       "description": "会话运行时工具：提示条、会话删除与撤销、Markdown 导出",
-      "lines": 954
+      "lines": 959
     },
     {
       "name": "81-capacity-auto-retry.js",
@@ -208,12 +213,12 @@
     {
       "name": "90-action-groups.js",
       "description": "会话行操作按钮布局、更多菜单、工具提示",
-      "lines": 1435
+      "lines": 1453
     },
     {
       "name": "91-extension-api.js",
       "description": "对外接口层 window.codexPlus：路由白名单、UI 注册、toast",
-      "lines": 660
+      "lines": 664
     },
     {
       "name": "91-extension-runtime.js",
@@ -263,7 +268,7 @@
     {
       "name": "95-conversation-view.js",
       "description": "会话视图运行时、官方用量策略重写、扫描主循环",
-      "lines": 732
+      "lines": 735
     },
     {
       "name": "96-feature-lab.js",
@@ -273,7 +278,7 @@
     {
       "name": "96-hooks-editor.js",
       "description": "内置拓展 Hooks 编辑器：hooks.json 的模板新建、编辑、启停、信任与试运行",
-      "lines": 1436
+      "lines": 1437
     },
     {
       "name": "96-shell-command.js",
@@ -288,7 +293,7 @@
     {
       "name": "96-daily-ui.js",
       "description": "新任务偏好、侧栏显示项目与消息书签",
-      "lines": 848
+      "lines": 852
     },
     {
       "name": "96-dream-skin-page.js",
@@ -298,7 +303,7 @@
     {
       "name": "96-builtin-extensions.js",
       "description": "内置拓展：自带功能挂到拓展内核（可停用、可被 replaces 顶替）、多开身份提示、会话标题中间件",
-      "lines": 542
+      "lines": 570
     },
     {
       "name": "96-project-picker.js",
@@ -323,7 +328,7 @@
     {
       "name": "96-dsh-client.js",
       "description": "dsh 前端插件运行时：用 Codex 的 React 渲染 dsh 插槽组件，映射到 Codex++ 的界面插槽",
-      "lines": 1371
+      "lines": 1486
     },
     {
       "name": "98-scan-schedule.js",

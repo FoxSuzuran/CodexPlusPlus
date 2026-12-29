@@ -239,6 +239,25 @@ fn status_bar_packages_are_valid_and_only_use_public_interfaces() {
     }
 }
 
+/// 自用版保留用量状态条和默认关闭的原生图片路由，源码目录必须与下发清单一致（#3993）。
+#[test]
+fn every_extension_source_is_bundled_once() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/extensions");
+    let mut sources = std::fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().join("codexpp.json").is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    sources.sort();
+    let mut expected = codex_plus_core::bundled_extensions::packages()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(sources, expected);
+}
+
 #[test]
 fn old_status_bar_switches_migrate_once() {
     // 默认都是开的：老用户升级后照旧显示。

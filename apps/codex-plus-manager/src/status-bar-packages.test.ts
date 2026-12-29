@@ -43,7 +43,7 @@ function environment() {
 }
 
 /** 一个最小的拓展实例：只有这两个包会用到的 ctx 接口；dispose 按登记逆序撤销。 */
-function harness(dir: string, files: string[], exportNames: string[], callImpl: (route: string, payload: unknown, options?: unknown) => Promise<unknown>) {
+function harness(dir: string, files: string[], exportNames: string[], callImpl: (route: string, payload: unknown, options?: unknown) => Promise<unknown>, constants?: { sidebarScrollOptimization: boolean }) {
   const env = environment();
   const calls: Array<{ route: string; payload: unknown; options?: unknown }> = [];
   const slots: Array<{ slot: string; render: (args: { container: unknown }) => (() => void) | void }> = [];
@@ -77,6 +77,7 @@ function harness(dir: string, files: string[], exportNames: string[], callImpl: 
     },
   };
   const codexPlus = {
+    constants,
     extension: (apply: (value: typeof ctx) => void) => apply(ctx),
     currentSession: () => ({ id: "thread-current-1" }),
     currentSessionId: () => "thread-current-1",
@@ -90,6 +91,15 @@ function harness(dir: string, files: string[], exportNames: string[], callImpl: 
   const dispose = () => disposers.splice(0).reverse().forEach((fn) => fn());
   return { ...env, calls, slots, services, listeners, scans, scope, dispose };
 }
+
+test("用量栏从公开接口读取侧栏优化开关，旧宿主默认开启", () => {
+  for (const setting of [undefined, true, false]) {
+    const h = harness("usage-statusline", ["statusline.js", "main.js"], ["codexPlusUsageState"], async () => ({}),
+      setting === undefined ? undefined : { sidebarScrollOptimization: setting });
+    assert.equal(h.scope.codexPlusUsageState.sidebarScrollOptimization, setting !== false);
+    h.dispose();
+  }
+});
 
 test("切换会话时用量栏先挂在输入框根节点，插槽就绪后复用同一节点", () => {
   const h = harness("usage-statusline", ["statusline.js", "main.js"], ["codexPlusUsageEnsureNode"], async () => ({}));
@@ -340,4 +350,38 @@ test("请求状态条固定单行高度且流式更新原地改文案，不再�
     assert.equal(current, meta, "流式更新复用原文本节点");
   }
   assert.match(meta?.data ?? "", /~500 tok/);
+  const metaNode = mounted.querySelector(".codex-plus-proxy-meta");
+  const errorNode = mounted.querySelector(".codex-plus-proxy-error");
+  const current = { threadId: "t1", phase: "waiting", model: "gpt-6.2" };
+  api.state.requests = [{ ...current, threadId: "other", relayName: "Other" }, { ...current, relayName: "alpha01@example.org" }];
+  api.render();
+  assert.equal(metaNode.firstChild.data, "al****01 · gpt-6.2");
+  api.state.requests = [{ ...current, relayName: "bravo02@example.org", model: "bravo02@example.org/gpt-6.2",
+    attemptDetails: [{ message: "quota for alpha01@example.org" }] }];
+  api.render();
+  assert.equal(metaNode.firstChild.data, "br****02 · gpt-6.2");
+  assert.equal(errorNode.title, "quota for al****01");
+  api.state.requests = [{ ...current, relayName: "ChatGPT · ex****01@example.test", accountTag: "123abc",
+    model: "ChatGPT · ex****01@example.test/gpt-6.2",
+    attemptDetails: [{ message: "账号「ChatGPT · account8」：请检查 alpha01@example.org，额度已满" }] }];
+  api.render();
+  assert.equal(metaNode.firstChild.data, "ChatGPT · ex****01 #123abc · gpt-6.2");
+  assert.equal(errorNode.title, "账号「ChatGPT · ac****t8」：请检查 al****01，额度已满");
+  for (const accountTag of ["123abc", "234bcd"]) {
+    api.state.requests = [{ ...current, relayName: "ChatGPT · account8", accountTag }];
+    api.render();
+    assert.equal(metaNode.firstChild.data, "ChatGPT · ac****t8 #" + accountTag + " · gpt-6.2");
+  }
+  api.state.requests = [{ ...current, relayName: "Codex++ 本地服务" }];
+  api.render();
+  assert.equal(metaNode.firstChild.data, "gpt-6.2");
+  api.state.requests = [{ ...current, attempts: 2 }];
+  api.render();
+  assert.equal(metaNode.firstChild.data, "gpt-6.2 · 第 2 次");
+  // 英文界面的尝试次数也要跟着界面语言，不能混进中文。
+  document.documentElement.lang = "en-US";
+  api.render();
+  assert.equal(mounted.querySelector(".codex-plus-proxy-phase").firstChild.data, "Waiting for upstream");
+  assert.equal(metaNode.firstChild.data, "gpt-6.2 · attempt 2");
+  assert.equal(mounted.querySelector(".codex-plus-proxy-meta").firstChild, meta);
 });

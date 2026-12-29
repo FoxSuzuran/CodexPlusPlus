@@ -54,6 +54,7 @@
   const codexPlusUsageFailureLimit = 5;
 
   const codexPlusUsageState = {
+    sidebarScrollOptimization: true,
     /** 拓展装着时为 true：观察与轮询只在这期间跑。 */
     running: false,
     generation: 0,
@@ -1168,7 +1169,7 @@
     if (!document.body || typeof MutationObserver !== "function") return;
     // 旧版 Codex 没有前三个标记，输入框结构变化只能靠旧类名感知（issue #2753）。
     const selector = `[data-codex-composer-root], ${codexPlusUsageCardSelector}, [data-above-composer-conversation-id], ${codexPlusUsageLegacyCardSelector}`;
-    const optimize = window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false;
+    const optimize = codexPlusUsageState.sidebarScrollOptimization;
     const selected = '[data-app-action-sidebar-thread-selected="true"], [data-app-action-sidebar-thread-active="true"], [aria-current="page"], [aria-current="true"]';
     const sync = () => {
       codexPlusUsageState.placementFrame = null;

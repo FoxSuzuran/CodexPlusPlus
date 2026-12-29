@@ -494,7 +494,17 @@
   /** 行内按钮的图标：校验通过的 SVG 原样用，其余当文字字形转义。 */
   function sessionRowActionIconMarkup(icon) {
     const text = String(icon ?? "").trim();
-    if (isSafeCodexPlusSvgMarkup(text)) return text;
+    // 同一批侧栏行共用图标。只复用已经通过 XML 白名单的完整字符串，换图标仍重新校验。
+    const reusable = typeof DOMParser === "function" && text.length <= 8192 && /^<svg[\s>]/i.test(text);
+    const checked = reusable ? (sessionRowActionIconMarkup.checked ??= new Set()) : null;
+    if (checked?.has(text)) return text;
+    if (isSafeCodexPlusSvgMarkup(text)) {
+      if (checked) {
+        if (checked.size >= 16) checked.delete(checked.values().next().value);
+        checked.add(text);
+      }
+      return text;
+    }
     const glyph = (text || "◇").replace(/[&<>"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[char]);
     return `<span class="codex-session-action-glyph">${glyph}</span>`;
   }
@@ -830,15 +840,9 @@
   }
 
   function conversationViewFindByClasses(classes, root, accept) {
-    return Array.from(root?.querySelectorAll("div") || [])
-      .find((el) => conversationViewHasAllClasses(el, classes) && accept(el)) || null;
-  }
-
-  function conversationViewHasThreadWidthToken(el) {
-    for (const token of conversationViewTokenSet(el)) {
-      if (conversationViewThreadWidthTokenPattern.test(token)) return true;
-    }
-    return false;
+    // 两套旧版容器都带 mx-auto。先由浏览器筛选，避免逐个拆分长会话里的类名。
+    return Array.from(root?.querySelectorAll(".mx-auto") || [])
+      .find((el) => el.tagName === "DIV" && conversationViewHasAllClasses(el, classes) && accept(el)) || null;
   }
 
   // 结构性判定：居中 + 满宽 + 线程宽度工具类。不依赖任何具体用途词或哈希类名。
@@ -846,7 +850,10 @@
     if (el?.tagName !== "DIV") return false;
     const set = conversationViewTokenSet(el);
     if (!set.has("mx-auto") || !set.has("w-full")) return false;
-    return conversationViewHasThreadWidthToken(el);
+    for (const token of set) {
+      if (conversationViewThreadWidthTokenPattern.test(token)) return true;
+    }
+    return false;
   }
 
   // 页脚包裹层**自身**也带宽度工具类，所以这里不仅要排掉它的后代，还要排掉它本身。
@@ -860,9 +867,14 @@
     }
   }
 
+  function conversationViewVisible(el) {
+    return !el.closest?.('[data-app-shell-active-page="false"], [data-codex-inactive-chat-pane]')
+      && (typeof visibleElement !== "function" || visibleElement(el));
+  }
+
   function conversationViewScrollContainer() {
     const scrollers = Array.from(document.querySelectorAll(conversationViewScrollContainerSelector))
-      .filter((el) => typeof visibleElement !== "function" || visibleElement(el));
+      .filter(conversationViewVisible);
     // 多个可见会话没有可靠的当前目标，不把任一 pane 当成整页正文。
     return scrollers.length === 1 ? scrollers[0] : null;
   }
@@ -877,7 +889,7 @@
   function conversationViewSafeWidthNode(el) {
     if (!el) return false;
     if (["MAIN", "ASIDE", "NAV", "HEADER", "BODY", "HTML"].includes(el.tagName)) return false;
-    if (el.closest?.(`${conversationViewPaneBoundarySelector}, [data-codex-plus-ext]`)) return false;
+    if (el.closest?.(`${conversationViewPaneBoundarySelector}, [data-codex-plus-ext], [data-virtualized-turn]`)) return false;
     // CSS 变量可继承给整棵布局树；包含其他 pane 的祖先不能改 width/margin/left。
     // composer 内的状态提示也会用 aside，不能仅按语义标签把它误判为侧栏。
     return !el.querySelector?.(`${conversationViewPaneBoundarySelector}, .thread-scroll-container`);
@@ -896,20 +908,20 @@
 
   function conversationViewFootersFor(scroller) {
     return Array.from(document.querySelectorAll(conversationViewFooterSelector)).filter((footer) => {
-      if (typeof visibleElement === "function" && !visibleElement(footer)) return false;
+      if (!conversationViewVisible(footer)) return false;
       return !footer.closest?.(`${conversationViewPaneBoundarySelector}, [data-codex-plus-ext]`) && conversationViewSamePane(scroller, footer);
     });
   }
 
   function conversationViewFindNativeComposer(scroller) {
     const roots = Array.from(document.querySelectorAll("[data-codex-composer-root]"))
-      .filter((el) => (typeof visibleElement !== "function" || visibleElement(el))
+      .filter((el) => conversationViewVisible(el)
         && !el.closest?.(`${conversationViewPaneBoundarySelector}, [data-codex-plus-ext]`) && (!scroller || conversationViewSamePane(scroller, el)));
     if (roots.length !== 1) return null;
     const root = roots[0];
     const accept = (el) => conversationViewLooksLikeThreadWidthBox(el) && conversationViewSafeWidthNode(el)
       && !el.matches?.(conversationViewFooterSelector) && !el.querySelector?.(conversationViewContentAnchorSelector);
-    const inside = [root, ...root.querySelectorAll("div")].find(accept);
+    const inside = [root, ...root.querySelectorAll(".mx-auto")].find(accept);
     if (inside) return inside;
     // 原生 composer 锚点可能在宽度宿主内部；只爬到局部宿主，不收窄含正文的布局。
     for (let host = root.parentElement; host && host !== document.body; host = host.parentElement) {
@@ -921,7 +933,7 @@
 
   function conversationViewCollectThreadWidthBoxes(root) {
     if (!root?.querySelectorAll) return [];
-    return Array.from(root.querySelectorAll("div")).filter(conversationViewLooksLikeThreadWidthBox);
+    return Array.from(root.querySelectorAll(".mx-auto")).filter(conversationViewLooksLikeThreadWidthBox);
   }
 
   /**
@@ -936,8 +948,7 @@
    *
    * 顺序不能反：结构判定会把页脚包裹层也算进来，而它和内容容器在同一棵子树里。
    */
-  function conversationViewFindContentEl() {
-    const scroller = conversationViewScrollContainer();
+  function conversationViewFindContentEl(scroller = conversationViewScrollContainer()) {
     if (!scroller) return null;
     const accept = (el) => conversationViewSafeWidthTarget(el, scroller) && !conversationViewIsInsideFooter(el)
       && !el.querySelector?.(conversationViewFooterSelector);
@@ -952,16 +963,16 @@
     return conversationViewFindByThreadWidthVariable(scroller, accept);
   }
 
-  function conversationViewFindComposerEl() {
-    const scroller = conversationViewScrollContainer();
+  function conversationViewFindComposerEl(scroller = conversationViewScrollContainer()) {
     if (!scroller) {
       // 首页没有消息 scroller；只用明确的原生 composer 锚点，不能全页猜宽度变量。
       if (Array.from(document.querySelectorAll(conversationViewScrollContainerSelector))
-          .some((el) => typeof visibleElement !== "function" || visibleElement(el))) return null;
+          .some(conversationViewVisible)) return null;
       const native = conversationViewFindNativeComposer(null);
       if (native) return native;
-      const legacy = Array.from(document.querySelectorAll("div")).filter((el) =>
-        conversationViewHasAllClasses(el, conversationViewComposerClasses) && conversationViewSafeWidthNode(el)
+      const legacy = Array.from(document.querySelectorAll(".mx-auto")).filter((el) =>
+        el.tagName === "DIV" && conversationViewHasAllClasses(el, conversationViewComposerClasses)
+        && conversationViewVisible(el) && conversationViewSafeWidthNode(el)
         && !conversationViewIsInsideFooter(el) && el.querySelector?.('textarea, [contenteditable="true"]'));
       return legacy.length === 1 ? legacy[0] : null;
     }
@@ -998,21 +1009,27 @@
   function conversationViewFindByThreadWidthVariable(root, accept = null) {
     // CSS 变量会继承，兜底只检查会话内部，不能收窄整个应用外层。
     if (!root?.querySelectorAll || root === document) return null;
-    const candidates = Array.from(root.querySelectorAll("div"));
-    return candidates.find((el) => {
-      if (accept ? !accept(el) : conversationViewIsInsideFooter(el)) return false;
+    // 切换时布局锚点可能尚未挂载。消息里的卡片、代码块会继承宽度变量，
+    // 不能把它们当成宿主，也不应为每个后代求一次计算样式。
+    const pending = [root];
+    while (pending.length) {
+      const el = pending.pop();
+      if (el !== root && el.matches?.("[data-virtualized-turn], [data-codex-plus-ext], .thread-scroll-container")) continue;
+      for (let i = el.children.length - 1; i >= 0; i--) pending.push(el.children[i]);
+      if (el === root || el.tagName !== "DIV") continue;
+      if (accept ? !accept(el) : conversationViewIsInsideFooter(el)) continue;
       try {
         const style = getComputedStyle(el);
         // --thread-* 在后代继承，不代表该节点自身受 max-width 约束（#2414）。
-        if (!style.maxWidth || style.maxWidth === "none") return false;
+        if (!style.maxWidth || style.maxWidth === "none") continue;
         for (const name of conversationViewThreadWidthCustomProperties(style)) {
-          if (String(style.getPropertyValue(name) || "").trim()) return true;
+          if (String(style.getPropertyValue(name) || "").trim()) return el;
         }
       } catch (_) {
-        return false;
+        continue;
       }
-      return false;
-    }) || null;
+    }
+    return null;
   }
 
   function conversationViewThreadWidthCustomProperties(style) {
@@ -1271,9 +1288,10 @@
   }
 
   function conversationViewResolveTargets() {
+    const scroller = conversationViewScrollContainer();
     for (const [key, next] of [
-      ["contentEl", conversationViewFindContentEl()],
-      ["composerEl", conversationViewFindComposerEl()],
+      ["contentEl", conversationViewFindContentEl(scroller)],
+      ["composerEl", conversationViewFindComposerEl(scroller)],
     ]) {
       const previous = conversationViewState[key];
       if (previous && previous !== next) {
@@ -1286,7 +1304,7 @@
     const hosts = new Set([
       document.documentElement,
       document.body,
-      conversationViewScrollContainer(),
+      scroller,
       conversationViewLayoutHost(conversationViewState.composerEl),
     ].filter((el) => el && el !== conversationViewState.contentEl && el !== conversationViewState.composerEl));
     for (const el of conversationViewState.observed) {

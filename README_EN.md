@@ -43,6 +43,8 @@ The first launch shows a two-step setup (connect a model, launch Codex). You can
 2. **Pick a connection** — choose **Aggregate** or **Direct** at the top of the page. With Aggregate, switch on the providers you want and pick the default model (a model group works too); with Direct, click **Use** on one provider. Claude Code works the same way on its own **Provider** page; Grok and other agents connect under **Local service → Service & Agents** and keep working in your terminal as usual.
 3. **Launch Codex** — click **Launch Codex** on the Codex page or the start button next to Codex in the sidebar. Settings that rely on injection (most enhancements, Fast unlock) take effect after restarting Codex from Codex++.
 
+To set a proxy for Codex and its child processes, enter a reachable HTTP(S) proxy such as `http://proxy.example:8080` under **Settings → Codex → Advanced → Codex launch proxy**. Fully quit Codex and relaunch it from Codex++. A remote proxy needs no local client. A loopback address requires a running local service. Credentials are unsupported because the address appears in process arguments. This setting overrides proxy selection in extra launch arguments and leaves system and Codex++ gateway settings unchanged. Clear the field and restart to revert.
+
 See the full [guide](https://codexpp.cc/guide.html) (Chinese) on the website.
 
 The Windows installer creates Desktop and Start Menu shortcuts. On macOS, drag `Codex++.app` from the DMG into Applications.
@@ -86,7 +88,7 @@ Friendly link: <a href="https://linux.do">LINUX DO</a>
 | Codex multi-launch | Start an isolated Codex instance per provider identity, each with its own config, sessions, and user data directory; restart or stop each one individually |
 | Sub-agent collaboration | Delegate in natural language from a Codex chat to Codex CLI, DeepSeek Harness (dsh), Claude Code, or Google Antigravity (`agy`) and receive results in the same chat; tasks for a busy agent run concurrently up to a limit, then queue |
 | Codex enhancements | Built-in extensions switched on Codex's own **Codex++** settings page: plugin marketplace and model whitelist handling, session actions, paste fix, dictation with a global hotkey, native composer predictions, conversation width and scroll restore, native Fast unlock, Goals, next-step suggestions, skins, and image overlays |
-| Usage status line | Output throughput, cache hit rate, and context usage below the composer, read from local Codex session records |
+| Usage status line | Output throughput, cache hit rate, and context usage below the composer, read from local Codex session records. Provided by community extensions and installed separately |
 | Tray panel and WeChat | A tray quick panel to switch models and check usage and recent requests; QR login connects personal WeChat to local Codex sessions |
 | Maintenance | MCP and Skills per agent (Skills can be exported to another machine), Codex plugins without a ChatGPT login, user scripts, cache cleanup (Codex, Claude, Codex++), app detection, launch at login, settings export / import, logs, diagnostics, and Release updates downloaded in the background |
 
@@ -165,6 +167,8 @@ Every UI enhancement is independently configurable. Turning off the **Enable bui
 </table>
 
 **Usage status line**
+
+Provided by community extensions, not bundled with Codex++. Search for `usage-statusline` in the Community tab of the extensions page.
 
 <p align="center">
   <img src="docs/images/usage-statusline.png" alt="Usage status line below the composer: output throughput, cache hit rate, and context usage" width="100%">

@@ -139,6 +139,8 @@ async function extensionHost(bridge = (_path: string, _payload: any): unknown =>
   const info = { id: "m", conversationId: "s", role: "assistant", text: "A" };
   const failures: string[] = [];
   const scope = {
+    codexPlusHostToken: Object.freeze({}),
+    codexPlusLastAppScope: null,
     window: { __codexSessionDeleteBridge: bridge, removeEventListener() {}, setTimeout, clearTimeout, setInterval, clearInterval },
     document: {
       createElement: () => new MessageNode(),

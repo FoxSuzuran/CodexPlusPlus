@@ -43,6 +43,50 @@ async fn proxy_status_bridge_uses_the_injected_helper_port() {
 }
 
 #[tokio::test]
+async fn extension_bridge_rechecks_public_route_and_manifest_permission() {
+    let result = handle_bridge_request(
+        test_context(), "/cdp/evaluate", json!({"__codexPlusBridgeKind": "extension", "__codexPlusExtensionId": "example"}),
+    ).await;
+    assert_eq!(result["status"], "failed");
+    assert!(result["message"].as_str().unwrap().contains("未开放"));
+    let denied = BridgeContext::new(
+        Arc::new(FakeSettings::default().with_extension_route_permission(false)),
+        Arc::new(FakeRuntime::default()),
+        Arc::new(FakeData::default()),
+    );
+    let denied_result = handle_bridge_request(
+        denied,
+        "/settings/public",
+        json!({
+            "__codexPlusBridgeKind": "extension",
+            "__codexPlusExtensionId": "example",
+            "__codexPlusExtensionManifest": true,
+        }),
+    )
+    .await;
+    assert_eq!(denied_result["status"], "failed");
+    assert!(denied_result["message"].as_str().unwrap().contains("permissions.routes"));
+
+    let non_public = BridgeContext::new(
+        Arc::new(FakeSettings::default().with_extension_route_permission(true)),
+        Arc::new(FakeRuntime::default()),
+        Arc::new(FakeData::default()),
+    );
+    let non_public_result = handle_bridge_request(
+        non_public,
+        "/settings/get",
+        json!({
+            "__codexPlusBridgeKind": "extension",
+            "__codexPlusExtensionId": "example",
+            "__codexPlusExtensionManifest": true,
+        }),
+    )
+    .await;
+    assert_eq!(non_public_result["status"], "failed");
+    assert!(non_public_result["message"].as_str().unwrap().contains("未开放"));
+}
+
+#[tokio::test]
 async fn proxy_status_bridge_reuses_http_client_across_polls() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -445,8 +489,10 @@ fn settings_with_secret_profile(model_list: &str) -> BackendSettings {
 
 #[tokio::test]
 async fn public_settings_route_exposes_active_profile_without_secrets() {
+    let mut settings = settings_with_secret_profile("deepseek-v4-pro[1M]");
+    settings.codex_app_usage_status_line = false;
     let ctx = BridgeContext::new(
-        Arc::new(FakeSettings::with_settings(settings_with_secret_profile("deepseek-v4-pro[1M]"))),
+        Arc::new(FakeSettings::with_settings(settings)),
         Arc::new(FakeRuntime::default()),
         Arc::new(FakeData::default()),
     );
@@ -457,6 +503,8 @@ async fn public_settings_route_exposes_active_profile_without_secrets() {
     assert_eq!(result["codexPlusVersion"], json!(codex_plus_core::version::VERSION));
     assert_eq!(result["activeProfile"]["id"], "p1");
     assert_eq!(result["activeProfile"]["name"], "Relay");
+    assert!(result["activeProfile"]["officialMixApiKey"].is_boolean());
+    assert_eq!(result["codexAppUsageStatusLine"], false);
     assert_eq!(result["activeProfile"]["model"], "deepseek-v4-pro");
     assert_eq!(result["activeProfile"]["contextWindow"], "1000000");
     assert_eq!(result["activeProfile"]["autoCompactLimit"], "900000");
@@ -498,7 +546,8 @@ async fn internal_catalog_source_identity_tracks_connection_without_public_expos
             Arc::new(FakeRuntime::default()),
             Arc::new(FakeData::default()),
         );
-        handle_bridge_request(ctx, path, json!({})).await
+        // 与 CDP 消息泵一样在堆上驱动路由，避免 Windows 调试构建为多组设置占满测试线程栈。
+        Box::pin(handle_bridge_request(ctx, path, json!({}))).await
     }
     let mut settings = settings_with_secret_profile("model");
     settings.relay_profiles[0].relay_mode = RelayMode::PureApi;
@@ -541,7 +590,7 @@ async fn public_catalog_fingerprint_tracks_active_aggregate_members() {
             Arc::new(FakeRuntime::default()),
             Arc::new(FakeData::default()),
         );
-        handle_bridge_request(ctx, "/settings/public", json!({})).await
+        Box::pin(handle_bridge_request(ctx, "/settings/public", json!({}))).await
     }
 
     let mut settings = settings_with_secret_profile("deepseek-v4-pro");
@@ -2148,6 +2197,7 @@ struct FakeSettings {
     agent_pet_cache: tempfile::TempDir,
     /// 当作有启用中的拓展（Agent 桌宠）声明了桌宠 / 大肥鱼的数据路由。
     pet_routes_declared: bool,
+    extension_route_permission: Option<bool>,
 }
 
 impl Default for FakeSettings {
@@ -2157,6 +2207,7 @@ impl Default for FakeSettings {
             codex_app_version: Mutex::new(String::new()),
             agent_pet_cache: tempfile::TempDir::new().unwrap(),
             pet_routes_declared: false,
+            extension_route_permission: None,
         }
     }
 }
@@ -2180,6 +2231,11 @@ impl FakeSettings {
         self.pet_routes_declared = true;
         self
     }
+
+    fn with_extension_route_permission(mut self, allowed: bool) -> Self {
+        self.extension_route_permission = Some(allowed);
+        self
+    }
 }
 
 #[async_trait]
@@ -2201,6 +2257,9 @@ impl BridgeSettingsService for FakeSettings {
     }
     fn extension_route_declared(&self, _route: &str) -> bool {
         self.pet_routes_declared
+    }
+    fn extension_route_permission(&self, _extension_id: &str, _route: &str) -> Option<bool> {
+        self.extension_route_permission
     }
     async fn get_settings(&self) -> anyhow::Result<BackendSettings> {
         Ok(self.settings.lock().unwrap().clone())

@@ -1,0 +1,9 @@
+--- a/market-codex-daily-token-usage.js
++++ b/market-codex-daily-token-usage.js
+@@ -3799,5 +3799,5 @@
+   async function readHostThread({ id, model, updatedAt }) {
+     hostRecent.set(id, Date.now() + HOST_CACHE_MS);
+-    const response = await window.codexPlus.call("/thread-usage-history", { session_id: id, daily: true });
++    const response = await hostContext.call("/thread-usage-history", { session_id: id, daily: true });
+     if (destroyed || sourceMode === "external") return null;
+     if (response?.status !== "ok" || hostThreadId(response.session_id) !== id) {

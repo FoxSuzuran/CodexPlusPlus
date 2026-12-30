@@ -16,7 +16,7 @@ async function replay(browser, script, label) {
     const turns = Array.from({ length: 24 }, (_, i) =>
       `<article data-turn-key="${i}"><p>${"<span>word </span>".repeat(100)}</p></article>`).join("");
     const pages = Array.from({ length: 5 }, (_, i) =>
-      `<main ${i ? "hidden" : ""}><div class="thread-scroll-container"><div>${turns}</div></div></main>`).join("");
+      `<main data-app-shell-active-page="${!i}" ${i ? "hidden" : ""}><div class="thread-scroll-container"><div>${turns}</div></div></main>`).join("");
     await page.setContent(`<aside>${rows}</aside>${pages}`);
     return await page.evaluate(({ script, label }) => {
       let reads = 0, queries = 0, scheduled = null, disposed = 0;
@@ -65,8 +65,11 @@ async function replay(browser, script, label) {
         throw Error("Unchanged sidebar entries were lost");
       }
       const pages = query("main");
+      pages[0].dataset.appShellActivePage = "false";
+      pages[1].dataset.appShellActivePage = "true";
       pages[0].hidden = true;
       pages[1].hidden = false;
+      if (label === "after") pages[2].hidden = false; // 切换过渡帧，缓存页仍有尺寸。
       runMessage();
       if (pages[0].querySelector("[data-codex-plus-ui-slot]") ||
           pages[1].querySelectorAll("[data-codex-plus-ui-slot]").length !== 25 || disposed !== 25) {
@@ -90,7 +93,7 @@ async function replay(browser, script, label) {
       results.push(result);
       if (label === "after") {
         assert.equal(result.hiddenReads, 0);
-        assert.equal(result.reads, 125);
+        assert.equal(result.reads, 25);
         assert.equal(result.queries, 3);
       }
     }

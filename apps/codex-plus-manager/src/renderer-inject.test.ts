@@ -951,7 +951,8 @@ describe("renderer injection header compatibility", () => {
     const removed: unknown[] = [];
     const document = { body: {}, querySelector: () => null, removeEventListener: (...args: unknown[]) => removed.push(args) };
     new Function("window", "document", `
-      const noop = () => {}, codexPlusRuntimeGeneration = 1, MutationObserver = class { observe() {} };
+      const noop = () => {}, codexPlusRuntimeGeneration = 1, codexPlusAuthorizeHostBridge = () => true,
+        MutationObserver = class { observe() {} };
       const retireSessionSharing = noop, retireCodexPlusAdvertising = noop, installCodexPlusNativeStyleCache = noop;
       const installCodexConfigReadDeadline = noop, installCodexForkReadinessFallback = noop, installCodexForkStatsigFallback = noop,
         installCodexPlusForceChineseLocale = noop, installCodexPlusPluginCategoryLinks = noop, installCodexPlusBuiltinServices = noop,
@@ -1477,6 +1478,7 @@ return (loaded) => { codexPlusBackendSettingsLoaded = loaded; renderCodexPlusMen
       const helperBase = "http://helper.test", sendCodexPlusDiagnostic = () => {}, withBackendTimeout = request => request;
       const syncBackendSettingsFromHeartbeat = async () => false;
       const syncOfficialUsagePolicy = () => policies.push(window.__CODEX_PLUS_HIDE_OFFICIAL_USAGE_ALERT__);
+      const codexPlusHostBridge = (path, payload) => window.__codexSessionDeleteBridge(path, payload);
       ${rendererSource("codexPlusSidebarNavId", "codexPlusRailNavId", "codexPlusPageClass", "codexPlusBackendStatus", "codexPlusBackendCheckSeq", "codexPlusBackendCheckInFlight",
         "codexPlusBackendFailureCount", "codexPlusBridgeFailureCount", "CODEX_PLUS_BRIDGE_FAILURE_THRESHOLD", "CODEX_PLUS_BACKEND_FAILURE_THRESHOLD",
         "codexPlusBackendGeneration", "recordCodexPlusBridgeSuccess", "recordCodexPlusBridgeFailure", "recordCodexPlusBridgeHealth",
@@ -3455,13 +3457,13 @@ describe("拓展接口层", () => {
         return { providers: [{ id: "p", name: "P", price: null, modelPrices: {} }] };
       },
     };
-    const api = new Function("window", `
+    const api = new Function("window", "codexPlusHostToken", `
       ${rendererSource("codexPlusPageClass", "codexPlusRailSelector", "codexPlusRailDestinationSelector", "actionGroupClass", "moreMenuClass",
         "codexPlusCreateExtension", "codexPlusExtensionManifest")}
       ${renderer.slice(declarations.get("codexPlusExtensionApiVersion")!.getStart(), declarations.get("buildCodexPlusExtensionApi")!.end)}
       ${mounts[0].getText()}
       return { published: window.codexPlus, routes: codexPlusExtensionRoutes, create: codexPlusCreateExtension };
-    `)(window);
+    `)(window, Object.freeze({}));
     return { ...api, manifest, calls, rejectNext: () => { failNext = true; } };
   }
 
@@ -3491,7 +3493,10 @@ describe("拓展接口层", () => {
     }
     for (const route of routes) {
       const result = await published.call(route);
-      assert.deepEqual(calls.at(-1), [route, {}]);
+      assert.deepEqual(calls.at(-1), [route, {
+        __codexPlusExtensionId: "sample",
+        __codexPlusExtensionManifest: true,
+      }]);
       if (route === "/provider-prices/public") assert.deepEqual(result, { providers: [{ id: "p", name: "P", price: null, modelPrices: {} }] });
     }
   });
@@ -3512,13 +3517,22 @@ describe("拓展接口层", () => {
     const { published, calls, rejectNext } = publishedApi();
     await Promise.all([5, 9].map((limit) => published.call("/request-log/recent", { limit })));
     await Promise.all([1, 2].map(() => published.call("/diagnostics/log", { event: "a" })));
-    assert.deepEqual(calls, [["/request-log/recent", { limit: 5 }], ["/request-log/recent", { limit: 9 }],
-      ["/diagnostics/log", { event: "a" }], ["/diagnostics/log", { event: "a" }]]);
+    assert.deepEqual(calls, [["/request-log/recent", {
+      limit: 5, __codexPlusExtensionId: "sample", __codexPlusExtensionManifest: true,
+    }], ["/request-log/recent", {
+      limit: 9, __codexPlusExtensionId: "sample", __codexPlusExtensionManifest: true,
+    }], ["/diagnostics/log", {
+      event: "a", __codexPlusExtensionId: "sample", __codexPlusExtensionManifest: true,
+    }], ["/diagnostics/log", {
+      event: "a", __codexPlusExtensionId: "sample", __codexPlusExtensionManifest: true,
+    }]]);
     rejectNext();
     const poll = () => published.call("/thread-usage-live", { session: "s1" });
     await assert.rejects(poll(), /bridge-boom/);
     await poll();
-    assert.deepEqual(calls.slice(4), Array(2).fill(["/thread-usage-live", { session: "s1" }]));
+    assert.deepEqual(calls.slice(4), Array(2).fill(["/thread-usage-live", {
+      session: "s1", __codexPlusExtensionId: "sample", __codexPlusExtensionManifest: true,
+    }]));
   });
 });
 
@@ -4386,6 +4400,7 @@ describe("Codex++ 设置页按设置项清单生成", () => {
       const helperBase = "http://helper.test", sendCodexPlusDiagnostic = () => {}, withBackendTimeout = (request) => request;
       const syncBackendSettingsFromHeartbeat = async () => false;
       const syncOfficialUsagePolicy = () => {};
+      const codexPlusHostBridge = (path, payload) => window.__codexSessionDeleteBridge(path, payload);
       let codexPlusBackendSettingsLoaded = true;
       ${rendererSource("codexPlusSidebarNavId", "codexPlusRailNavId", "codexPlusPageClass", "codexPlusBackendStatus", "codexPlusBackendCheckSeq", "codexPlusBackendCheckInFlight",
         "codexPlusBackendFailureCount", "codexPlusBackendSettingsRevision", "codexPlusWeixinSyncRevision", "codexPlusWeixinSyncHeartbeat",
@@ -4634,11 +4649,11 @@ describe("拓展运行时内核", () => {
       removeItem: (key: string) => { store.delete(key); },
     };
     const api = new Function(
-      "window", "codexPlusMarkExtensionFailure", "codexPlusCurrentExtensionScriptKey",
-      "codexPlusRegisterExtensionItem", "codexPlusRegisterExtensionPage", "codexPlusRegisterExtensionSidePanel", "codexPlusRegisterExtensionSlot", "codexPlusRegistry", "codexPlusExtensionCall", "showToast", "localStorage", "document", "codexSessionContextService",
+      "window", "codexPlusExtensionContextToken", "codexPlusMarkExtensionFailure", "codexPlusCurrentExtensionScriptKey",
+      "codexPlusRegisterExtensionItem", "codexPlusRegisterExtensionPage", "codexPlusRegisterExtensionSidePanel", "codexPlusRegisterExtensionSlot", "codexPlusRegistry", "codexPlusExtensionCall", "showToast", "localStorage", "document", "codexSessionContextService", "codexPlusHostBridge",
       `${rendererSource("runCodexPlusExtensionCallback")}\n${source}\nreturn { create: codexPlusCreateExtension, waterfall: codexPlusRunWaterfall, emit: codexPlusEmitExtensionEvent, instances: codexPlusExtensionInstances, bridge: installCodexExtensionEventBridge, requestMiddleware: codexPlusApplyExtensionRequestMiddleware, services: codexPlusServices, installBuiltins: installCodexPlusBuiltinServices, sessionItem: codexPlusSessionItem, sessionsCall: codexPlusSessionsCall };`,
     )(
-      window,
+      window, Symbol("test context"),
       (key: string, message: string) => failures.push({ scriptKey: key, message }),
       (itemOptions?: { scriptKey?: string }) => itemOptions?.scriptKey || window.__codexPlusUserScripts.currentKey || "",
       (kind: string, _registry: unknown, _definition: unknown, itemOptions: { scriptKey: string }) => register(kind, itemOptions),
@@ -4661,6 +4676,7 @@ describe("拓展运行时内核", () => {
       localStorage,
       { documentElement: { lang: "en-US" } },
       () => ({}),
+      (path: string, payload: unknown) => (window as any).__codexSessionDeleteBridge?.(path, payload),
     ) as { create: (...args: any[]) => any; waterfall: (name: string, value: unknown) => any; emit: (event: string, args: unknown[]) => void; instances: Set<unknown>;
       bridge: (dispatcher: unknown) => boolean; requestMiddleware: (method: string, params: unknown) => any;
       services: Map<string, { value: unknown; owner: string }>; installBuiltins: () => void;

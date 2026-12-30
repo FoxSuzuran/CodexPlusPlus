@@ -602,6 +602,7 @@ window.__codexPlusUserScripts.registerCleanup(() => { window.active--; });
     let skipped_initial = manager.build_initial_bundle().unwrap();
     let input = json!({"first": first, "updated": updated, "disabled": disabled,
         "globallyDisabled": globally_disabled, "legacy": legacy, "deleted": deleted,
+        "renderer": include_str!("../../../../assets/inject/renderer-inject/99-startup.js"),
         "bootstrap": BOOTSTRAP_SCRIPT, "initial": initial, "emptyInitial": empty_initial,
         "skippedInitial": skipped_initial});
     let fixture = temp.path().join("bundles.json");
@@ -651,17 +652,25 @@ function startupCase(readyState, rendererAvailable) {
     location: window.location, electronBridge: {},
     codexPlus: rendererAvailable ? {extension() {}} : undefined,
     addEventListener(type, listener, options) {
-      assert.equal(type, 'codex-plus:renderer-ready'); // 原生 Fast 接管后没有旧按键处理器。
+      assert.ok(['codex-plus:renderer-ready', 'codex-plus-load-user-scripts'].includes(type)); // 原生 Fast 接管后没有旧按键处理器。
       EventTarget.prototype.addEventListener.call(this, type, listener, options);
     },
     __codexSessionDeleteBridge(path) {
       assert.equal(path, '/user-scripts/load');
+      assert.equal(typeof fresh.codexPlus.extension, 'function');
       requests++;
       return Promise.resolve({});
     }
   });
   fresh.self = fresh.top = fresh;
-  const startup = vm.createContext({ window: fresh, document, console, process });
+  const startup = vm.createContext({ window: fresh, document, console, process, Event,
+    codexPlusHostBridge: (...args) => fresh.__codexSessionDeleteBridge(...args) });
+  const start = bundles.renderer.indexOf('const loadScriptsEvent =');
+  const end = bundles.renderer.indexOf('retireSessionSharing();', start);
+  assert.ok(start >= 0 && end > start);
+  const install = () => vm.runInContext(`(() => {${bundles.renderer.slice(start, end)}})()`, startup);
+  install(); install();
+  assert.ok(!bundles.bootstrap.includes('__codexSessionDeleteBridge('));
   const boot = () => vm.runInContext(bundles.bootstrap, startup);
   const notify = () => {
     fresh.codexPlus = {extension() {}};

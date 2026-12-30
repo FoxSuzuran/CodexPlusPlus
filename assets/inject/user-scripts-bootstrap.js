@@ -9,10 +9,7 @@
       || typeof window.__codexSessionDeleteBridge !== "function") return;
     document.removeEventListener("DOMContentLoaded", load);
     window.removeEventListener(rendererReady, load);
-    // 每次页面加载都读取当前文件与开关，不保留启动时的旧脚本副本。
-    window.__codexSessionDeleteBridge("/user-scripts/load", {}).then((result) => {
-      if (result?.status === "failed") console.warn("[Codex++] user scripts:", result.message);
-    }).catch((error) => console.warn("[Codex++] user scripts:", error));
+    window.dispatchEvent(new Event("codex-plus-load-user-scripts"));
   };
   window.addEventListener(rendererReady, load);
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", load, { once: true });

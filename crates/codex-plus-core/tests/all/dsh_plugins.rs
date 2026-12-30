@@ -1040,9 +1040,15 @@ fn dsh_skill_files_in_referenced_dependencies_are_scanned_with_limits() {
 /// 跑通插件的监听器（拦截、补上下文、拒绝输入、要求继续），并随插件启停、配置与移除同步。
 #[tokio::test]
 async fn dsh_events_and_system_prompt_run_through_companion_extension() {
-    use codex_plus_core::extension_gateway::apply_request_with;
-    use codex_plus_core::extension_hooks::dispatch;
     use codex_plus_core::user_scripts::UserScriptManager;
+
+    // 本例连续调用多次完整的事件和网关处理链。在 Windows 测试线程上避免把大型 Future 内联到同一栈帧。
+    async fn dispatch(manager: &UserScriptManager, event: &str, payload: Value) -> anyhow::Result<Value> {
+        Box::pin(codex_plus_core::extension_hooks::dispatch(manager, event, payload)).await
+    }
+    async fn apply_request_with(manager: &UserScriptManager, body: &mut Value, path: &str) -> Result<(), String> {
+        Box::pin(codex_plus_core::extension_gateway::apply_request_with(manager, body, path)).await
+    }
 
     let Some(toolchain) = toolchain() else { return };
     let state = tempfile::tempdir().unwrap();

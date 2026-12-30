@@ -1,0 +1,33 @@
+--- a/market-tokenlens-for-codex.js
++++ b/market-tokenlens-for-codex.js
+@@ -16,7 +16,7 @@
+   // shortcut: 只在初始化与宿主开关回调时读设置，管理端直接改配置后需刷新页面。
+   const codexPlusRefreshUsageStatusLineSetting = () => {
+-    const bridge = window.__codexSessionDeleteBridge;
++    const bridge = codexPlusUsageExtensionContext?.call?.bind(codexPlusUsageExtensionContext);
+     if (typeof bridge !== "function") return;
+-    Promise.resolve(bridge("/settings/get", {}))
++    Promise.resolve(bridge("/settings/public", {}))
+       .then((value) => {
+         if (typeof value?.codexAppUsageStatusLine !== "boolean") return;
+@@ -2410,5 +2410,5 @@
+   function codexPlusUsageRefreshLiveContext(threadId, force = false) {
+     const id = codexPlusUsageNormalizeThreadId(threadId);
+-    const bridge = window.__codexSessionDeleteBridge;
++    const bridge = codexPlusUsageExtensionContext?.call?.bind(codexPlusUsageExtensionContext);
+     if (!id || typeof bridge !== "function" || codexPlusUsageState.disposed || codexPlusUsageSharedService()) {
+       return Promise.resolve(false);
+@@ -2439,5 +2439,5 @@
+   async function codexPlusUsageLoadHistory(force = false) {
+     const threadId = codexPlusUsageState.threadId;
+-    if (!threadId || typeof window.codexPlus?.call !== "function") return;
++    if (!threadId || typeof codexPlusUsageExtensionContext?.call !== "function") return;
+     const fresh = codexPlusUsageState.historyThreadId === threadId
+       && Date.now() - codexPlusUsageState.historyFetchedAt < 15_000;
+@@ -2452,5 +2452,5 @@
+     codexPlusUsageState.historyPromise = (async () => {
+       try {
+-        const result = await Promise.resolve().then(() => window.codexPlus.call("/thread-usage-history", { session_id: threadId }));
++        const result = await Promise.resolve().then(() => codexPlusUsageExtensionContext.call("/thread-usage-history", { session_id: threadId }));
+         if (!current()) return;
+         const latestSamples = codexPlusUsageHistorySamples(result);

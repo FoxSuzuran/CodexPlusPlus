@@ -183,7 +183,8 @@ async function replay(browser, before, sources, format = "normal", priorRelease 
       assert.equal(stats.lateShift, 0);
       assert.equal(stats.beforePaint, 20);
       assert.ok(stats.emptyHidden);
-      assert.equal(stats.resumed, before ? 3 : 2, "check the number of resumed timers with no active request");
+      const olderTimers = before && !process.env.SWITCH_2926_BASELINE;
+      assert.equal(stats.resumed, olderTimers ? 3 : 2, "check the number of resumed timers with no active request");
     }
   } finally { await page.close(); }
 }
@@ -192,7 +193,8 @@ async function replay(browser, before, sources, format = "normal", priorRelease 
   const browser = await chromium.launch({channel:"msedge",headless:true});
   try {
     // SWITCH_BASELINE 对应修复前的旧版，SWITCH_2912_BASELINE 对应已修复首帧跳动的自用版。
-    const previous = process.env.SWITCH_2912_BASELINE;
+    // 2.9.26 已经合并空闲状态栏定时器，回到前台时只恢复两项。
+    const previous = process.env.SWITCH_2926_BASELINE || process.env.SWITCH_2912_BASELINE;
     const baseline = previous || process.env.SWITCH_BASELINE;
     const control = process.env.SWITCH_CONTROL === "1";
     const formats = process.env.SWITCH_STRESS === "1" ? ["normal","spans","text"] : ["normal"];

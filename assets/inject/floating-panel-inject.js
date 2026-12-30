@@ -2,6 +2,7 @@
 
   window[API_KEY] = {
     version: SCRIPT_VERSION,
+    hostGeneration: window.__codexPlusRuntimeGeneration,
     instanceId: INSTANCE_ID,
     state,
     scan,

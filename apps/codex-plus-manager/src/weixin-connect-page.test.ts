@@ -146,9 +146,9 @@ test("宿主路由在管理器登记，每个动作调管理器微信页同一�
     "commands::weixin_connect_stop()",
     "commands::weixin_connect_status()",
     "commands::weixin_connect_catalog()",
-    "commands::weixin_connect_projects(None, None)",
+    "commands::weixin_connect_projects_impl(None, None)",
     "commands::weixin_connect_reset_session(peer_id, account_id)",
-    "commands::save_settings(settings, None, None)",
+    "commands::save_settings_impl(settings, None, None)",
   ]) {
     assert.ok(bridge.includes(call), `应复用 ${call}`);
   }

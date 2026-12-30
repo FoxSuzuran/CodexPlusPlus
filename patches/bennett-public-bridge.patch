@@ -1,0 +1,84 @@
+--- a/market-bennett-ui-improvements.js
++++ b/market-bennett-ui-improvements.js
+@@ -31,4 +31,8 @@
+   const lifecycleSignatures = new Set();
+
++  // 所有异步读取使用同一脚本的公开接口，随脚本卸载回收。
++  const reader = window.codexPlus?.extension?.(() => {}, { id: "bennett-ui-reader" });
++  const publicCall = reader?.call?.bind(reader);
++
+   function reportLifecycle(event, detail = {}) {
+     const signature = `${event}:${JSON.stringify(detail)}`;
+@@ -43,5 +47,5 @@
+     window.__bennettUiLastLifecycle = payload;
+     try {
+-      const bridge = window.__codexSessionDeleteBridge;
++      const bridge = publicCall;
+       if (typeof bridge === "function") {
+         Promise.resolve(bridge("/diagnostics/log", payload)).catch(() => {});
+@@ -2788,5 +2792,5 @@
+
+     const bridgePostJson = async (path, payload = {}, timeoutMs = 2_500) => {
+-      const bridge = window.__codexSessionDeleteBridge;
++      const bridge = publicCall;
+       if (disposed || typeof bridge !== "function") return null;
+       let timeout = 0;
+@@ -2803,22 +2807,4 @@
+     };
+
+-    const activeRelayProfile = (settings) => {
+-      if (!settings || typeof settings !== "object") return null;
+-      const profiles = Array.isArray(settings.relayProfiles) ? settings.relayProfiles : [];
+-      const activeId =
+-        typeof settings.activeRelayId === "string" && settings.activeRelayId.trim()
+-          ? settings.activeRelayId
+-          : "default";
+-      return profiles.find((profile) => profile?.id === activeId) || profiles[0] || null;
+-    };
+-
+-    const fieldValue = (object, ...keys) => {
+-      if (!object || typeof object !== "object") return undefined;
+-      for (const key of keys) {
+-        if (Object.prototype.hasOwnProperty.call(object, key)) return object[key];
+-      }
+-      return undefined;
+-    };
+-
+     const catalogLooksLikeApiMode = (catalog) => {
+       if (!catalog || typeof catalog !== "object") return false;
+@@ -2839,29 +2825,17 @@
+         let nextMode = "unknown";
+         let explicitMode = false;
+-        const settings = await bridgePostJson("/settings/get", {});
++        const settings = await bridgePostJson("/settings/public", {});
+         if (disposed) return accountMode;
+-        const profile = activeRelayProfile(settings);
+-        const relayMode = fieldValue(profile, "relayMode", "relay_mode");
+-        const officialMixApiKey = !!fieldValue(profile, "officialMixApiKey", "official_mix_api_key");
+-        const legacyApiConfigured = !!(
+-          String(fieldValue(settings, "relayApiKey", "relay_api_key") || "").trim() ||
+-          String(fieldValue(settings, "relayBaseUrl", "relay_base_url") || "").trim()
+-        );
+-        if (relayMode === "official" && !officialMixApiKey) {
+-          nextMode = "official";
++        const profile = settings?.activeProfile;
++        if (profile?.relayMode === "official") {
++          nextMode = profile.officialMixApiKey ? "api" : "official";
+           explicitMode = true;
+-        } else if (relayMode === "pureApi" || relayMode === "pure_api") {
++        } else if (["pureApi", "pure_api", "mixedApi", "mixed_api", "aggregate"].includes(profile?.relayMode)) {
+           nextMode = "api";
+           explicitMode = true;
+-        } else if (relayMode === "mixedApi" || relayMode === "mixed_api" || officialMixApiKey) {
+-          nextMode = "api";
+-          explicitMode = true;
+-        } else if (!relayMode && legacyApiConfigured) {
+-          nextMode = "api";
+-          explicitMode = true;
+         }
+
+         if (nextMode === "unknown") {
+-          const catalog = await bridgePostJson("/codex-model-catalog", {});
++          const catalog = await bridgePostJson("/model-catalog/public", {});
+           if (disposed) return accountMode;
+           if (catalogLooksLikeApiMode(catalog)) nextMode = "api";

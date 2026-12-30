@@ -87,16 +87,17 @@ function dailyBridge(f, list, read) {
       const ctx = {
         get: name => name === "sessionQuery" ? { listSessions: async opts => opts.archived ? [] : list } : null,
         on: (name, handler) => listeners.set(name, handler),
+        call: async (route, request) => {
+          assert.equal(route, "/thread-usage-history");
+          assert.equal(request.daily, true);
+          return read(request.session_id);
+        },
         dispose: () => listeners.clear(),
       };
       apply(ctx);
       return ctx;
     },
-    call: async (route, request) => {
-      assert.equal(route, "/thread-usage-history");
-      assert.equal(request.daily, true);
-      return read(request.session_id);
-    },
+    call() { throw Error("Daily must use its extension context"); },
   };
   return listeners;
 }

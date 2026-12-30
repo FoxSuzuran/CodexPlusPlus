@@ -54,11 +54,12 @@ async function exercise(browser, filename, baseline) {
       subscribe(name, handle) { listeners.set(name, handle); return () => listeners.delete(name); },
     };
     window.codexPlus = {
-      extension(fn) { fn({ get: name => name === "codexpp.usage" ? service : null }); },
-      call(route, payload) {
+      extension(fn) { fn({ get: name => name === "codexpp.usage" ? service : null, call: (route, payload) => {
+        if (route === "/settings/public") return Promise.resolve({ codexAppUsageStatusLine: true });
         check(route === "/thread-usage-history", "unexpected call");
         return new Promise(resolve => requests.push({ id: payload.session_id, resolve }));
-      },
+      } }); },
+      call() { throw Error("TokenLens must call through its own extension context"); },
     };
     // 独立执行脚本，禁用详情里的外部数据源。
     const marker = "async function codexPlusUsageRefreshMagpieUsage(force = false) {";

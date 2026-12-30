@@ -31,8 +31,7 @@
   const PAYLOAD_ATTR = "data-codex-stepwise-payload";
   const MARK_ATTR = "data-codex-stepwise-outline-id";
   const HIGHLIGHT_CLASS = "codex-stepwise-outline-target-flash";
-  const SCRIPT_VERSION = "2.0.9";
-  const PAGE_BRIDGE = "__codexSessionDeleteBridge";
+  const SCRIPT_VERSION = "2.0.10";
   const CONVERSATION_TURN_SELECTOR = "div.contents[data-content-search-turn-key]";
   const POPOVER_ID = "codex-stepwise-popover";
   const POSITION_KEY = "codex-stepwise-float-position-v2";
@@ -202,6 +201,7 @@
     && document.querySelectorAll?.(`#${STYLE_ID}`).length === 1
     && document.getElementById(STYLE_ID)?.dataset.codexStepwiseStyleVersion === SCRIPT_VERSION;
   if (previous?.version === SCRIPT_VERSION
+    && previous.hostGeneration === window.__codexPlusRuntimeGeneration
     && previous?.state?.destroyed !== true
     && previousRuntimeHealthy) {
     previous.syncSettings?.();

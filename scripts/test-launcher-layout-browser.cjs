@@ -50,6 +50,7 @@ async function main() {
             return local;
           }
           if (cmd === "load_settings") return {status:"ok",settings:{enhancementsEnabled:true}};
+          if (cmd === "list_local_sessions") return {status:"ok",sessions:[],total:0,limit:50,offset:0};
           if (cmd === "plugin:app|version") return version;
           return new Promise(()=>{});
         },
@@ -116,6 +117,25 @@ async function main() {
         assert.deepEqual(clipped,[],`skins ${width}: ${clipped}`);
         console.log("Skins",width,"fits");
       }
+      await page.setViewportSize({width:960,height:560});
+      await page.goto("http://localhost/?previewRoute=sessions");
+      const panel = page.locator(".session-maintenance-content");
+      const summary = page.locator(".session-maintenance-summary");
+      await summary.waitFor();
+      if (!await panel.isVisible()) await summary.click();
+      await panel.waitFor();
+      const surface = await panel.evaluate(node => {
+        const style = getComputedStyle(node);
+        return [style.overflowY, style.overscrollBehaviorY];
+      });
+      assert.deepEqual(surface, ["visible", "auto"]);
+      await summary.evaluate(node => node.scrollIntoView({block:"start"}));
+      const top = await panel.evaluate(node => node.getBoundingClientRect().top);
+      await page.mouse.move(550, Math.max(140, top + 30));
+      await page.mouse.wheel(0, 320);
+      await page.waitForFunction(y => document.querySelector(".session-maintenance-content").getBoundingClientRect().top < y - 5, top);
+      assert.equal(await panel.evaluate(node => node.scrollTop),0);
+      console.log("Sessions maintenance wheel scrolls the page");
       assert.deepEqual(errors,[]);
     } catch (error) {
       console.error((await page.locator("body").innerText()).slice(0,500));

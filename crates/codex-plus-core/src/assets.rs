@@ -664,11 +664,34 @@ pub fn pet_real_mouse_capability_probe_script() -> String {
     ...Array.from(document.querySelectorAll("link[href]") || []).map((link) => link.href),
     ...performance.getEntriesByType("resource").map((entry) => entry.name),
   ].filter((url) => url && url.includes("/assets/") && url.split("?")[0].endsWith(".js"));
+  const readSource = async (response) => {
+    const reader = response.body?.getReader?.();
+    if (!reader) return "";
+    const decoder = new TextDecoder();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        total += part.value.byteLength;
+        if (total > 4 * 1024 * 1024) {
+          await reader.cancel();
+          return "";
+        }
+        chunks.push(decoder.decode(part.value, { stream: true }));
+      }
+      chunks.push(decoder.decode());
+      return chunks.join("");
+    } finally {
+      reader.releaseLock();
+    }
+  };
   let dispatcherUrl = urls.find((url) => url.includes("vscode-api-"));
   if (!dispatcherUrl) {
     for (const url of urls) {
       try {
-        const source = await fetch(url).then((response) => response.ok ? response.text() : "");
+        const source = await fetch(url).then((response) => response.ok ? readSource(response) : "");
         const match = source.match(/["'](\.\/(?:assets\/)?vscode-api-[^"']+\.js)["']/);
         if (match) {
           dispatcherUrl = new URL(match[1], url).href;
@@ -848,17 +871,21 @@ pub fn injection_script_with_settings(helper_port: u16, settings: &BackendSettin
     // 注入脚本同时登记为新文档脚本，桥接连接又总是先发 Page.enable（见 bridge::install_bridge），
     // 所以页面每次刷新它都会在根节点建立之前执行一次：DOM 增强必须等文档就绪，不能访问空的根节点。
     // 实时注入时 body 已在，包这一层等于立即执行。以前只在开了原生 Fast / 输入预测时才包（那时才发 Page.enable）。
-    let renderer_runtime = renderer_after_document_ready(renderer_for_settings(settings));
+    // 浮层的固定命令需要本次注入的宿主授权，和皮肤一样在 renderer 闭包内安装。
+    let renderer = renderer_for_settings(settings);
+    let renderer_runtime = if settings.codex_app_stepwise_enabled || settings.codex_app_answer_outline_enabled {
+        renderer_after_document_ready(&renderer.replacen(
+            "// Floating panel runtime: optional module.",
+            stepwise_script(),
+            1,
+        ))
+    } else {
+        renderer_after_document_ready(renderer)
+    };
     let local_api =
         crate::native_fast::local_api_modes(&crate::codex_home::default_codex_home_dir());
-    let stepwise_runtime =
-        if settings.codex_app_stepwise_enabled || settings.codex_app_answer_outline_enabled {
-            stepwise_script()
-        } else {
-            ""
-        };
     format!(
-        "{}window.__CODEX_SESSION_DELETE_HELPER__ = {};\nwindow.__CODEX_PLUS_VERSION__ = {};\nwindow.__CODEX_PLUS_BUILD__ = {};\nwindow.__CODEX_PLUS_EXTERNAL_DREAM_SKIN_RUNTIME__ = true;\nwindow.__CODEX_PLUS_DREAM_SKIN_PLATFORM__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_REVISION__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_ART__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_THEME__ = {};\nwindow.__CODEX_PLUS_PASTE_FIX__ = {};\nwindow.__CODEX_PLUS_FORCE_CHINESE_LOCALE__ = {};\nwindow.__CODEX_PLUS_STATSIG_OVERRIDES__ = {};\nwindow.__CODEX_PLUS_HIDE_OFFICIAL_USAGE_ALERT__ = {};\n{}\n{}\n{}",
+        "{}window.__CODEX_SESSION_DELETE_HELPER__ = {};\nwindow.__CODEX_PLUS_VERSION__ = {};\nwindow.__CODEX_PLUS_BUILD__ = {};\nwindow.__CODEX_PLUS_EXTERNAL_DREAM_SKIN_RUNTIME__ = true;\nwindow.__CODEX_PLUS_DREAM_SKIN_PLATFORM__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_REVISION__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_ART__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__ = {};\nwindow.__CODEX_PLUS_DREAM_SKIN_THEME__ = {};\nwindow.__CODEX_PLUS_PASTE_FIX__ = {};\nwindow.__CODEX_PLUS_FORCE_CHINESE_LOCALE__ = {};\nwindow.__CODEX_PLUS_STATSIG_OVERRIDES__ = {};\nwindow.__CODEX_PLUS_HIDE_OFFICIAL_USAGE_ALERT__ = {};\n{}\n{}",
         instance_identity,
         serde_json::to_string(&helper_url).expect("helper URL should serialize"),
         serde_json::to_string(crate::version::VERSION).expect("version should serialize"),
@@ -891,7 +918,6 @@ pub fn injection_script_with_settings(helper_port: u16, settings: &BackendSettin
             ),
             format!("{}\n{}", NATIVE_THREAD_GOAL_SCRIPT, renderer_runtime)
         ),
-        stepwise_runtime,
         dream_skin_target_runtime,
     )
 }

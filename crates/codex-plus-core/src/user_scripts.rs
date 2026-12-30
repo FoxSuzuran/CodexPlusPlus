@@ -1703,12 +1703,44 @@ impl UserScriptManager {
         if !config.enabled {
             return false;
         }
-        self.scan_script_files(&config).is_ok_and(|scripts| {
+        self.scan_packages(&config).is_ok_and(|scripts| {
             scripts.into_iter().any(|script| {
                 script.enabled
                     && script.package.is_some_and(|package| package.error.is_none() && package.routes.iter().any(|item| item == route))
             })
         })
+    }
+
+    /// 指定的拓展包是否启用、清单有效且声明了这条 renderer 路由。
+    pub fn route_declared_for_extension(&self, extension_id: &str, route: &str) -> bool {
+        self.route_permission_for_extension(extension_id, route) == Some(true)
+    }
+
+    /// 返回 `Some` 表示找到了同 id 的拓展包，值表示该包当前是否有权限。
+    /// 返回 `None` 表示这是没有清单的旧式单文件脚本，调用方可按公开白名单处理。
+    pub fn route_permission_for_extension(&self, extension_id: &str, route: &str) -> Option<bool> {
+        let extension_id = extension_id.trim();
+        if extension_id.is_empty() {
+            return None;
+        }
+        let config = self.load_config();
+        let scripts = self.scan_packages(&config).ok()?;
+        let mut found = false;
+        for script in scripts {
+            let Some(package) = script.package else { continue };
+            if package.id != extension_id {
+                continue;
+            }
+            found = true;
+            if config.enabled
+                && script.enabled
+                && package.error.is_none()
+                && package.routes.iter().any(|item| item == route)
+            {
+                return Some(true);
+            }
+        }
+        found.then_some(false)
     }
 
     /// 声明了 `dsh` 的拓展包：(脚本 key, 拓展 id, dsh 插件目录, 是否启用, 版本)。不合法的包跳过。
@@ -2070,6 +2102,15 @@ impl UserScriptManager {
     }
 
     fn scan_script_files(&self, config: &UserScriptConfig) -> anyhow::Result<Vec<UserScriptFile>> {
+        self.scan_entries(config, true)
+    }
+
+    // 桥接每次调用都需复核包权限和替换关系。单文件脚本没有清单，不读源码、做兼容检查或算摘要。
+    fn scan_packages(&self, config: &UserScriptConfig) -> anyhow::Result<Vec<UserScriptFile>> {
+        self.scan_entries(config, false)
+    }
+
+    fn scan_entries(&self, config: &UserScriptConfig, include_scripts: bool) -> anyhow::Result<Vec<UserScriptFile>> {
         fs::create_dir_all(&self.user_dir).with_context(|| {
             format!(
                 "failed to create user scripts directory {}",
@@ -2077,14 +2118,14 @@ impl UserScriptManager {
             )
         })?;
         let mut scripts = Vec::new();
-        self.append_scripts("builtin", &self.builtin_dir, config, &mut scripts)?;
+        self.append_scripts("builtin", &self.builtin_dir, config, &mut scripts, include_scripts)?;
         if let Some(bundled) = &self.bundled_dir {
             if self.materialize_bundled {
                 crate::bundled_extensions::ensure_materialized(bundled);
             }
-            self.append_scripts(crate::bundled_extensions::BUNDLED_SOURCE, bundled, config, &mut scripts)?;
+            self.append_scripts(crate::bundled_extensions::BUNDLED_SOURCE, bundled, config, &mut scripts, include_scripts)?;
         }
-        self.append_scripts("user", &self.user_dir, config, &mut scripts)?;
+        self.append_scripts("user", &self.user_dir, config, &mut scripts, include_scripts)?;
         // 第三方拓展包的 replaces 写了改成官方拓展包的原内置拓展 id（如 usage-statusline）：
         // 它启用时对应的官方拓展包让位，停用时回来，和顶替内置拓展的效果一致。
         if config.enabled {
@@ -2118,6 +2159,7 @@ impl UserScriptManager {
         directory: &std::path::Path,
         config: &UserScriptConfig,
         scripts: &mut Vec<UserScriptFile>,
+        include_scripts: bool,
     ) -> anyhow::Result<()> {
         let Ok(entries) = fs::read_dir(directory) else {
             return Ok(());
@@ -2129,6 +2171,9 @@ impl UserScriptManager {
             .map(|entry| entry.path())
             .filter(|path| {
                 let is_js = path.extension().and_then(|value| value.to_str()) == Some("js");
+                if is_js && !include_scripts {
+                    return false;
+                }
                 if path.is_dir() {
                     !is_js && path.join(EXTENSION_MANIFEST_FILE).is_file()
                 } else {
@@ -4273,6 +4318,41 @@ fn extract_receiver_before(text: &str, end: usize) -> String {
         .collect::<String>()
         .trim_matches('.')
         .to_string()
+}
+
+#[cfg(test)]
+mod route_scan_tests {
+    use super::*;
+
+    #[test]
+    fn route_scan_skips_script_sources_and_observes_manifest_edits_immediately() {
+        let temp = tempfile::tempdir().unwrap();
+        let user = temp.path().join("user");
+        let package = user.join("meter");
+        fs::create_dir_all(&package).unwrap();
+        let manifest = package.join("codexpp.json");
+        fs::write(package.join("main.js"), "").unwrap();
+        fs::write(&manifest, r#"{"id":"meter","renderer":"main.js","permissions":{"routes":["/proxy-status"]}}"#).unwrap();
+        let manager = UserScriptManager::new(temp.path().join("builtin"), &user, temp.path().join("config.json"));
+        for i in 0..6 {
+            fs::write(user.join(format!("legacy{i}.js")), "// status\n".repeat(16000)).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let config = manager.load_config();
+        for _ in 0..10 {
+            assert_eq!(manager.scan_script_files(&config).unwrap().len(), 7);
+        }
+        let full = started.elapsed();
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            assert_eq!(manager.scan_packages(&config).unwrap().len(), 1);
+        }
+        eprintln!("10 scans, full={full:?}, packages={:?}", started.elapsed());
+        assert_eq!(manager.route_permission_for_extension("meter", "/proxy-status"), Some(true));
+        fs::write(&manifest, r#"{"id":"meter","renderer":"main.js"}"#).unwrap();
+        assert_eq!(manager.route_permission_for_extension("meter", "/proxy-status"), Some(false));
+        assert_eq!(manager.route_permission_for_extension("legacy0", "/proxy-status"), None);
+    }
 }
 
 #[cfg(test)]

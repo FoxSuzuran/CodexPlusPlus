@@ -522,7 +522,9 @@
       if (!nodes) {
         nodes = [];
         for (const node of document.querySelectorAll(selector)) {
-          if (codexPlusComposerStatusSlots.has(slot) && node.closest?.('[data-app-shell-active-page="false"]')) continue;
+          // 隐藏缓存页有时仍保留布局尺寸，先排除它们，避免逐轮强制布局和串页挂载。
+          if ((slot.startsWith("composer.") || codexPlusThreadUiSlots.has(slot))
+            && node.closest?.('[data-app-shell-active-page="false"], [data-codex-inactive-chat-pane], [hidden]')) continue;
           if (!isExtensionUiNode(node) && visibleElement(node)) nodes.push(node);
         }
         batch?.set(selector, nodes);

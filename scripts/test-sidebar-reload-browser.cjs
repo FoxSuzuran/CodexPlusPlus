@@ -8,7 +8,10 @@ const current = path.join(__dirname, "../assets/inject/renderer-inject.js");
 const baseline = process.env.RAIL_BASELINE;
 function runtime(filename) {
   const source = fs.readFileSync(filename, "utf8");
-  return [
+  const nativeStyle = source.slice(source.indexOf("  const nativeSessionActionStyleAttributes ="),
+    source.indexOf("  function sessionRowActionItems("));
+  assert.ok(nativeStyle.includes("function syncNativeSessionActionStyle"));
+  return nativeStyle + "\n" + [
     "actionGroupFromRow", "nativeActionButtonsFromRow", "syncActionGroupLayout", "syncActionGroupLayouts",
     "syncActionGroupsLayout", "removeActionGroups", "closeSessionMoreMenu", "disposeSessionMoreMenu",
     "sessionInlineActionsMissing", "pruneSessionMoreMenus", "pruneRemovedSessionActions",
@@ -38,12 +41,12 @@ async function replay(browser, before, size) {
     const row = i => `<div class="row" data-app-action-sidebar-thread-id="local:00000000-1111-2222-3333-${String(i).padStart(12,"0")}">
       <span class="title">Thread ${i}</span>
       <span>${"<span> </span>".repeat(22)}</span>
-      <button class="native" aria-label="Pin thread">P</button></div>`;
+      <button class="native ${i%2 ? "regular" : "pinned"}" aria-label="Pin thread" data-uniform></button></div>`;
     await page.setContent(`<style>
       aside {width:320px;max-height:820px;overflow:auto}
       .row {height:30px;position:relative;box-sizing:border-box;padding-left:28px}
       .title {max-width:var(--codex-session-title-max-width);overflow:hidden;display:inline-block}
-      .native {position:absolute;right:6px;top:4px;width:20px;height:20px}
+      .row > .native {position:absolute;right:6px;top:4px;width:20px;height:20px}
       .actions {display:flex;position:absolute;right:var(--codex-session-actions-right,28px);top:4px}
       .actions button {width:22px;height:20px}
       .menu {position:fixed;top:0;left:330px}
@@ -57,10 +60,11 @@ async function replay(browser, before, size) {
         parses++;
         return parse.apply(this, args);
       };
-      let items=[], menuQueries=0, hostLookups=0, cleanups=0, scheduled=0, notifications=0;
+      let items=[], menuQueries=0, styleScans=0, hostLookups=0, cleanups=0, scheduled=0, notifications=0;
       const query=document.querySelectorAll.bind(document);
       document.querySelectorAll=selector=>{
         if (selector===".menu") menuQueries++;
+        if (selector===".action") styleScans++;
         return query(selector);
       };
       const rows=()=>Array.from(query(".row"));
@@ -72,7 +76,6 @@ async function replay(browser, before, size) {
         sessionHostIdFromRow(row){hostLookups++;return row.dataset.host;},
         installMoreButtonEvents(row,button,fn){button.addEventListener("click",fn);},
         sessionActionIconStrokeWidth:"1.05",
-        applyNativeSessionActionStyle(){}, syncNativeSessionActionStyle(){}, installNativeSessionActionStyleSync(){},
         stopActionButtonEvent(){}, releaseDeleteFocus(){}, showActionButtonTooltip(){}, hideActionButtonTooltip(){},
         positionSessionMoreMenu(){}, updateSessionMoreMenuDirection(){},
         runCodexPlusExtensionCallback:(key,method,fn)=>fn(),
@@ -100,7 +103,7 @@ async function replay(browser, before, size) {
           if (mode==="attach") items=[inline,more];
           if (mode==="rebuild") items=[inline,more,{id:"move",label:"M"}];
           if (mode==="dispose") items=[];
-          parses=scheduled=menuQueries=hostLookups=notifications=0;
+          parses=scheduled=menuQueries=styleScans=hostLookups=notifications=0;
           const t=performance.now();
           api.refreshExtensionSessionRows();
           const syncMs=performance.now()-t;
@@ -112,7 +115,9 @@ async function replay(browser, before, size) {
           const ms=performance.now()-t;
           return {
             syncMs:+syncMs.toFixed(2),ms:+ms.toFixed(2),scheduled,menuQueries,hostLookups,notifications,cleanups,
-            parses,icons:query('[data-codex-plus-row-action="delete"] svg').length,
+            parses,styleScans,wrongStyle:rows().filter((row,i)=>row.querySelector(".actions") &&
+              !row.querySelector(".actions .action")?.classList.contains(i%2 ? "regular" : "pinned")).length,
+            icons:query('[data-codex-plus-row-action="delete"] svg').length,
             groups:query(".actions").length,menus:query(".menu").length,
             stable:query('.actions[data-codex-action-layout-stable="true"]').length,
             failures:window.__codexSessionDeleteAttachButtonFailures?.length||0,
@@ -155,6 +160,8 @@ async function replay(browser, before, size) {
         assert.equal(row.parses,stage==="attach"?1:0,"validate the same SVG once across all rows");
         assert.ok(row.layouts<=10,JSON.stringify(row));
         assert.ok(row.menuQueries<=3);
+        assert.equal(row.wrongStyle,0);
+        assert.ok(row.styleScans<=1);
         assert.equal(row.scheduled,0,"mounted buttons must not be replaced by delayed clones");
         assert.equal(row.hostLookups,0);
       }

@@ -1,3 +1,17 @@
+  window.__codexPlusHostBridgeReady = typeof codexPlusAuthorizeHostBridge === "function"
+    ? codexPlusAuthorizeHostBridge()
+    : false;
+  // 同一文档重新注入时撤销旧闭包，启动请求只由当前宿主处理一次。
+  const loadScriptsEvent = "codex-plus-load-user-scripts";
+  if (window.__codexPlusLoadScriptsHandler) {
+    window.removeEventListener(loadScriptsEvent, window.__codexPlusLoadScriptsHandler);
+  }
+  window.__codexPlusLoadScriptsHandler = () => {
+    codexPlusHostBridge("/user-scripts/load", {}).then((result) => {
+      if (result?.status === "failed") console.warn("[Codex++] user scripts:", result.message);
+    }).catch((error) => console.warn("[Codex++] user scripts:", error));
+  };
+  window.addEventListener(loadScriptsEvent, window.__codexPlusLoadScriptsHandler, { once: true });
   retireSessionSharing();
   retireCodexPlusAdvertising();
   installCodexPlusNativeStyleCache();
@@ -83,3 +97,4 @@
   window.__codexPlusSyncBuiltinExtensions = syncCodexPlusBuiltinExtensions;
   syncCodexPlusBuiltinExtensions();
   window.dispatchEvent(new Event("codex-plus:renderer-ready"));
+  // Floating panel runtime: optional module.

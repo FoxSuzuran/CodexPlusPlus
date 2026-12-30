@@ -391,14 +391,16 @@
     button.__codexNativeStyleKey = style.key;
   }
 
-  function syncNativeSessionActionStyle(row) {
+  function syncNativeSessionActionStyle(row, creating = false) {
     const native = nativeSessionIconButtonFromRow(row);
     const style = native ? readNativeSessionActionStyle(native) : null;
-    const changed = !!style && style.key !== nativeSessionActionStyle?.key;
-    if (changed) nativeSessionActionStyle = style;
+    const firstSample = !!style && !nativeSessionActionStyle;
+    if (style) nativeSessionActionStyle = style;
     if (!nativeSessionActionStyle) return;
-    // 原生样式变了（Codex 改版或首次读到）就刷新所有行，否则只补当前行。
-    const scope = changed ? document : actionGroupFromRow(row);
+    // 置顶区和普通行的原生样式可能不同。首次采样补齐先前无样板的行，
+    // 后续只处理悬停行，新建按钮直接用本行样式，避免每换一种样式就重写全侧栏。
+    if (creating && !firstSample) return;
+    const scope = firstSample ? document : actionGroupFromRow(row);
     scope?.querySelectorAll?.(`.${actionButtonClass}`)
       .forEach((button) => applyNativeSessionActionStyle(button));
   }
@@ -561,6 +563,7 @@
       return;
     }
     removeActionGroups(row);
+    syncNativeSessionActionStyle(row, true);
     if (row.dataset.codexDeleteRow !== "true") row.dataset.codexDeleteRow = "true";
     const group = document.createElement("div");
     group.className = actionGroupClass;
@@ -628,8 +631,6 @@
       group.appendChild(button);
     });
     row.appendChild(group);
-    // 先套上原生按钮外观再量布局，避免尺寸在测量后才变化。
-    syncNativeSessionActionStyle(row);
     installNativeSessionActionStyleSync(row);
     if (pendingLayouts) pendingLayouts.push({ row, group });
     else syncActionGroupLayout(row, group);

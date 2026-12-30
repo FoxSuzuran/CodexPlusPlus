@@ -48,8 +48,10 @@ function harness(options: { native?: { context?: boolean; providerSync?: boolean
     },
   };
   const native = options.native;
+  // 夹具只加载注册中心和 RPC 分片，补齐宿主入口，仍记录实际传入的路由与载荷。
+  const codexPlusHostBridge = window.__codexSessionDeleteBridge;
   const scope: Record<string, unknown> = native ? {
-    window,
+    window, codexPlusHostBridge,
     showToast: () => {},
     codexPlusExtensionListeners: new Map(),
     codexPlusExtensionInterceptors: new Map([["codex/request", [{}]]]),
@@ -60,7 +62,7 @@ function harness(options: { native?: { context?: boolean; providerSync?: boolean
     prepareCodexThreadProviderResume: native.providerSync ? async () => null : undefined,
     codexPlusBackendSettings: { providerSyncEnabled: !!native.providerSync },
   } : {
-    window,
+    window, codexPlusHostBridge,
     document: { documentElement: { lang: "zh-CN" } },
     localStorage: { getItem: () => null, setItem() {}, removeItem() {}, key: () => null, length: 0 },
     showToast: () => {},
@@ -71,6 +73,7 @@ function harness(options: { native?: { context?: boolean; providerSync?: boolean
     codexPlusRegisterExtensionSidePanel: () => () => {},
     codexPlusRegisterExtensionSlot: () => () => {},
     codexPlusExtensionCall: () => Promise.resolve({ status: "ok" }),
+    codexPlusExtensionContextToken: Symbol("test context"),
   };
   const factory = new Function(...Object.keys(scope), native
     ? `${registrySource}\n${rpcSource}\nreturn {};`
@@ -366,8 +369,9 @@ describe("没有归属脚本的失败进诊断日志", () => {
         return Promise.resolve({ status: "ok" });
       }),
     };
-    const mark = new Function("window", "document", "sendCodexPlusDiagnostic",
-      `${registrySource}\nreturn codexPlusMarkExtensionFailure;`)(window, {}, extra.sendDiagnostic) as (key: string, message: string) => void;
+    const mark = new Function("window", "document", "sendCodexPlusDiagnostic", "codexPlusHostBridge",
+      `${registrySource}\nreturn codexPlusMarkExtensionFailure;`)(window, {}, extra.sendDiagnostic,
+        (...args: unknown[]) => window.__codexSessionDeleteBridge(...args)) as (key: string, message: string) => void;
     const logged = () => calls.filter((call) => call.payload.event === "extension.kernel_failure").map((call) => call.payload.detail);
     return { window, mark, calls, logged };
   }

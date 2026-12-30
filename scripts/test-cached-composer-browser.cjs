@@ -9,7 +9,11 @@ function inputs(dir) {
   const fragment = (name, subdir) => read(path.join(dir || path.join(assets, subdir), name));
   const extension = (name, engine) => fragment(engine, `extensions/${name}`) +
     "\n" + read(path.join(assets, "extensions", name, "main.js"));
+  const renderer = dir || path.join(assets, "inject/renderer-inject");
+  const optional = name => fs.existsSync(path.join(renderer, name)) ? read(path.join(renderer, name)) : "";
   return {
+    css: optional("10-style.js").match(/@media screen \{\s*\.thread-scroll-container \[data-virtualized-turn\][^]*?\n      \}/)?.[0] || "",
+    turns: optional("12-measured-turns.js"),
     slots: fragment("92-extension-slots.js", "inject/renderer-inject"),
     usage: extension("usage-statusline", "statusline.js"),
     proxy: extension("proxy-request-status", "status.js"),
@@ -42,7 +46,13 @@ async function replay(browser, before, sources, format = "normal", priorRelease 
       .wrapper{display:flex;flex-direction:column;gap:12px}
       [data-composer-surface-variant]{height:98px}
     </style>${panes}<aside>${'<button data-app-action-sidebar-thread-row>sidebar</button>'.repeat(150)}</aside>`);
-    const stats = await page.evaluate(async ({slots,usage,proxy}) => {
+    const stats = await page.evaluate(async ({slots,usage,proxy,turns,css}) => {
+      if (turns) new Function("codexPlusIsWindowsPlatform", `${turns}\ninstallCodexPlusMeasuredTurns();`)(true);
+      if (css) {
+        const sheet = document.createElement("style");
+        sheet.textContent = css;
+        document.head.append(sheet);
+      }
       const check = (value, error) => { if (!value) throw Error(error); };
       const timers = new Map(), registry = {slots:new Map()}, disposers = [];
       let token = 0, hidden = false, fetches = 0, measured = 0;
@@ -88,7 +98,7 @@ async function replay(browser, before, sources, format = "normal", priorRelease 
       await frame();
       const pages = [...document.querySelectorAll("main")];
       const initial = { beforePaint:0, lateShift:0, maxShift:0, switches:0, remeasure:0 };
-      const intervals = [], lookup = [];
+      const intervals = [], lookup = [], followup = [];
       const summary = values => {
         values.sort((a,b) => a-b);
         const quantile = q => +values[Math.ceil(values.length*q)-1].toFixed(2);
@@ -106,7 +116,8 @@ async function replay(browser, before, sources, format = "normal", priorRelease 
         editor.focus({preventScroll:true});
         await Promise.resolve();
         lookup.push(performance.now()-start);
-        intervals.push((await frame())-start);
+        const firstFrame = await frame();
+        intervals.push(firstFrame-start);
         const slot = meter && '[data-codex-plus-ui-slot="composer.below"] #'+meter.id;
         if (slot && current.querySelector(slot)) initial.beforePaint++;
         const top = pane.querySelector("[data-codex-composer-root]");
@@ -114,7 +125,7 @@ async function replay(browser, before, sources, format = "normal", priorRelease 
         measured = 0;
         engine?.refresh();
         initial.remeasure += measured;
-        await frame();
+        followup.push((await frame())-firstFrame);
         const delta = Math.abs(first-top.getBoundingClientRect().height);
         if (delta>.1) initial.lateShift++;
         initial.maxShift = Math.max(initial.maxShift, delta);
@@ -128,8 +139,13 @@ async function replay(browser, before, sources, format = "normal", priorRelease 
         check(!prior.querySelector("[data-codex-plus-ui-slot]"), "old slot");
         check(meter.state.threadId === "thread-"+(i%pages.length), "wrong thread");
       }
+      // 第一轮包含四个尚未显示过的页面，单列切回已显示页面的耗时，避免掩盖首次测量的代价。
+      initial.firstVisitMs = summary(intervals.slice(0, pages.length-1));
+      initial.revisitMs = summary(intervals.slice(pages.length-1));
       initial.switchFrameMs = summary(intervals);
       initial.focusAndObserversMs = summary(lookup);
+      initial.followupMs = summary(followup);
+      initial.measuredTurns = document.querySelectorAll("[data-codex-plus-text-measured]").length;
       if (!engine) return { ...initial, control:true };
       const host = pages[0].querySelector('[data-codex-plus-ui-slot="composer.above"]');
       const info = document.createElement("div");
@@ -178,6 +194,7 @@ async function replay(browser, before, sources, format = "normal", priorRelease 
       assert.equal(stats.hiddenTimers, 3);
       assert.ok(stats.lateShift > 0 && stats.beforePaint < 20);
     } else {
+      if (sources.turns) assert.equal(stats.measuredTurns, format === "spans" ? 5 : 0);
       assert.equal(stats.hiddenTimers, 0);
       assert.equal(stats.lookupReads, 1);
       assert.equal(stats.lateShift, 0);

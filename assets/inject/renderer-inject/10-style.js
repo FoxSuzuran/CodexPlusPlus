@@ -16,8 +16,16 @@
       ${codexPlusIsWindowsPlatform ? `
       /* 直接复用原生虚拟列表已锁定的像素高度。未测量、末轮、焦点所在行和打印保持原布局。 */
       @media screen {
-        .thread-scroll-container [data-virtualized-turn][style*="contain: size;"][style*="overflow-y: clip;"]:is([style^="height: "], [style*="; height: "])[style*="px;"]:not([style*="height: auto"], [style*="%"], [style*="calc("], :last-child, :focus-within, :has([data-live-response-surface])) {
+        .thread-scroll-container [data-virtualized-turn]:is(
+          [style*="contain: size;"][style*="overflow-y: clip;"]:is([style^="height: "], [style*="; height: "]),
+          [style*="contain:size;"]:is([style*="overflow-y:clip;"], [style$="overflow-y:clip"]):is([style^="height:"], [style*=";height:"])
+        )[style*="px;"]:not([style*="height:auto"], [style*="height: auto"], [style*="%"], [style*="calc("], :last-child, :focus-within, :has([data-live-response-surface])) {
           content-visibility: auto;
+          /* 只复用相同宽度下实测的段高。首次定位和换宽时不能用一行高度估算。 */
+          &[data-codex-plus-text-measured] p[data-codex-plus-text-height] {
+            contain-intrinsic-block-size: attr(data-codex-plus-text-height px);
+            content-visibility: auto;
+          }
         }
       }
       ` : ""}

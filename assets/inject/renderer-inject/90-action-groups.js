@@ -41,9 +41,9 @@
     }, 48);
   }
 
-  function disposeSessionMoreMenu(menu) {
-    closeSessionMoreMenu(menu);
-    menu.__codexSessionMoreCleanup?.();
+  function disposeSessionMoreMenu(menu, { itemsOnly = false } = {}) {
+    if (!itemsOnly || !menu.hidden) closeSessionMoreMenu(menu);
+    if (!itemsOnly) menu.__codexSessionMoreCleanup?.();
     // 拓展用 render 自己画的菜单项（例如 dsh 前端插件的 React 组件）：菜单拆掉时一并卸载。
     menu.querySelectorAll?.("[data-codex-plus-extension-item]").forEach((item) => {
       const cleanup = item.__codexPlusRowActionCleanup;
@@ -52,6 +52,10 @@
         try { cleanup(); } catch {}
       }
     });
+    if (itemsOnly) {
+      menu.replaceChildren();
+      return;
+    }
     const group = menu.__codexSessionMoreGroup;
     if (group?.__codexSessionMoreMenu === menu) group.__codexSessionMoreMenu = null;
     menu.__codexSessionMoreCleanup = null;
@@ -534,14 +538,16 @@
       if (row.dataset.codexDeleteRow !== "false") row.dataset.codexDeleteRow = "false";
       return;
     }
-    const ref = sessionRefFromRow(row, { idOnly: true });
+    // 只有本机限定项和自绘项需要在挂载时核对宿主。普通操作在点击时读取当前会话。
+    const needsHost = actions.some((item) => item.localOnly || typeof item.render === "function");
+    const ref = sessionRefFromRow(row, { idOnly: !needsHost });
     const uncreated = !ref.session_id && isClientNewThreadId(row.getAttribute("data-app-action-sidebar-thread-id"));
     const items = actions.filter((item) => (ref.session_id && (!item.localOnly || ref.host_id === "local"))
       || (uncreated && item.scriptKey === "builtin:session-delete"));
     const inlineItems = items.filter((item) => item.placement === "inline");
-    // 菜单指纹：项变了（拓展注册 / 注销）就整组重建；空串表示没有菜单项，不渲染「…」按钮。
     // 原生侧栏会复用同一个行节点，自绘项的闭包必须随归属一起重建。
-    const moreMenuKey = items.filter((item) => item.placement !== "inline")
+    const menuItems = items.filter((item) => item.placement !== "inline");
+    const moreMenuKey = menuItems
       .map((item) => typeof item.render === "function"
         ? JSON.stringify([item.id, ref.host_id, ref.session_id]) : `ext:${item.id}`).join("|");
     const inlineKey = inlineItems.map((item) => item.id).join("|");
@@ -554,13 +560,26 @@
     const existingGroup = actionGroupFromRow(row);
     const existingMoreButton = existingGroup?.querySelector(`.${moreButtonClass}`);
     const groupReady = existingGroup?.dataset.codexActionGroupVersion === codexActionGroupVersion;
-    const inlineReady = existingGroup?.dataset.codexInlineActionKey === inlineKey && !sessionInlineActionsMissing(existingGroup);
+    // 同一 ID 的拓展热更新也会替换注册对象，旧按钮不能继续调用旧脚本。
+    const unchanged = (previous, next) => !previous || (previous.length === next.length
+      && next.every((item, i) => item === previous[i]));
+    const inlineReady = existingGroup?.dataset.codexInlineActionKey === inlineKey
+      && unchanged(existingGroup.__codexInlineActions, inlineItems) && !sessionInlineActionsMissing(existingGroup);
     const existingMenu = existingGroup?.__codexSessionMoreMenu;
-    const menuReady = !needsMoreMenu || (existingMenu?.isConnected
-      && existingMenu.__codexSessionMoreRow === row && existingMenu.__codexSessionMoreGroup === existingGroup
-      && existingGroup.dataset.codexMoreMenuKey === moreMenuKey);
-    if (groupReady && inlineReady && menuReady && needsMoreMenu === !!existingMoreButton) {
-      return;
+    if (groupReady && inlineReady && needsMoreMenu === !!existingMoreButton) {
+      if (!needsMoreMenu) return;
+      if (existingMenu?.isConnected && existingMenu.__codexSessionMoreRow === row
+          && existingMenu.__codexSessionMoreGroup === existingGroup) {
+        if (existingGroup.dataset.codexMoreMenuKey === moreMenuKey
+            && unchanged(existingGroup.__codexMenuActions, menuItems)) return;
+        // 只更新挂在 body 下的菜单。行内按钮、悬停监听和已测好的标题宽度均可保留。
+        existingGroup.dataset.codexMoreMenuKey = "";
+        disposeSessionMoreMenu(existingMenu, { itemsOnly: true });
+        appendCodexPlusExtensionRowActions(existingMenu, row, existingMoreButton, items, ref);
+        existingGroup.__codexMenuActions = menuItems;
+        existingGroup.dataset.codexMoreMenuKey = moreMenuKey;
+        return;
+      }
     }
     removeActionGroups(row);
     syncNativeSessionActionStyle(row, true);
@@ -571,6 +590,8 @@
     group.dataset.codexActionGroupVersion = codexActionGroupVersion;
     group.dataset.codexMoreMenuKey = moreMenuKey;
     group.dataset.codexInlineActionKey = inlineKey;
+    group.__codexInlineActions = inlineItems;
+    group.__codexMenuActions = menuItems;
     if (needsMoreMenu) {
       const moreButton = document.createElement("button");
       moreButton.type = "button";
@@ -584,9 +605,7 @@
       moreMenu.setAttribute("data-codex-plus-ext", "session-more-menu");
       moreMenu.setAttribute("role", "menu");
       moreMenu.hidden = true;
-      // 会话行操作按注册顺序（order）追加。注册 / 注销会改变 moreMenuKey，
-      // 触发整组重建并重新走一遍这里，所以拓展项不会因为重建而丢失。
-      appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, items);
+      appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, items, ref);
       const openMoreMenu = (event, { keyboard = false } = {}) => {
         event.preventDefault();
         event.stopPropagation();

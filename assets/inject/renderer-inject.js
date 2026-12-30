@@ -530,7 +530,7 @@
   const codexPlusWindowZoomVar = "--codex-window-zoom";
   const codexDeleteVersion = "7";
   const codexExportVersion = "1";
-  const codexActionGroupVersion = "9";
+  const codexActionGroupVersion = "10";
   const codexArchiveRowActionsVersion = "1";
   const codexArchiveDeleteAllVersion = "2";
   const codexConversationViewVersion = "1";
@@ -8616,8 +8616,16 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       ${codexPlusIsWindowsPlatform ? `
       /* 直接复用原生虚拟列表已锁定的像素高度。未测量、末轮、焦点所在行和打印保持原布局。 */
       @media screen {
-        .thread-scroll-container [data-virtualized-turn][style*="contain: size;"][style*="overflow-y: clip;"]:is([style^="height: "], [style*="; height: "])[style*="px;"]:not([style*="height: auto"], [style*="%"], [style*="calc("], :last-child, :focus-within, :has([data-live-response-surface])) {
+        .thread-scroll-container [data-virtualized-turn]:is(
+          [style*="contain: size;"][style*="overflow-y: clip;"]:is([style^="height: "], [style*="; height: "]),
+          [style*="contain:size;"]:is([style*="overflow-y:clip;"], [style$="overflow-y:clip"]):is([style^="height:"], [style*=";height:"])
+        )[style*="px;"]:not([style*="height:auto"], [style*="height: auto"], [style*="%"], [style*="calc("], :last-child, :focus-within, :has([data-live-response-surface])) {
           content-visibility: auto;
+          /* 只复用相同宽度下实测的段高。首次定位和换宽时不能用一行高度估算。 */
+          &[data-codex-plus-text-measured] p[data-codex-plus-text-height] {
+            contain-intrinsic-block-size: attr(data-codex-plus-text-height px);
+            content-visibility: auto;
+          }
         }
       }
       ` : ""}
@@ -12357,6 +12365,122 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       },
     };
     schedule();
+  }
+  function installCodexPlusMeasuredTurns() {
+    window.__codexPlusMeasuredTurnsCleanup?.();
+    if (!codexPlusIsWindowsPlatform || typeof ResizeObserver !== "function"
+        || !window.CSS?.supports?.("contain-intrinsic-block-size", "attr(data-height px)")) return;
+    const measured = "data-codex-plus-text-measured";
+    const heightAttr = "data-codex-plus-text-height";
+    const states = new WeakMap();
+    let generation = 0;
+    let hasMeasuredTurns = false;
+    const reset = (turn) => {
+      const state = states.get(turn);
+      if (!state) return;
+      state.changes.disconnect();
+      state.rows.disconnect();
+      sizes.unobserve(turn);
+      states.delete(turn);
+      turn.removeAttribute(measured);
+      turn.querySelectorAll(`[${heightAttr}]`).forEach((p) => p.removeAttribute(heightAttr));
+    };
+    const sizes = new ResizeObserver((entries) => {
+      for (const { target, contentRect: { width, height } } of entries) {
+        const state = states.get(target);
+        // 切到后台时 display:none 会报告 0，保留原宽度供下次打开时核对。
+        if (!state) continue;
+        if (state.generation !== generation) {
+          reset(target);
+          continue;
+        }
+        if (!width || !height) {
+          // 首次展示时改变段落的布局边界会让浏览器重排两遍。等缓存页隐藏后再切换。
+          if (state.width && state.hasRows && !target.hasAttribute(measured)) {
+            target.setAttribute(measured, "");
+            hasMeasuredTurns = true;
+          }
+          continue;
+        }
+        // CSS 缩放可以只改变字形宽度，容器报告的逻辑宽高仍与上次相同。
+        const zoom = target.currentCSSZoom;
+        if (state.width && (width !== state.width || height !== state.height || state.zoom !== zoom)) {
+          reset(target);
+          continue;
+        }
+        state.width = width;
+        state.height = height;
+        state.zoom = zoom;
+      }
+    });
+    const onVisibility = ({ target: turn, skipped }) => {
+      if (skipped || !turn.hasAttribute?.("data-virtualized-turn") || states.has(turn)
+          || !turn.closest(".thread-scroll-container") || turn.style.contain !== "size"
+          || !turn.style.height.endsWith("px") || turn.style.overflowY !== "clip") return;
+      // 浏览器通知此轮进入绘制范围后才检查。只处理由大量行内文本组成的段落，避开控件、图片和代码块。
+      const texts = turn.querySelectorAll("[data-local-conversation-item-target-ids] p:has(> span:nth-child(12))"
+        + ":not(:has(:not(span), [tabindex], [role], [contenteditable]), [contenteditable])");
+      if (texts.length < 2) return;
+      const changes = new MutationObserver(() => reset(turn));
+      const rows = new ResizeObserver((entries) => {
+        const state = states.get(turn);
+        if (state?.rows !== rows) return;
+        // 小数行高单独合成后会改变文字取整位置。保留整轮原样排版，避免切页时字形抖动。
+        if (entries.some(({ contentRect }) => !Number.isInteger(contentRect.height))) {
+          reset(turn);
+          return;
+        }
+        for (const { target, contentRect: { height, width } } of entries) {
+          if (!height) continue;
+          const previous = state.boxes.get(target);
+          if (previous) {
+            if (previous.width !== width || previous.height !== height) {
+              reset(turn);
+              return;
+            }
+            continue;
+          }
+          state.boxes.set(target, { width, height });
+          target.setAttribute(heightAttr, String(height));
+          state.hasRows = true;
+        }
+      });
+      states.set(turn, { changes, rows, boxes: new WeakMap(), generation });
+      sizes.observe(turn);
+      changes.observe(turn, {
+        childList: true, characterData: true, subtree: true,
+        attributes: true, attributeFilter: ["style", "class", "hidden", "contenteditable", "data-live-response-surface"],
+      });
+      texts.forEach((p) => rows.observe(p));
+    };
+    const invalidate = () => {
+      generation++;
+      if (!hasMeasuredTurns) return;
+      hasMeasuredTurns = false;
+      document.querySelectorAll(`[${measured}]`).forEach(reset);
+    };
+    // 只观察全局样式入口。根字号、主题或系统缩放变化会影响隐藏页的换行。
+    const appearance = new MutationObserver(invalidate);
+    for (const root of [document.documentElement, document.body]) {
+      if (root) appearance.observe(root, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
+    }
+    document.fonts?.addEventListener("loadingdone", invalidate);
+    let pixelRatio = window.devicePixelRatio;
+    const onResize = () => {
+      if (pixelRatio === window.devicePixelRatio) return;
+      pixelRatio = window.devicePixelRatio;
+      invalidate();
+    };
+    window.addEventListener("resize", onResize);
+    document.addEventListener("contentvisibilityautostatechange", onVisibility, true);
+    window.__codexPlusMeasuredTurnsCleanup = () => {
+      document.removeEventListener("contentvisibilityautostatechange", onVisibility, true);
+      document.fonts?.removeEventListener("loadingdone", invalidate);
+      window.removeEventListener("resize", onResize);
+      appearance.disconnect();
+      sizes.disconnect();
+      document.querySelectorAll("[data-virtualized-turn]").forEach(reset);
+    };
   }
   function renderCodexPlusMenu() {
     const settings = codexPlusSettings({ ignoreBuiltins: true });
@@ -44107,6 +44231,10 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
   }
 
   function syncActionGroupLayouts(entries, force = false) {
+    const setPx = (node, name, value) => {
+      const next = `${value}px`;
+      if (node.style.getPropertyValue(name) !== next) node.style.setProperty(name, next);
+    };
     // Batch each measurement phase across rows. A per-row write/read cycle
     // repeatedly lays out the app and delays the first resized background frame.
     const layouts = entries.filter(({ row, group }) =>
@@ -44120,16 +44248,22 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         const right = native ? Math.max(28, Math.round(rowRect.right - native.rect.left + 8)) : 28;
         const titleLeft = row.querySelector(selectors.threadTitle)?.getBoundingClientRect().left || rowRect.left + 40;
         const renderScale = row.offsetWidth > 0 ? rowRect.width / row.offsetWidth : 1;
-        return { row, group, native, right, effectiveRight: right, titleLeft, renderScale,
-          groupWidth: Math.ceil(group.getBoundingClientRect().width || 96) };
+        const rect = group.getBoundingClientRect();
+        // 窗口连续缩放时先核对实际间距。右侧定位没变就沿用上次的校正量，标题仍按新宽度计算。
+        const last = group.__codexActionAlignment;
+        const aligned = native && last && last.right === right && last.scale === renderScale
+          && last.gap === native.rect.left - rect.right
+          && group.style.getPropertyValue("--codex-session-actions-right") === `${last.effectiveRight}px`;
+        return { row, group, native, right, effectiveRight: aligned ? last.effectiveRight : right,
+          aligned, titleLeft, renderScale, groupWidth: Math.ceil(rect.width || 96) };
       });
     for (const layout of layouts) {
       // 颜色与悬停态不再从原生按钮的计算样式抄：那样拿到的是静止态，悬停时
       // 既不提亮也不变底色。外观改由按钮直接套用原生类名（syncNativeSessionActionStyle）。
-      layout.group.style.setProperty("--codex-session-actions-right", `${layout.right}px`);
+      if (!layout.aligned) setPx(layout.group, "--codex-session-actions-right", layout.right);
     }
     for (const layout of layouts) {
-      if (!layout.native) continue;
+      if (!layout.native || layout.aligned) continue;
       const groupRight = layout.group.getBoundingClientRect().right;
       const targetRight = layout.native.rect.left - 2;
       if (Number.isFinite(groupRight) && Number.isFinite(targetRight)) {
@@ -44138,17 +44272,23 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       }
     }
     for (const { group, native, effectiveRight } of layouts) {
-      if (native) group.style.setProperty("--codex-session-actions-right", `${effectiveRight}px`);
+      if (native) setPx(group, "--codex-session-actions-right", effectiveRight);
     }
     for (const layout of layouts) {
-      const finalGroupLeft = layout.group.getBoundingClientRect().left;
+      const rect = layout.group.getBoundingClientRect();
+      if (!layout.aligned) {
+        layout.group.__codexActionAlignment = layout.native ? {
+          right: layout.right, effectiveRight: layout.effectiveRight,
+          gap: layout.native.rect.left - rect.right, scale: layout.renderScale,
+        } : null;
+      }
       layout.titleMaxWidth = Math.max(24,
-        (finalGroupLeft - layout.titleLeft - 8) / Math.max(0.1, layout.renderScale));
+        (rect.left - layout.titleLeft - 8) / Math.max(0.1, layout.renderScale));
     }
     for (const { row, group, effectiveRight, groupWidth, titleMaxWidth } of layouts) {
-      row.style.setProperty("--codex-session-title-mask", `${effectiveRight + groupWidth + 12}px`);
-      row.style.setProperty("--codex-session-title-max-width", `${titleMaxWidth}px`);
-      group.dataset.codexActionLayoutStable = "true";
+      setPx(row, "--codex-session-title-mask", effectiveRight + groupWidth + 12);
+      setPx(row, "--codex-session-title-max-width", titleMaxWidth);
+      if (group.dataset.codexActionLayoutStable !== "true") group.dataset.codexActionLayoutStable = "true";
     }
   }
   /**
@@ -48173,9 +48313,9 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     }, 48);
   }
 
-  function disposeSessionMoreMenu(menu) {
-    closeSessionMoreMenu(menu);
-    menu.__codexSessionMoreCleanup?.();
+  function disposeSessionMoreMenu(menu, { itemsOnly = false } = {}) {
+    if (!itemsOnly || !menu.hidden) closeSessionMoreMenu(menu);
+    if (!itemsOnly) menu.__codexSessionMoreCleanup?.();
     // 拓展用 render 自己画的菜单项（例如 dsh 前端插件的 React 组件）：菜单拆掉时一并卸载。
     menu.querySelectorAll?.("[data-codex-plus-extension-item]").forEach((item) => {
       const cleanup = item.__codexPlusRowActionCleanup;
@@ -48184,6 +48324,10 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         try { cleanup(); } catch {}
       }
     });
+    if (itemsOnly) {
+      menu.replaceChildren();
+      return;
+    }
     const group = menu.__codexSessionMoreGroup;
     if (group?.__codexSessionMoreMenu === menu) group.__codexSessionMoreMenu = null;
     menu.__codexSessionMoreCleanup = null;
@@ -48666,14 +48810,16 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       if (row.dataset.codexDeleteRow !== "false") row.dataset.codexDeleteRow = "false";
       return;
     }
-    const ref = sessionRefFromRow(row, { idOnly: true });
+    // 只有本机限定项和自绘项需要在挂载时核对宿主。普通操作在点击时读取当前会话。
+    const needsHost = actions.some((item) => item.localOnly || typeof item.render === "function");
+    const ref = sessionRefFromRow(row, { idOnly: !needsHost });
     const uncreated = !ref.session_id && isClientNewThreadId(row.getAttribute("data-app-action-sidebar-thread-id"));
     const items = actions.filter((item) => (ref.session_id && (!item.localOnly || ref.host_id === "local"))
       || (uncreated && item.scriptKey === "builtin:session-delete"));
     const inlineItems = items.filter((item) => item.placement === "inline");
-    // 菜单指纹：项变了（拓展注册 / 注销）就整组重建；空串表示没有菜单项，不渲染「…」按钮。
     // 原生侧栏会复用同一个行节点，自绘项的闭包必须随归属一起重建。
-    const moreMenuKey = items.filter((item) => item.placement !== "inline")
+    const menuItems = items.filter((item) => item.placement !== "inline");
+    const moreMenuKey = menuItems
       .map((item) => typeof item.render === "function"
         ? JSON.stringify([item.id, ref.host_id, ref.session_id]) : `ext:${item.id}`).join("|");
     const inlineKey = inlineItems.map((item) => item.id).join("|");
@@ -48686,13 +48832,26 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     const existingGroup = actionGroupFromRow(row);
     const existingMoreButton = existingGroup?.querySelector(`.${moreButtonClass}`);
     const groupReady = existingGroup?.dataset.codexActionGroupVersion === codexActionGroupVersion;
-    const inlineReady = existingGroup?.dataset.codexInlineActionKey === inlineKey && !sessionInlineActionsMissing(existingGroup);
+    // 同一 ID 的拓展热更新也会替换注册对象，旧按钮不能继续调用旧脚本。
+    const unchanged = (previous, next) => !previous || (previous.length === next.length
+      && next.every((item, i) => item === previous[i]));
+    const inlineReady = existingGroup?.dataset.codexInlineActionKey === inlineKey
+      && unchanged(existingGroup.__codexInlineActions, inlineItems) && !sessionInlineActionsMissing(existingGroup);
     const existingMenu = existingGroup?.__codexSessionMoreMenu;
-    const menuReady = !needsMoreMenu || (existingMenu?.isConnected
-      && existingMenu.__codexSessionMoreRow === row && existingMenu.__codexSessionMoreGroup === existingGroup
-      && existingGroup.dataset.codexMoreMenuKey === moreMenuKey);
-    if (groupReady && inlineReady && menuReady && needsMoreMenu === !!existingMoreButton) {
-      return;
+    if (groupReady && inlineReady && needsMoreMenu === !!existingMoreButton) {
+      if (!needsMoreMenu) return;
+      if (existingMenu?.isConnected && existingMenu.__codexSessionMoreRow === row
+          && existingMenu.__codexSessionMoreGroup === existingGroup) {
+        if (existingGroup.dataset.codexMoreMenuKey === moreMenuKey
+            && unchanged(existingGroup.__codexMenuActions, menuItems)) return;
+        // 只更新挂在 body 下的菜单。行内按钮、悬停监听和已测好的标题宽度均可保留。
+        existingGroup.dataset.codexMoreMenuKey = "";
+        disposeSessionMoreMenu(existingMenu, { itemsOnly: true });
+        appendCodexPlusExtensionRowActions(existingMenu, row, existingMoreButton, items, ref);
+        existingGroup.__codexMenuActions = menuItems;
+        existingGroup.dataset.codexMoreMenuKey = moreMenuKey;
+        return;
+      }
     }
     removeActionGroups(row);
     syncNativeSessionActionStyle(row, true);
@@ -48703,6 +48862,8 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     group.dataset.codexActionGroupVersion = codexActionGroupVersion;
     group.dataset.codexMoreMenuKey = moreMenuKey;
     group.dataset.codexInlineActionKey = inlineKey;
+    group.__codexInlineActions = inlineItems;
+    group.__codexMenuActions = menuItems;
     if (needsMoreMenu) {
       const moreButton = document.createElement("button");
       moreButton.type = "button";
@@ -48716,9 +48877,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       moreMenu.setAttribute("data-codex-plus-ext", "session-more-menu");
       moreMenu.setAttribute("role", "menu");
       moreMenu.hidden = true;
-      // 会话行操作按注册顺序（order）追加。注册 / 注销会改变 moreMenuKey，
-      // 触发整组重建并重新走一遍这里，所以拓展项不会因为重建而丢失。
-      appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, items);
+      appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, items, ref);
       const openMoreMenu = (event, { keyboard = false } = {}) => {
         event.preventDefault();
         event.stopPropagation();
@@ -55288,7 +55447,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
    * 由 attachButton 在构建 moreMenu 时调用。返回的节点直接 append 进菜单，
    * 所以样式与内置项一致；点击后关闭菜单再执行回调。
    */
-  function appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, actions = sessionRowActionItems()) {
+  function appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, actions = sessionRowActionItems(), rowRef) {
     const items = actions.filter((item) => item.placement !== "inline");
     if (!items.length) return;
     items.forEach((definition) => {
@@ -55299,7 +55458,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
         item.dataset.codexPlusExtensionItem = definition.id;
         markCodexPlusExtensionNode(item, definition.scriptKey);
         moreMenu.appendChild(item);
-        const ref = sessionRefFromRow(row);
+        const ref = rowRef || sessionRefFromRow(row);
         const result = runCodexPlusExtensionCallback(definition.scriptKey, "rowAction.render", () => definition.render({
           container: item,
           row,
@@ -68343,6 +68502,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
   retireSessionSharing();
   retireCodexPlusAdvertising();
   installCodexPlusNativeStyleCache();
+  installCodexPlusMeasuredTurns();
   installCodexConfigReadDeadline();
   void installCodexForkReadinessFallback();
   installCodexForkStatsigFallback();

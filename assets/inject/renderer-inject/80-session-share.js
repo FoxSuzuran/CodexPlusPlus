@@ -913,6 +913,10 @@
   }
 
   function syncActionGroupLayouts(entries, force = false) {
+    const setPx = (node, name, value) => {
+      const next = `${value}px`;
+      if (node.style.getPropertyValue(name) !== next) node.style.setProperty(name, next);
+    };
     // Batch each measurement phase across rows. A per-row write/read cycle
     // repeatedly lays out the app and delays the first resized background frame.
     const layouts = entries.filter(({ row, group }) =>
@@ -926,16 +930,22 @@
         const right = native ? Math.max(28, Math.round(rowRect.right - native.rect.left + 8)) : 28;
         const titleLeft = row.querySelector(selectors.threadTitle)?.getBoundingClientRect().left || rowRect.left + 40;
         const renderScale = row.offsetWidth > 0 ? rowRect.width / row.offsetWidth : 1;
-        return { row, group, native, right, effectiveRight: right, titleLeft, renderScale,
-          groupWidth: Math.ceil(group.getBoundingClientRect().width || 96) };
+        const rect = group.getBoundingClientRect();
+        // 窗口连续缩放时先核对实际间距。右侧定位没变就沿用上次的校正量，标题仍按新宽度计算。
+        const last = group.__codexActionAlignment;
+        const aligned = native && last && last.right === right && last.scale === renderScale
+          && last.gap === native.rect.left - rect.right
+          && group.style.getPropertyValue("--codex-session-actions-right") === `${last.effectiveRight}px`;
+        return { row, group, native, right, effectiveRight: aligned ? last.effectiveRight : right,
+          aligned, titleLeft, renderScale, groupWidth: Math.ceil(rect.width || 96) };
       });
     for (const layout of layouts) {
       // 颜色与悬停态不再从原生按钮的计算样式抄：那样拿到的是静止态，悬停时
       // 既不提亮也不变底色。外观改由按钮直接套用原生类名（syncNativeSessionActionStyle）。
-      layout.group.style.setProperty("--codex-session-actions-right", `${layout.right}px`);
+      if (!layout.aligned) setPx(layout.group, "--codex-session-actions-right", layout.right);
     }
     for (const layout of layouts) {
-      if (!layout.native) continue;
+      if (!layout.native || layout.aligned) continue;
       const groupRight = layout.group.getBoundingClientRect().right;
       const targetRight = layout.native.rect.left - 2;
       if (Number.isFinite(groupRight) && Number.isFinite(targetRight)) {
@@ -944,16 +954,22 @@
       }
     }
     for (const { group, native, effectiveRight } of layouts) {
-      if (native) group.style.setProperty("--codex-session-actions-right", `${effectiveRight}px`);
+      if (native) setPx(group, "--codex-session-actions-right", effectiveRight);
     }
     for (const layout of layouts) {
-      const finalGroupLeft = layout.group.getBoundingClientRect().left;
+      const rect = layout.group.getBoundingClientRect();
+      if (!layout.aligned) {
+        layout.group.__codexActionAlignment = layout.native ? {
+          right: layout.right, effectiveRight: layout.effectiveRight,
+          gap: layout.native.rect.left - rect.right, scale: layout.renderScale,
+        } : null;
+      }
       layout.titleMaxWidth = Math.max(24,
-        (finalGroupLeft - layout.titleLeft - 8) / Math.max(0.1, layout.renderScale));
+        (rect.left - layout.titleLeft - 8) / Math.max(0.1, layout.renderScale));
     }
     for (const { row, group, effectiveRight, groupWidth, titleMaxWidth } of layouts) {
-      row.style.setProperty("--codex-session-title-mask", `${effectiveRight + groupWidth + 12}px`);
-      row.style.setProperty("--codex-session-title-max-width", `${titleMaxWidth}px`);
-      group.dataset.codexActionLayoutStable = "true";
+      setPx(row, "--codex-session-title-mask", effectiveRight + groupWidth + 12);
+      setPx(row, "--codex-session-title-max-width", titleMaxWidth);
+      if (group.dataset.codexActionLayoutStable !== "true") group.dataset.codexActionLayoutStable = "true";
     }
   }

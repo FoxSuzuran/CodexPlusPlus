@@ -623,7 +623,7 @@
    * 由 attachButton 在构建 moreMenu 时调用。返回的节点直接 append 进菜单，
    * 所以样式与内置项一致；点击后关闭菜单再执行回调。
    */
-  function appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, actions = sessionRowActionItems()) {
+  function appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, actions = sessionRowActionItems(), rowRef) {
     const items = actions.filter((item) => item.placement !== "inline");
     if (!items.length) return;
     items.forEach((definition) => {
@@ -634,7 +634,7 @@
         item.dataset.codexPlusExtensionItem = definition.id;
         markCodexPlusExtensionNode(item, definition.scriptKey);
         moreMenu.appendChild(item);
-        const ref = sessionRefFromRow(row);
+        const ref = rowRef || sessionRefFromRow(row);
         const result = runCodexPlusExtensionCallback(definition.scriptKey, "rowAction.render", () => definition.render({
           container: item,
           row,

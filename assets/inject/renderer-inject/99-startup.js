@@ -15,6 +15,7 @@
   retireSessionSharing();
   retireCodexPlusAdvertising();
   installCodexPlusNativeStyleCache();
+  installCodexPlusMeasuredTurns();
   installCodexConfigReadDeadline();
   void installCodexForkReadinessFallback();
   installCodexForkStatsigFallback();

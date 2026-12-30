@@ -23,7 +23,7 @@ it("separates each action layout measurement phase without copying native restin
   assert.doesNotMatch(layout, /getComputedStyle|--codex-session-action-(?:color|hover-color|hover-background)/);
   assert.match(layout, /force \|\| group\.dataset\.codexActionLayoutStable !== "true"/);
   assert.match(layout, /layout\.group\.getBoundingClientRect\(\)\.right/);
-  assert.match(layout, /layout\.group\.getBoundingClientRect\(\)\.left/);
+  assert.match(layout, /rect\.left - layout\.titleLeft/);
   assert.match(layout, /group\.dataset\.codexActionLayoutStable = "true"/);
   assert.doesNotMatch(layout, /setTimeout|setInterval|requestAnimationFrame/);
 });

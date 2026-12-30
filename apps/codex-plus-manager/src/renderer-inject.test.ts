@@ -954,6 +954,7 @@ describe("renderer injection header compatibility", () => {
       const noop = () => {}, codexPlusRuntimeGeneration = 1, codexPlusAuthorizeHostBridge = () => true,
         MutationObserver = class { observe() {} };
       const retireSessionSharing = noop, retireCodexPlusAdvertising = noop, installCodexPlusNativeStyleCache = noop;
+      const installCodexPlusMeasuredTurns = noop;
       const installCodexConfigReadDeadline = noop, installCodexForkReadinessFallback = noop, installCodexForkStatsigFallback = noop,
         installCodexPlusForceChineseLocale = noop, installCodexPlusPluginCategoryLinks = noop, installCodexPlusBuiltinServices = noop,
         codexPlusRuntimeInventoryChanged = noop, buildCodexPlusExtensionApi = noop,

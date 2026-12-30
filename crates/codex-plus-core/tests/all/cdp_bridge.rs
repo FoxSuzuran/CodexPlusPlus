@@ -3556,8 +3556,12 @@ fn injection_script_moves_export_and_project_move_into_more_menu() {
     // 导出是内置拓展「Markdown 导出」注册的菜单项（会话行操作），由宿主画进「…」菜单。
     assert!(script.contains("id: \"markdown-export\","));
     assert!(
-        script.contains("appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, items)")
+        script
+            .contains("appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, items, ref)")
     );
+    assert!(script.contains(
+        "appendCodexPlusExtensionRowActions(existingMenu, row, existingMoreButton, items, ref)"
+    ));
     assert!(!script.contains("createSessionMoreMenuItem(\"移动\""));
     assert!(script.contains("group.appendChild(moreButton)"));
     assert!(script.contains("installMoreButtonEvents(row, moreButton, openMoreMenu)"));

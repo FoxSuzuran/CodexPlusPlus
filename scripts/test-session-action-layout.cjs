@@ -148,6 +148,10 @@ async function run(page, source, zoom, mode) {
     styles:metric(after,'RecalcStyleCount')-metric(before,'RecalcStyleCount')};
   await cdp.send('Performance.disable');await cdp.detach();
   const stable=await page.evaluate(()=>{resetMetrics();layoutStable();return metrics();});
+  if (source.includes("__codexActionAlignment")) {
+    const repeated=await page.evaluate(()=>{resetMetrics();layoutAll();return metrics();});
+    assert.equal(repeated.writes,0,"a resize with unchanged positions should not move buttons twice");
+  }
   assert.equal(stable.reads,0,'stable layouts must not be remeasured');
   const single=await page.evaluate(()=>{
     const group=document.querySelector('.codex-session-actions');

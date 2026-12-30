@@ -18,7 +18,8 @@ function runtime(filename) {
     "closeSessionMoreMenus", "installSessionMoreMenuKeydown", "toggleSessionMoreMenu",
     "installSessionMoreMenuAutoClose", "installActionButtonEvents",
     "sessionActionStrokeIconSvg", "trashIconSvg", "ellipsisIconSvg", "configureSvgActionButton",
-    "isSafeCodexPlusSvgMarkup", "sessionRowActionIconMarkup",
+    "isSafeCodexPlusSvgMarkup", "sessionRowActionIconMarkup", "escapeHtml",
+    "createSessionMoreMenuItem", "appendCodexPlusExtensionRowActions",
     ...(source.includes("function refreshActionButton(") ? ["refreshActionButton"] : []),
     "sessionRefFromRow", "sessionRowActionContext", "isClientNewThreadId", "normalizedCodexThreadUuid",
     "attachButton", "tryAttachButton", "refreshExtensionSessionRows",
@@ -61,6 +62,7 @@ async function replay(browser, before, size) {
         return parse.apply(this, args);
       };
       let items=[], menuQueries=0, styleScans=0, hostLookups=0, cleanups=0, scheduled=0, notifications=0;
+      let firstGroup, firstButton;
       const query=document.querySelectorAll.bind(document);
       document.querySelectorAll=selector=>{
         if (selector===".menu") menuQueries++;
@@ -78,14 +80,9 @@ async function replay(browser, before, size) {
         sessionActionIconStrokeWidth:"1.05",
         stopActionButtonEvent(){}, releaseDeleteFocus(){}, showActionButtonTooltip(){}, hideActionButtonTooltip(){},
         positionSessionMoreMenu(){}, updateSessionMoreMenuDirection(){},
-        runCodexPlusExtensionCallback:(key,method,fn)=>fn(),
+        runCodexPlusExtensionCallback:(key,method,fn)=>({ok:true,value:fn()}),
+        markCodexPlusExtensionNode(node){node.dataset.codexPlusExt="test";},
         archivedPageRows:()=>[],attachArchivedPageDeleteButton(){},
-        appendCodexPlusExtensionRowActions(menu){
-          const action=document.createElement("button");
-          action.dataset.codexPlusExtensionItem="export";
-          action.__codexPlusRowActionCleanup=()=>cleanups++;
-          menu.appendChild(action);
-        },
       };
       const api=new Function(...Object.keys(helpers),`${source}
         return {refreshExtensionSessionRows,pruneRemovedSessionActions,closeSessionMoreMenus,trashIconSvg,sessionRowActionIconMarkup};`)(...Object.values(helpers));
@@ -98,7 +95,49 @@ async function replay(browser, before, size) {
         events.push({connected:button.isConnected,matched:row.contains(button),mounted:mounted.has(button),session_id,title});
       }};
       const more={id:"export",label:"E"};
+      const menuLabels=menu=>Array.from(menu?.children||[],item=>
+        item.querySelector(".codex-session-more-menu-icon + span")?.textContent ?? item.textContent).join(",");
       window.reloadTest={
+        replaceActions(){
+          const [row,other]=rows();
+          row.dataset.host="local";
+          other.dataset.host="remote";
+          let activated="";
+          const show=(label,action=inline)=>{
+            items=[action,{...more,label,onActivate(){activated=label;}},
+              {id:"custom",render({container,host_id}){
+                container.dataset.host=host_id;
+                container.textContent=host_id;
+                return ()=>cleanups++;
+              }},
+              {id:"local",localOnly:true,label:"L"}];
+            api.refreshExtensionSessionRows();
+          };
+          show("A");
+          const button=row.querySelector(".more");
+          const menu=row.querySelector(".actions").__codexSessionMoreMenu;
+          const labels=()=>[menuLabels(menu),menuLabels(other.querySelector(".actions").__codexSessionMoreMenu)];
+          const start=labels();
+          button.click();
+          const opened=!menu.hidden;
+          const previousCleanups=cleanups;
+          show("B");
+          const updated=labels();
+          const closed=menu.hidden && button.getAttribute("aria-expanded")==="false";
+          const disposed=cleanups-previousCleanups;
+          button.click();
+          menu.firstElementChild.click();
+          row.dataset.host="remote";
+          api.refreshExtensionSessionRows();
+          const latest=menuLabels(menu);
+          const stable=button.isConnected && menu.isConnected;
+          let hits=0;
+          show("D",{...inline,onActivate(){hits++;}});
+          row.querySelector('[data-codex-plus-row-action="delete"]').click();
+          items=[];
+          api.refreshExtensionSessionRows();
+          return {start,opened,updated,closed,disposed,stable,latest,activated,hits,cleanups};
+        },
         async refresh(mode) {
           if (mode==="attach") items=[inline,more];
           if (mode==="rebuild") items=[inline,more,{id:"move",label:"M"}];
@@ -113,7 +152,13 @@ async function replay(browser, before, size) {
             await Promise.resolve();
           }
           const ms=performance.now()-t;
+          if (mode==="attach") {
+            firstGroup=document.querySelector(".actions");
+            firstButton=document.querySelector('[data-codex-plus-row-action="delete"]');
+          }
           return {
+            preserved:firstGroup?.isConnected && firstButton?.isConnected,
+            labels:menuLabels(document.querySelector(".menu")),
             syncMs:+syncMs.toFixed(2),ms:+ms.toFixed(2),scheduled,menuQueries,hostLookups,notifications,cleanups,
             parses,styleScans,wrongStyle:rows().filter((row,i)=>row.querySelector(".actions") &&
               !row.querySelector(".actions .action")?.classList.contains(i%2 ? "regular" : "pinned")).length,
@@ -168,6 +213,11 @@ async function replay(browser, before, size) {
       if (before && stage==="attach" && runtime(baseline).includes("function refreshActionButton(")) assert.ok(row.layouts>size);
       results[stage]=row;
       if (stage==="rebuild") {
+        if (!before) {
+          assert.equal(row.preserved,true);
+          assert.equal(row.labels,"E,M");
+          assert.equal(row.layouts,0);
+        }
         const {first,second,closed,restored,events,changed,openWrites}=await page.evaluate(()=>window.reloadTest.interact());
         assert.deepEqual([first,second,closed,restored],[1,1,0,true]);
         assert.equal(events.length,1);
@@ -180,7 +230,12 @@ async function replay(browser, before, size) {
         }
       }
     }
-    assert.equal(results.dispose.cleanups,2*size);
+    if (!before && size===77) {
+      assert.deepEqual(await page.evaluate(()=>window.reloadTest.replaceActions()), {
+        start:["A,local,L","A,remote"],opened:true,updated:["B,local,L","B,remote"],closed:true,
+        disposed:size,stable:true,latest:"B,remote",activated:"B",hits:1,cleanups:3*size+1,
+      });
+    }
     assert.deepEqual(errors,[]);
     console.log(JSON.stringify(results));
   } finally {await session.detach(); await page.close();}

@@ -33,12 +33,17 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 3625
+      "lines": 3633
     },
     {
       "name": "11-native-style-cache.js",
       "description": "原生静态样式去重与样式表生命周期恢复",
       "lines": 135
+    },
+    {
+      "name": "12-measured-turns.js",
+      "description": "复用已测量历史轮次的密集文本段高",
+      "lines": 116
     },
     {
       "name": "20-menu.js",
@@ -168,7 +173,7 @@
     {
       "name": "80-session-share.js",
       "description": "会话运行时工具：提示条、会话删除与撤销、Markdown 导出",
-      "lines": 959
+      "lines": 975
     },
     {
       "name": "81-capacity-auto-retry.js",
@@ -213,7 +218,7 @@
     {
       "name": "90-action-groups.js",
       "description": "会话行操作按钮布局、更多菜单、工具提示",
-      "lines": 1454
+      "lines": 1473
     },
     {
       "name": "91-extension-api.js",
@@ -343,7 +348,7 @@
     {
       "name": "99-startup.js",
       "description": "启动序列：resize 处理、MutationObserver 与事件绑定",
-      "lines": 100
+      "lines": 101
     },
     {
       "name": "99-tail.js",
